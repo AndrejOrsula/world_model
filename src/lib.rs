@@ -1,0 +1,36 @@
+#![doc = document_features::document_features!()]
+
+//! Reusable predictive models and shared numerical primitives.
+
+pub mod config;
+pub mod data;
+mod distributions;
+pub mod dynamics;
+pub mod error;
+mod internal;
+pub mod metrics;
+pub mod snapshot;
+
+/// Concrete composition primitives needed by downstream model adapters.
+///
+/// These exports are unstable composition API. The `try_new_compat` constructors
+/// validate positive dimensions, derived widths, and representable F32 parameter
+/// bytes before allocation; they do not impose a resource-admission budget. Callers
+/// remain responsible for tensor shapes and matching devices. Synchronous helpers
+/// do not read tensor values back to validate them.
+pub mod unstable {
+    pub use crate::distributions::{
+        continue_bce, soft_latent_unimix, straight_through_unimix, straight_through_unimix_async,
+    };
+    pub use crate::dynamics::compat::{
+        Dynamics, DynamicsConfig, SeqLosses, mean_field_score_step, model_horizon_error,
+        run_sequence,
+    };
+    pub use crate::internal::nn::{
+        ConvEncoder, GruCell, LatentEncoder, MixedComponentDescriptor, MixedEncoder, MixedPart,
+        MixedPixelsPart, MixedStatePart, Mlp,
+    };
+    pub use crate::twohot::{Twohot, TwohotError, symexp, symlog};
+}
+
+mod twohot;

@@ -1,0 +1,598 @@
+use crate::error::ConfigError;
+use burn::module::Module;
+use burn::module::Param;
+use burn::nn::conv::{Conv2d, Conv2dConfig};
+use burn::nn::{Linear, LinearConfig, PaddingConfig2d};
+use burn::tensor::activation::{relu, sigmoid, tanh};
+use burn::tensor::{Device, Tensor};
+
+/// Two-layer MLP head (ReLU hidden).
+#[derive(Module, Debug)]
+pub struct Mlp {
+    fc1: Linear,
+    fc2: Linear,
+}
+
+impl Mlp {
+    /// Fallible compatibility constructor for downstream composition.
+    ///
+    /// Validates dimensions and the complete F32 parameter allocation size before
+    /// creating any Burn parameters. This representability check is not a resource
+    /// admission policy.
+    pub fn try_new_compat(
+        d_in: usize,
+        hidden: usize,
+        d_out: usize,
+        device: &Device,
+    ) -> Result<Self, ConfigError> {
+        require_positive("mlp dimensions", &[d_in, hidden, d_out])?;
+        let first = linear_parameters(d_in, hidden, "mlp parameter count")?;
+        let second = linear_parameters(hidden, d_out, "mlp parameter count")?;
+        checked_parameter_bytes(&[first, second], "mlp parameter bytes")?;
+        Ok(Self::new(d_in, hidden, d_out, device))
+    }
+
+    pub(crate) fn new(d_in: usize, hidden: usize, d_out: usize, device: &Device) -> Self {
+        Self {
+            fc1: LinearConfig::new(d_in, hidden).init(device),
+            fc2: LinearConfig::new(hidden, d_out).init(device),
+        }
+    }
+
+    pub(crate) fn new_keyed(
+        d_in: usize,
+        hidden: usize,
+        d_out: usize,
+        device: &Device,
+        key: crate::internal::random::NoiseKey,
+        stream: crate::internal::random::StreamId,
+        path: &str,
+    ) -> Self {
+        Self {
+            fc1: keyed_linear(d_in, hidden, device, key, stream, &format!("{path}.fc1")),
+            fc2: keyed_linear(hidden, d_out, device, key, stream, &format!("{path}.fc2")),
+        }
+    }
+    pub fn forward(&self, x: Tensor<2>) -> Tensor<2> {
+        self.fc2.forward(relu(self.fc1.forward(x)))
+    }
+}
+
+/// A small convolutional encoder for IMAGE observations: two stride-2 conv layers
+/// (channels 16 then 32, 3×3, "same" padding → each halves the spatial size) followed
+/// by a linear projection to the latent. Input is `[batch, channels, height, width]`.
+#[derive(Module, Debug)]
+pub struct ConvEncoder {
+    conv1: Conv2d,
+    conv2: Conv2d,
+    head: Linear,
+    channels: usize,
+    height: usize,
+    width: usize,
+}
+
+impl ConvEncoder {
+    /// Fallible compatibility constructor for downstream composition.
+    ///
+    /// Validates dimensions, derived convolutional widths, and the complete F32
+    /// parameter allocation size before creating any Burn parameters. This check
+    /// does not impose a resource admission limit below `isize::MAX`.
+    pub fn try_new_compat(
+        channels: usize,
+        height: usize,
+        width: usize,
+        latent: usize,
+        device: &Device,
+    ) -> Result<Self, ConfigError> {
+        require_positive(
+            "convolutional encoder dimensions",
+            &[channels, height, width, latent],
+        )?;
+        checked_product(
+            &[channels, height, width],
+            "convolutional encoder flat input width",
+        )?;
+        let h = height.div_ceil(2).div_ceil(2);
+        let w = width.div_ceil(2).div_ceil(2);
+        let head_width = checked_product(&[32, h, w], "convolutional encoder derived width")?;
+        let conv1 = checked_sum(
+            &[
+                channels
+                    .checked_mul(144)
+                    .ok_or(ConfigError::DimensionOverflow {
+                        field: "convolutional encoder parameter count",
+                    })?,
+                16,
+            ],
+            "convolutional encoder parameter count",
+        )?;
+        let conv2 = 32 * 16 * 9 + 32;
+        let head = linear_parameters(head_width, latent, "convolutional encoder parameter count")?;
+        checked_parameter_bytes(
+            &[conv1, conv2, head],
+            "convolutional encoder parameter bytes",
+        )?;
+        Ok(Self::new(channels, height, width, latent, device))
+    }
+
+    pub(crate) fn new(
+        channels: usize,
+        height: usize,
+        width: usize,
+        latent: usize,
+        device: &Device,
+    ) -> Self {
+        // Two stride-2 "same"-padding convs halve the spatial dims each (ceil).
+        let h = height.div_ceil(2).div_ceil(2);
+        let w = width.div_ceil(2).div_ceil(2);
+        let conv = |c_in: usize, c_out: usize| {
+            Conv2dConfig::new([c_in, c_out], [3, 3])
+                .with_stride([2, 2])
+                .with_padding(PaddingConfig2d::Same)
+                .init(device)
+        };
+        Self {
+            conv1: conv(channels, 16),
+            conv2: conv(16, 32),
+            head: LinearConfig::new(32 * h * w, latent).init(device),
+            channels,
+            height,
+            width,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_keyed(
+        channels: usize,
+        height: usize,
+        width: usize,
+        latent: usize,
+        device: &Device,
+        key: crate::internal::random::NoiseKey,
+        stream: crate::internal::random::StreamId,
+        path: &str,
+    ) -> Self {
+        let h = height.div_ceil(2).div_ceil(2);
+        let w = width.div_ceil(2).div_ceil(2);
+        Self {
+            conv1: keyed_conv(channels, 16, device, key, stream, &format!("{path}.conv1")),
+            conv2: keyed_conv(16, 32, device, key, stream, &format!("{path}.conv2")),
+            head: keyed_linear(
+                32 * h * w,
+                latent,
+                device,
+                key,
+                stream,
+                &format!("{path}.head"),
+            ),
+            channels,
+            height,
+            width,
+        }
+    }
+
+    /// `img:[batch, channels, height, width] -> [batch, latent]` (pre-activation).
+    pub fn forward(&self, img: Tensor<4>) -> Tensor<2> {
+        let x = relu(self.conv1.forward(img));
+        let x = relu(self.conv2.forward(x));
+        let [b, c, h, w] = x.dims();
+        self.head.forward(x.reshape([b, c * h * w]))
+    }
+
+    /// `obs:[batch, channels*height*width] -> [batch, latent]` — reshapes the flat
+    /// stacked-image observation to `[batch, C, H, W]` then runs the conv stack.
+    pub fn forward_flat(&self, obs: Tensor<2>) -> Tensor<2> {
+        let b = obs.dims()[0];
+        self.forward(obs.reshape([b, self.channels, self.height, self.width]))
+    }
+}
+
+/// Vector, pixel, or ordered mixed encoder used by dynamics model.
+#[derive(Module, Debug)]
+#[allow(clippy::large_enum_variant)]
+pub enum LatentEncoder {
+    Vector(Mlp),
+    Pixel(ConvEncoder),
+    Mixed(MixedEncoder),
+}
+impl LatentEncoder {
+    pub fn forward(&self, obs: Tensor<2>) -> Tensor<2> {
+        match self {
+            Self::Vector(mlp) => mlp.forward(obs),
+            Self::Pixel(conv) => conv.forward_flat(obs),
+            Self::Mixed(mixed) => mixed.forward(obs),
+        }
+    }
+}
+
+/// Ordered, neutral description of one component in a flat mixed observation.
+/// Offsets are checked against the declaration-order packed payload by
+/// [`MixedEncoder::try_new_compat`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MixedComponentDescriptor {
+    State {
+        offset: usize,
+        dim: usize,
+    },
+    Pixels {
+        offset: usize,
+        channels: usize,
+        height: usize,
+        width: usize,
+    },
+}
+
+/// State branch of a mixed encoder.
+#[derive(Module, Debug)]
+pub struct MixedStatePart {
+    pub mlp: Mlp,
+    pub offset: usize,
+    pub dim: usize,
+}
+
+/// Pixel branch of a mixed encoder.
+#[derive(Module, Debug)]
+pub struct MixedPixelsPart {
+    pub conv: ConvEncoder,
+    pub offset: usize,
+    pub len: usize,
+}
+
+/// One ordered branch of a mixed encoder.
+#[derive(Module, Debug)]
+#[allow(clippy::large_enum_variant)]
+pub enum MixedPart {
+    State(MixedStatePart),
+    Pixels(MixedPixelsPart),
+}
+
+/// Ordered component encoders fused back to one latent feature vector.
+#[derive(Module, Debug)]
+pub struct MixedEncoder {
+    pub parts: Vec<MixedPart>,
+    pub fuse: Linear,
+}
+
+impl MixedEncoder {
+    /// Checked compatibility constructor for a declaration-ordered flat payload.
+    /// All descriptor, derived-width, and aggregate parameter-byte checks complete
+    /// before the first Burn allocation.
+    pub fn try_new_compat(
+        parts: &[MixedComponentDescriptor],
+        flat_dim: usize,
+        hidden: usize,
+        latent: usize,
+        device: &Device,
+    ) -> Result<Self, ConfigError> {
+        require_positive("mixed encoder dimensions", &[flat_dim, hidden, latent])?;
+        if parts.is_empty() {
+            return Err(invalid("mixed encoder components", "must not be empty"));
+        }
+        let mut cursor = 0usize;
+        let mut parameters = Vec::with_capacity(parts.len() + 1);
+        for part in parts {
+            let (offset, len, count) = match *part {
+                MixedComponentDescriptor::State { offset, dim } => {
+                    require_positive("mixed state dimensions", &[dim])?;
+                    (
+                        offset,
+                        dim,
+                        linear_parameters(dim, hidden, "mixed parameter count")?
+                            .checked_add(linear_parameters(
+                                hidden,
+                                latent,
+                                "mixed parameter count",
+                            )?)
+                            .ok_or(ConfigError::DimensionOverflow {
+                                field: "mixed parameter count",
+                            })?,
+                    )
+                }
+                MixedComponentDescriptor::Pixels {
+                    offset,
+                    channels,
+                    height,
+                    width,
+                } => {
+                    require_positive("mixed pixel dimensions", &[channels, height, width])?;
+                    let len =
+                        checked_product(&[channels, height, width], "mixed pixel component width")?;
+                    let h = height.div_ceil(2).div_ceil(2);
+                    let w = width.div_ceil(2).div_ceil(2);
+                    let head_width = checked_product(&[32, h, w], "mixed pixel derived width")?;
+                    let conv1 = channels
+                        .checked_mul(144)
+                        .and_then(|n| n.checked_add(16))
+                        .ok_or(ConfigError::DimensionOverflow {
+                            field: "mixed parameter count",
+                        })?;
+                    let conv2 = 32 * 16 * 9 + 32;
+                    let head = linear_parameters(head_width, latent, "mixed parameter count")?;
+                    let count = checked_sum(&[conv1, conv2, head], "mixed parameter count")?;
+                    (offset, len, count)
+                }
+            };
+            if offset != cursor {
+                return Err(invalid(
+                    "mixed component offset",
+                    "components must be contiguous and ordered",
+                ));
+            }
+            cursor = cursor
+                .checked_add(len)
+                .ok_or(ConfigError::DimensionOverflow {
+                    field: "mixed observation width",
+                })?;
+            if cursor > flat_dim {
+                return Err(invalid(
+                    "mixed observation width",
+                    "component range exceeds flat width",
+                ));
+            }
+            parameters.push(count);
+        }
+        if cursor != flat_dim {
+            return Err(invalid(
+                "mixed observation width",
+                "component ranges must cover flat width",
+            ));
+        }
+        let fuse_width = parts
+            .len()
+            .checked_mul(latent)
+            .ok_or(ConfigError::DimensionOverflow {
+                field: "mixed fuse width",
+            })?;
+        let fuse = linear_parameters(fuse_width, latent, "mixed parameter count")?;
+        parameters.push(fuse);
+        checked_parameter_bytes(&parameters, "mixed parameter bytes")?;
+
+        let modules = parts
+            .iter()
+            .map(|part| match *part {
+                MixedComponentDescriptor::State { offset, dim } => {
+                    MixedPart::State(MixedStatePart {
+                        mlp: Mlp::new(dim, hidden, latent, device),
+                        offset,
+                        dim,
+                    })
+                }
+                MixedComponentDescriptor::Pixels {
+                    offset,
+                    channels,
+                    height,
+                    width,
+                } => MixedPart::Pixels(MixedPixelsPart {
+                    conv: ConvEncoder::new(channels, height, width, latent, device),
+                    offset,
+                    len: channels * height * width,
+                }),
+            })
+            .collect();
+        Ok(Self {
+            parts: modules,
+            fuse: LinearConfig::new(fuse_width, latent).init(device),
+        })
+    }
+
+    /// `obs:[batch, flat_dim] -> [batch, latent]`.
+    pub fn forward(&self, obs: Tensor<2>) -> Tensor<2> {
+        let batch = obs.dims()[0];
+        let features = self
+            .parts
+            .iter()
+            .map(|part| match part {
+                MixedPart::State(p) => p
+                    .mlp
+                    .forward(obs.clone().slice([0..batch, p.offset..p.offset + p.dim])),
+                MixedPart::Pixels(p) => p
+                    .conv
+                    .forward_flat(obs.clone().slice([0..batch, p.offset..p.offset + p.len])),
+            })
+            .collect();
+        self.fuse.forward(Tensor::cat(features, 1))
+    }
+}
+
+/// Minimal GRU cell (Burn's public `Gru::forward` only returns the hidden
+/// sequence, not the final state, so we own a single-step cell).
+#[derive(Module, Debug)]
+pub struct GruCell {
+    update: Linear,
+    reset: Linear,
+    candidate: Linear,
+}
+
+impl GruCell {
+    /// Fallible compatibility constructor for downstream composition.
+    /// Checks positive dimensions, derived input width, and total F32 parameter
+    /// bytes before creating any Burn parameters.
+    pub fn try_new_compat(
+        d_in: usize,
+        d_hidden: usize,
+        device: &Device,
+    ) -> Result<Self, ConfigError> {
+        require_positive("GRU dimensions", &[d_in, d_hidden])?;
+        let width = d_in
+            .checked_add(d_hidden)
+            .ok_or(ConfigError::DimensionOverflow {
+                field: "GRU derived width",
+            })?;
+        let one = linear_parameters(width, d_hidden, "GRU parameter count")?;
+        let total = one.checked_mul(3).ok_or(ConfigError::DimensionOverflow {
+            field: "GRU parameter count",
+        })?;
+        checked_parameter_bytes(&[total], "GRU parameter bytes")?;
+        Ok(Self::new(d_in, d_hidden, device))
+    }
+
+    pub(crate) fn new(d_in: usize, d_hidden: usize, device: &Device) -> Self {
+        Self {
+            update: LinearConfig::new(d_in + d_hidden, d_hidden).init(device),
+            reset: LinearConfig::new(d_in + d_hidden, d_hidden).init(device),
+            candidate: LinearConfig::new(d_in + d_hidden, d_hidden).init(device),
+        }
+    }
+    pub(crate) fn new_keyed(
+        d_in: usize,
+        d_hidden: usize,
+        device: &Device,
+        key: crate::internal::random::NoiseKey,
+        stream: crate::internal::random::StreamId,
+    ) -> Self {
+        let width = d_in + d_hidden;
+        Self {
+            update: keyed_linear(width, d_hidden, device, key, stream, "gru.update"),
+            reset: keyed_linear(width, d_hidden, device, key, stream, "gru.reset"),
+            candidate: keyed_linear(width, d_hidden, device, key, stream, "gru.candidate"),
+        }
+    }
+    /// `x:[B,d_in], h:[B,d_hidden] -> h':[B,d_hidden]`.
+    pub fn step(&self, x: Tensor<2>, h: Tensor<2>) -> Tensor<2> {
+        let xh = Tensor::cat(vec![x.clone(), h.clone()], 1);
+        let z = sigmoid(self.update.forward(xh.clone()));
+        let r = sigmoid(self.reset.forward(xh));
+        let xr = Tensor::cat(vec![x, r.mul(h.clone())], 1);
+        let n = tanh(self.candidate.forward(xr));
+        // h' = (1 - z) * n + z * h
+        z.clone().neg().add_scalar(1.0).mul(n) + z.mul(h)
+    }
+}
+
+fn invalid(field: &'static str, reason: &'static str) -> ConfigError {
+    ConfigError::Invalid { field, reason }
+}
+
+fn require_positive(field: &'static str, values: &[usize]) -> Result<(), ConfigError> {
+    if values.contains(&0) {
+        return Err(invalid(field, "dimensions must be greater than zero"));
+    }
+    Ok(())
+}
+
+fn checked_product(values: &[usize], field: &'static str) -> Result<usize, ConfigError> {
+    values
+        .iter()
+        .try_fold(1usize, |value, next| value.checked_mul(*next))
+        .ok_or(ConfigError::DimensionOverflow { field })
+}
+
+fn checked_sum(values: &[usize], field: &'static str) -> Result<usize, ConfigError> {
+    values
+        .iter()
+        .try_fold(0usize, |value, next| value.checked_add(*next))
+        .ok_or(ConfigError::DimensionOverflow { field })
+}
+
+fn linear_parameters(
+    input: usize,
+    output: usize,
+    field: &'static str,
+) -> Result<usize, ConfigError> {
+    input
+        .checked_mul(output)
+        .and_then(|weights| weights.checked_add(output))
+        .ok_or(ConfigError::DimensionOverflow { field })
+}
+
+fn checked_parameter_bytes(counts: &[usize], field: &'static str) -> Result<(), ConfigError> {
+    let elements = checked_sum(counts, field)?;
+    let bytes = elements
+        .checked_mul(std::mem::size_of::<f32>())
+        .ok_or(ConfigError::DimensionOverflow { field })?;
+    if bytes > isize::MAX as usize {
+        return Err(invalid(
+            field,
+            "F32 parameter allocation exceeds isize::MAX bytes",
+        ));
+    }
+    Ok(())
+}
+
+fn keyed_linear(
+    d_in: usize,
+    d_out: usize,
+    device: &Device,
+    key: crate::internal::random::NoiseKey,
+    stream: crate::internal::random::StreamId,
+    path: &str,
+) -> Linear {
+    let bound = 1.0 / (d_in as f32).sqrt();
+    Linear {
+        weight: Param::from_tensor(keyed_tensor(
+            [d_in, d_out],
+            &format!("{path}.weight"),
+            bound,
+            device,
+            key,
+            stream,
+        )),
+        bias: Some(Param::from_tensor(keyed_tensor(
+            [d_out],
+            &format!("{path}.bias"),
+            bound,
+            device,
+            key,
+            stream,
+        ))),
+    }
+}
+
+fn keyed_conv(
+    channels_in: usize,
+    channels_out: usize,
+    device: &Device,
+    key: crate::internal::random::NoiseKey,
+    stream: crate::internal::random::StreamId,
+    path: &str,
+) -> Conv2d {
+    let fan_in = channels_in * 3 * 3;
+    let bound = 1.0 / (fan_in as f32).sqrt();
+    Conv2d {
+        weight: Param::from_tensor(keyed_tensor(
+            [channels_out, channels_in, 3, 3],
+            &format!("{path}.weight"),
+            bound,
+            device,
+            key,
+            stream,
+        )),
+        bias: Some(Param::from_tensor(keyed_tensor(
+            [channels_out],
+            &format!("{path}.bias"),
+            bound,
+            device,
+            key,
+            stream,
+        ))),
+        stride: [2, 2],
+        kernel_size: [3, 3],
+        dilation: [1, 1],
+        groups: 1,
+        padding: PaddingConfig2d::Same,
+    }
+}
+
+fn keyed_tensor<const D: usize>(
+    dims: [usize; D],
+    path: &str,
+    bound: f32,
+    device: &Device,
+    key: crate::internal::random::NoiseKey,
+    stream: crate::internal::random::StreamId,
+) -> Tensor<D> {
+    let elements = dims.iter().product::<usize>();
+    let values = (0..elements)
+        .map(|index| {
+            crate::internal::random::parameter_uniform(
+                key,
+                stream,
+                path,
+                index as u64,
+                -bound,
+                bound,
+            )
+        })
+        .collect();
+    Tensor::from_data(burn::tensor::TensorData::new(values, dims), device)
+}

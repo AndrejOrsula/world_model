@@ -1,0 +1,153 @@
+use thiserror::Error;
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ConfigError {
+    #[error("configuration field {field} has invalid value: {reason}")]
+    Invalid {
+        field: &'static str,
+        reason: &'static str,
+    },
+    #[error("dimension overflow while resolving {field}")]
+    DimensionOverflow { field: &'static str },
+    #[error("configuration field {field} is required and cannot be cleared")]
+    ClearRequired { field: &'static str },
+}
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ObjectiveError {
+    #[error("objective field {field} has invalid value: {reason}")]
+    Invalid {
+        field: &'static str,
+        reason: &'static str,
+    },
+}
+
+#[cfg(feature = "training")]
+#[derive(Debug, Error, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum RecipeError {
+    #[error("recipe field {field} must be finite and nonnegative")]
+    InvalidWeight { field: &'static str },
+    #[error("recipe learning_rate must be finite and positive")]
+    InvalidLearningRate,
+}
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DataError {
+    #[error("{field} has shape {actual:?}, expected {expected:?}")]
+    Shape {
+        field: &'static str,
+        expected: Vec<usize>,
+        actual: Vec<usize>,
+    },
+    #[error("{field} contains a non-finite value at index {index}")]
+    NonFinite { field: &'static str, index: usize },
+    #[error("{field} has invalid value at index {index}")]
+    InvalidValue { field: &'static str, index: usize },
+    #[error("unsupported data capability: {capability}")]
+    UnsupportedCapability { capability: &'static str },
+    #[error("dimension product overflow while validating {field}")]
+    DimensionOverflow { field: &'static str },
+    #[error("data exceeds the {what} limit")]
+    Limit { what: &'static str },
+    #[error("tensor readback failed for {field}")]
+    TensorReadback { field: &'static str },
+}
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ModelError {
+    #[error("carry belongs to a different model weight revision")]
+    StaleCarry,
+    #[error(
+        "state configuration digest {actual:#034x} does not match model configuration {expected:#034x}"
+    )]
+    ConfigMismatch { expected: u128, actual: u128 },
+    #[error("state configuration identity does not match the model configuration")]
+    SemanticIdentityMismatch,
+    #[error("carry belongs to a different device")]
+    DeviceMismatch,
+    #[error("invalid model input: {0}")]
+    InvalidInput(&'static str),
+    #[error("model operation exceeds the {what} limit")]
+    Limit { what: &'static str },
+    #[error("{field} has shape {actual:?}, expected {expected:?}")]
+    Shape {
+        field: &'static str,
+        expected: Vec<usize>,
+        actual: Vec<usize>,
+    },
+    #[error("tensor readback failed for {0}")]
+    TensorReadback(&'static str),
+}
+
+#[cfg(feature = "checkpoint")]
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum SnapshotError {
+    #[error("invalid checkpoint manifest: {reason}")]
+    Manifest { reason: String },
+    #[error("invalid checkpoint JSON")]
+    Json(#[from] serde_json::Error),
+    #[error("invalid checkpoint JSON at {path}")]
+    JsonPath {
+        path: String,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("unsupported checkpoint format version {0}")]
+    Version(u32),
+    #[error("checkpoint weight digest does not match manifest")]
+    Digest,
+    #[error("invalid checkpoint weights: {reason}")]
+    Weights { reason: &'static str },
+    #[error("invalid SafeTensors data")]
+    SafeTensors(#[source] safetensors::SafeTensorError),
+    #[error("checkpoint exceeds {what} limit")]
+    Limit { what: &'static str },
+    #[error("checkpoint does not match requested model configuration")]
+    ConfigMismatch,
+    #[error("trainer recipe does not match checkpoint recipe")]
+    RecipeMismatch,
+    #[error("invalid trainer optimizer record: {reason}")]
+    Optimizer { reason: String },
+    #[error("trainer checkpoint is missing optimizer state for parameter {path:?}")]
+    MissingOptimizerState { path: String },
+    #[error("optimizer state has {state_tensors} tensors at fit step {fit_steps}")]
+    OptimizerProgressMismatch {
+        fit_steps: u64,
+        state_tensors: usize,
+    },
+    #[error("duplicate trainer RNG stream {stream:?}")]
+    #[cfg(feature = "training")]
+    DuplicateRngStream {
+        stream: crate::snapshot::TrainerStream,
+    },
+    #[error("optimizer record codec failed")]
+    BurnPack(#[source] burn_pack::Error),
+    #[error("Burn optimizer record failed")]
+    BurnRecord(#[source] burn::store::RecordError),
+    #[error("checkpoint store operation failed")]
+    Store(#[source] burn_store::SafetensorsStoreError),
+    #[error("backend device query failed: {reason}")]
+    Backend { reason: String },
+}
+
+#[cfg(feature = "training")]
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum FitError {
+    #[error(transparent)]
+    Model(#[from] ModelError),
+    #[error(transparent)]
+    Data(#[from] DataError),
+    #[error(transparent)]
+    Objective(#[from] ObjectiveError),
+    #[error(transparent)]
+    Recipe(#[from] RecipeError),
+    #[error("fitter step counter exhausted")]
+    StepCounterOverflow,
+}

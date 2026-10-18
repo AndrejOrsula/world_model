@@ -1,0 +1,45 @@
+#![cfg(feature = "flex")]
+
+use burn::{
+    module::{Module, ModuleVisitor, Param},
+    tensor::{Device, Tensor},
+};
+use world_model::{
+    config::Field,
+    dynamics::{ConfigInput, Init, Model},
+};
+
+struct Values(Vec<Vec<f32>>);
+
+impl ModuleVisitor for Values {
+    fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+        self.0
+            .push(param.val().into_data().try_to_vec::<f32>().unwrap());
+    }
+}
+
+fn values(model: &Model) -> Vec<Vec<f32>> {
+    let mut values = Values(Vec::new());
+    model.visit(&mut values);
+    values.0
+}
+
+#[test]
+fn compat_init_is_bit_identical_to_the_existing_build_model_path() {
+    let device = Device::flex();
+    let config = ConfigInput::resolve_layers(&[ConfigInput {
+        hidden: Field::Set(8),
+        groups: Field::Set(2),
+        classes: Field::Set(3),
+        feature: Field::Set(8),
+        ..Default::default()
+    }])
+    .unwrap();
+
+    device.seed(0x91);
+    let compat = config.build_model_with_init(&device, Init::Compat);
+    let compat_values = values(&compat);
+    device.seed(0x91);
+    let previous = config.build_model(&device);
+    assert_eq!(compat_values, values(&previous));
+}

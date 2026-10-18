@@ -1,0 +1,453 @@
+#![cfg(all(feature = "training", feature = "flex"))]
+
+use burn::tensor::Device;
+use world_model::{
+    config::Field,
+    data::{
+        ActionSchema, BatchShape, PackedTargetBlock, TransitionDataInput, TransitionMetadata,
+        ValidatedTransitionBatch,
+    },
+    dynamics::{ConfigInput, Fitter, Init, Noise, NoiseKey, Objective, Recipe, StreamId},
+};
+
+fn config() -> world_model::dynamics::ResolvedConfig {
+    ConfigInput::resolve_layers(&[ConfigInput {
+        hidden: Field::Set(8),
+        groups: Field::Set(2),
+        classes: Field::Set(3),
+        feature: Field::Set(8),
+        n_actions: Field::Set(1),
+        action_schema: Field::Set(ActionSchema::Continuous {
+            lower_bounds: vec![-1.0],
+            upper_bounds: vec![1.0],
+            units: vec!["control".into()],
+            preprocessing: "identity".into(),
+        }),
+        ..Default::default()
+    }])
+    .unwrap()
+}
+
+fn batch(with_successors: bool) -> ValidatedTransitionBatch {
+    let successors = with_successors.then(|| {
+        PackedTargetBlock::new(vec![0, 1], 4, vec![0.2, 0.3, 0.4, 0.5, 0.3, 0.4, 0.5, 0.6])
+    });
+    ValidatedTransitionBatch::try_from(TransitionDataInput::new(
+        BatchShape::new(1, 2, 4, 1),
+        vec![0.1, 0.2, 0.3, 0.4, 0.2, 0.3, 0.4, 0.5],
+        vec![0.0, 0.5],
+        vec![true, true],
+        Some(ActionSchema::Continuous {
+            lower_bounds: vec![-1.0],
+            upper_bounds: vec![1.0],
+            units: vec!["control".into()],
+            preprocessing: "identity".into(),
+        }),
+        successors,
+        None,
+        None,
+        None,
+        TransitionMetadata::default(),
+    ))
+    .unwrap()
+}
+
+fn one_row_batch() -> ValidatedTransitionBatch {
+    ValidatedTransitionBatch::try_from(TransitionDataInput::new(
+        BatchShape::new(1, 1, 4, 1),
+        vec![0.1, 0.2, 0.3, 0.4],
+        vec![0.0],
+        vec![true],
+        Some(ActionSchema::Continuous {
+            lower_bounds: vec![-1.0],
+            upper_bounds: vec![1.0],
+            units: vec!["control".into()],
+            preprocessing: "identity".into(),
+        }),
+        None,
+        None,
+        None,
+        None,
+        TransitionMetadata::default(),
+    ))
+    .unwrap()
+}
+
+fn noise(stream: u64) -> Noise {
+    Noise::Keyed {
+        key: NoiseKey::new(0x1234),
+        stream: StreamId::new(stream),
+    }
+}
+
+#[test]
+fn recipe_is_named_versioned_and_rejects_invalid_weights() {
+    let recipe = Recipe::controlled_reconstruction_kl_v1(Objective::default());
+    assert_eq!(
+        recipe.recipe_name(),
+        "dynamics_controlled_reconstruction_kl_v1"
+    );
+    assert_eq!(recipe.recipe_version(), 1);
+    assert_eq!(recipe.objective().kl_scale(), 0.2);
+    assert!(recipe.clone().with_reconstruction_weight(f32::NAN).is_err());
+    assert!(recipe.clone().with_reconstruction_weight(-1.0).is_err());
+    assert!(recipe.clone().with_learning_rate(0.0).is_err());
+    assert!(recipe.with_learning_rate(f64::INFINITY).is_err());
+    let no_loss = Recipe::new(Objective::new(0.1, 0.8, 0.0).unwrap())
+        .with_reconstruction_weight(0.0)
+        .unwrap();
+    assert!(Fitter::new(config(), no_loss, &Device::flex().autodiff()).is_err());
+}
+
+#[test]
+fn one_step_updates_revision_and_emits_finite_async_report() {
+    let device = Device::flex().autodiff();
+    let config = config();
+    let mut fitter = Fitter::new(config, Recipe::default(), &device).unwrap();
+    let previous_revision = fitter.model().revision();
+    let outcome = fitter.step(&batch(false), noise(0)).unwrap();
+    assert_eq!(fitter.fit_steps(), 1);
+    assert_ne!(previous_revision, outcome.revision);
+    assert_eq!(outcome.revision, fitter.model().revision());
+    let report = block_on(outcome.loss_report()).unwrap();
+    assert!(report.reconstruction.is_finite());
+    assert!(report.kl.is_finite());
+    assert!(report.reconstruction >= 0.0);
+    assert!(report.kl >= 0.0);
+}
+
+#[test]
+fn empty_valid_population_fails_before_optimizer_or_revision_changes() {
+    let device = Device::flex().autodiff();
+    let config = config();
+    let empty = ValidatedTransitionBatch::try_from(TransitionDataInput::new(
+        BatchShape::new(1, 2, 4, 1),
+        vec![0.0; 8],
+        vec![0.0; 2],
+        vec![false, false],
+        Some(ActionSchema::Continuous {
+            lower_bounds: vec![-1.0],
+            upper_bounds: vec![1.0],
+            units: vec!["control".into()],
+            preprocessing: "identity".into(),
+        }),
+        None,
+        None,
+        None,
+        None,
+        TransitionMetadata::default(),
+    ))
+    .unwrap();
+    let mut fitter = Fitter::new(config, Recipe::default(), &device).unwrap();
+    let revision = fitter.model().revision();
+    assert!(fitter.step(&empty, noise(0)).is_err());
+    assert_eq!(fitter.fit_steps(), 0);
+    assert_eq!(fitter.model().revision(), revision);
+}
+
+#[test]
+fn v1_ignores_optional_successor_labels() {
+    let device = Device::flex().autodiff();
+    let config = config();
+    let mut without = Fitter::new_with_init(
+        config.clone(),
+        Recipe::default(),
+        &device,
+        Init::Keyed(NoiseKey::new(31)),
+    )
+    .unwrap();
+    let mut with = Fitter::new_with_init(
+        config,
+        Recipe::default(),
+        &device,
+        Init::Keyed(NoiseKey::new(31)),
+    )
+    .unwrap();
+    let a = without.step(&batch(false), noise(4)).unwrap();
+    let b = with.step(&batch(true), noise(4)).unwrap();
+    assert_eq!(
+        tensor_bits(a.losses.reconstruction),
+        tensor_bits(b.losses.reconstruction)
+    );
+    assert_eq!(tensor_bits(a.losses.kl), tensor_bits(b.losses.kl));
+}
+
+#[cfg(feature = "checkpoint")]
+#[test]
+fn step_changes_active_weights_and_leaves_excluded_heads_unchanged() {
+    let device = Device::flex().autodiff();
+    let config = config();
+    let mut fitter = Fitter::new(config, Recipe::default(), &device).unwrap();
+    let before = fitter.model().save_checkpoint().unwrap();
+    drop(fitter.step(&batch(false), noise(6)).unwrap());
+    let after = fitter.model().save_checkpoint().unwrap();
+    assert_ne!(before.weights(), after.weights());
+
+    let before_tensors = safetensors::SafeTensors::deserialize(before.weights()).unwrap();
+    let after_tensors = safetensors::SafeTensors::deserialize(after.weights()).unwrap();
+    let mut saw_reward = false;
+    let mut saw_continue = false;
+    for name in before_tensors.names() {
+        let excluded = if name.contains("continue_head") {
+            saw_continue = true;
+            true
+        } else if name.contains("reward") {
+            saw_reward = true;
+            true
+        } else {
+            false
+        };
+        if excluded {
+            assert_eq!(
+                before_tensors.tensor(name).unwrap().data(),
+                after_tensors.tensor(name).unwrap().data(),
+                "excluded head changed: {name}"
+            );
+        }
+    }
+    assert!(saw_reward, "reward head weights were not inspected");
+    assert!(saw_continue, "continuation head weights were not inspected");
+}
+
+fn tensor_bits(tensor: burn::tensor::Tensor<1>) -> Vec<u32> {
+    tensor
+        .into_data()
+        .try_to_vec::<f32>()
+        .unwrap()
+        .into_iter()
+        .map(f32::to_bits)
+        .collect()
+}
+
+#[cfg(feature = "checkpoint")]
+#[test]
+fn trainer_checkpoint_restores_optimizer_recipe_and_keyed_next_step() {
+    use world_model::snapshot::{RngSnapshot, SnapshotLimits, StreamCursor, TrainerStream};
+
+    let device = Device::flex().autodiff();
+    let config = config();
+    let recipe = Recipe::default();
+    let mut uninterrupted = Fitter::new_with_init(
+        config.clone(),
+        recipe.clone(),
+        &device,
+        Init::Keyed(NoiseKey::new(73)),
+    )
+    .unwrap();
+    let mut split = Fitter::new_with_init(
+        config.clone(),
+        recipe.clone(),
+        &device,
+        Init::Keyed(NoiseKey::new(73)),
+    )
+    .unwrap();
+    let data = batch(false);
+    for step in 0..3 {
+        drop(uninterrupted.step(&data, noise(step)).unwrap());
+        drop(split.step(&data, noise(step)).unwrap());
+    }
+    let rng = RngSnapshot::try_new(
+        NoiseKey::new(0x1234),
+        vec![StreamCursor::new(
+            TrainerStream::Minibatch,
+            StreamId::new(91),
+            3,
+        )],
+    )
+    .unwrap();
+    let (inference, trainer) = split.save_trainer(Some(&rng)).unwrap();
+    let mut inconsistent: serde_json::Value =
+        serde_json::from_str(trainer.manifest_json()).unwrap();
+    inconsistent["progress"]["fit_steps"] = serde_json::json!(0);
+    assert!(
+        world_model::snapshot::TrainerCheckpoint::from_parts(
+            serde_json::to_string(&inconsistent).unwrap(),
+            trainer.optimizer_bytes().to_vec(),
+            SnapshotLimits::default(),
+        )
+        .is_err()
+    );
+    let different_recipe = Recipe::default().with_learning_rate(0.002).unwrap();
+    assert!(matches!(
+        Fitter::restore(
+            config.clone(),
+            different_recipe,
+            &device,
+            inference.clone(),
+            trainer.clone(),
+            SnapshotLimits::default(),
+        ),
+        Err(world_model::error::SnapshotError::RecipeMismatch)
+    ));
+    let (mut resumed, restored_rng) = Fitter::restore(
+        config,
+        recipe,
+        &device,
+        inference.clone(),
+        trainer.clone(),
+        SnapshotLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(resumed.fit_steps(), 3);
+    assert_eq!(restored_rng, Some(rng));
+
+    for step in 3..6 {
+        let full = uninterrupted.step(&data, noise(step)).unwrap();
+        let next = resumed.step(&data, noise(step)).unwrap();
+        assert_eq!(
+            tensor_bits(full.losses.reconstruction),
+            tensor_bits(next.losses.reconstruction)
+        );
+        assert_eq!(tensor_bits(full.losses.kl), tensor_bits(next.losses.kl));
+    }
+    let (full_weights, _) = uninterrupted.save_trainer(None).unwrap();
+    let (resumed_weights, _) = resumed.save_trainer(None).unwrap();
+    assert_eq!(full_weights.weights(), resumed_weights.weights());
+}
+
+#[cfg(feature = "checkpoint")]
+#[test]
+fn trainer_restore_tracks_parameters_for_each_enabled_loss_term() {
+    use world_model::snapshot::SnapshotLimits;
+
+    let device = Device::flex().autodiff();
+    let config = config();
+    let data = batch(false);
+    for (reconstruction_weight, kl_scale) in [(1.0, 0.0), (0.0, 0.2)] {
+        let recipe = Recipe::new(Objective::new(0.1, 0.8, kl_scale).unwrap())
+            .with_reconstruction_weight(reconstruction_weight)
+            .unwrap();
+        let mut uninterrupted = Fitter::new_with_init(
+            config.clone(),
+            recipe.clone(),
+            &device,
+            Init::Keyed(NoiseKey::new(101)),
+        )
+        .unwrap();
+        let mut split = Fitter::new_with_init(
+            config.clone(),
+            recipe.clone(),
+            &device,
+            Init::Keyed(NoiseKey::new(101)),
+        )
+        .unwrap();
+        drop(uninterrupted.step(&data, noise(0)).unwrap());
+        drop(split.step(&data, noise(0)).unwrap());
+        let (inference, trainer) = split.save_trainer(None).unwrap();
+        let (mut resumed, _) = Fitter::restore(
+            config.clone(),
+            recipe,
+            &device,
+            inference,
+            trainer,
+            SnapshotLimits::default(),
+        )
+        .unwrap();
+        drop(uninterrupted.step(&data, noise(1)).unwrap());
+        drop(resumed.step(&data, noise(1)).unwrap());
+        let (full, _) = uninterrupted.save_trainer(None).unwrap();
+        let (restored, _) = resumed.save_trainer(None).unwrap();
+        assert_eq!(full.weights(), restored.weights());
+    }
+}
+
+#[cfg(feature = "checkpoint")]
+#[test]
+fn one_row_trainer_checkpoint_resumes_before_gru_has_optimizer_state() {
+    use world_model::snapshot::SnapshotLimits;
+
+    let device = Device::flex().autodiff();
+    let config = config();
+    let recipe = Recipe::default();
+    let mut uninterrupted = Fitter::new_with_init(
+        config.clone(),
+        recipe.clone(),
+        &device,
+        Init::Keyed(NoiseKey::new(151)),
+    )
+    .unwrap();
+    let mut split = Fitter::new_with_init(
+        config.clone(),
+        recipe.clone(),
+        &device,
+        Init::Keyed(NoiseKey::new(151)),
+    )
+    .unwrap();
+    let singleton = one_row_batch();
+    drop(uninterrupted.step(&singleton, noise(0)).unwrap());
+    drop(split.step(&singleton, noise(0)).unwrap());
+
+    let (inference, trainer) = split.save_trainer(None).unwrap();
+    let mut missing_slot_manifest: serde_json::Value =
+        serde_json::from_str(trainer.manifest_json()).unwrap();
+    let parameter_paths = missing_slot_manifest["optimizer"]["parameter_paths"]
+        .as_array_mut()
+        .unwrap();
+    assert!(parameter_paths.len() > 1);
+    parameter_paths.remove(0);
+    let missing_slot = world_model::snapshot::TrainerCheckpoint::from_parts(
+        serde_json::to_string(&missing_slot_manifest).unwrap(),
+        trainer.optimizer_bytes().to_vec(),
+        SnapshotLimits::default(),
+    )
+    .unwrap();
+    assert!(
+        Fitter::restore(
+            config.clone(),
+            recipe.clone(),
+            &device,
+            inference.clone(),
+            missing_slot,
+            SnapshotLimits::default(),
+        )
+        .is_err()
+    );
+    let (mut resumed, _) = Fitter::restore(
+        config,
+        recipe,
+        &device,
+        inference,
+        trainer,
+        SnapshotLimits::default(),
+    )
+    .unwrap();
+
+    let sequence = batch(false);
+    let full = uninterrupted.step(&sequence, noise(1)).unwrap();
+    let next = resumed.step(&sequence, noise(1)).unwrap();
+    assert_eq!(
+        tensor_bits(full.losses.reconstruction),
+        tensor_bits(next.losses.reconstruction)
+    );
+    assert_eq!(tensor_bits(full.losses.kl), tensor_bits(next.losses.kl));
+    let (full_weights, _) = uninterrupted.save_trainer(None).unwrap();
+    let (resumed_weights, _) = resumed.save_trainer(None).unwrap();
+    assert_eq!(full_weights.weights(), resumed_weights.weights());
+}
+
+fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    use std::{
+        pin::pin,
+        sync::Arc,
+        task::{Context, Poll, Wake, Waker},
+        thread,
+    };
+    struct ThreadWake(thread::Thread);
+    impl Wake for ThreadWake {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = Waker::from(Arc::new(ThreadWake(thread::current())));
+    let mut context = Context::from_waker(&waker);
+    let mut future = pin!(future);
+    loop {
+        match future.as_mut().poll(&mut context) {
+            Poll::Ready(output) => return output,
+            Poll::Pending => thread::park(),
+        }
+    }
+}

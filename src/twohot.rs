@@ -1,0 +1,161 @@
+//! Symlog + two-hot value encoding (a robust value head). The critic
+//! predicts a categorical distribution over a fixed grid of bins placed in
+//! *symlog* space; a scalar target `y` is encoded as a two-hot vector over its two
+//! nearest bins, and the predicted value is read back as `symexp` of the
+//! distribution's expected bin coordinate. This decouples value learning from the
+//! reward/return magnitude (symlog compresses large values) and turns the
+//! regression into a well-behaved classification (cross-entropy on the two-hot
+//! target), which is markedly more stable than MSE on a raw scalar.
+//!
+//! All host-side and deterministic — no RNG, no backend dependence — so it does
+//! not perturb the seeded init stream. The differentiable cross-entropy itself is
+//! assembled by the caller from `log_softmax(logits)` and the two-hot target
+//! tensor built here.
+
+/// `symlog(x) = sign(x) * ln(|x| + 1)` — a smooth, invertible compression that is
+/// near-linear around 0 and logarithmic in the tails.
+pub fn symlog(x: f32) -> f32 {
+    x.signum() * x.abs().ln_1p()
+}
+
+/// Inverse of [`symlog`]: `symexp(x) = sign(x) * (exp(|x|) - 1)`.
+pub fn symexp(x: f32) -> f32 {
+    x.signum() * x.abs().exp_m1()
+}
+
+/// A two-hot codec over `bins` evenly-spaced coordinates in symlog space spanning
+/// `[-range, range]`.
+///
+/// `try_new` accepts grids whose indices and coordinates are representable in `f32`,
+/// and whose endpoints have a finite inverse symlog. `new` panics when these conditions
+/// do not hold.
+#[derive(Clone, Debug)]
+pub struct Twohot {
+    coords: Vec<f32>,
+    lo: f32,
+    step: f32,
+}
+
+/// A two-hot grid cannot be represented by the codec's `f32` arithmetic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum TwohotError {
+    /// The codec needs at least two bins, and `f32` must represent every bin index.
+    #[error("two-hot bin count must be between 2 and 2^24")]
+    InvalidBins,
+    /// The range, grid spacing, coordinates, or inverse symlog is not representable.
+    #[error("two-hot grid is not representable with finite inverse symlog")]
+    UnrepresentableGrid,
+}
+
+pub(crate) const MAX_EXACT_BINS: usize = 1 << 24;
+
+/// Check representability using the same coordinate arithmetic as `Twohot::new`.
+/// This runs before the coordinate vector is allocated.
+pub(crate) fn validate_grid(bins: usize, range: f32) -> Result<(), TwohotError> {
+    if !(2..=MAX_EXACT_BINS).contains(&bins) {
+        return Err(TwohotError::InvalidBins);
+    }
+    if !range.is_finite() || range <= 0.0 || !range.exp_m1().is_finite() {
+        return Err(TwohotError::UnrepresentableGrid);
+    }
+
+    let lo = -range;
+    let hi = range;
+    let step = (hi - lo) / (bins as f32 - 1.0);
+    if !step.is_finite() || step <= 0.0 {
+        return Err(TwohotError::UnrepresentableGrid);
+    }
+
+    let mut previous = lo;
+    for i in 1..bins {
+        let coord = lo + step * i as f32;
+        if !coord.is_finite() || coord <= previous {
+            return Err(TwohotError::UnrepresentableGrid);
+        }
+        previous = coord;
+    }
+    if !previous.abs().exp_m1().is_finite() {
+        return Err(TwohotError::UnrepresentableGrid);
+    }
+    Ok(())
+}
+
+impl Twohot {
+    /// Construct a codec over a representable, strictly increasing `f32` grid.
+    pub fn try_new(bins: usize, range: f32) -> Result<Self, TwohotError> {
+        validate_grid(bins, range)?;
+        let lo = -range;
+        let hi = range;
+        let step = (hi - lo) / (bins as f32 - 1.0);
+        let coords = (0..bins).map(|i| lo + step * i as f32).collect();
+        Ok(Self { coords, lo, step })
+    }
+
+    /// Construct a codec. Panics if the bin count or numeric grid is not representable.
+    pub fn new(bins: usize, range: f32) -> Self {
+        Self::try_new(bins, range).expect("two-hot grid must be representable")
+    }
+
+    pub fn bins(&self) -> usize {
+        self.coords.len()
+    }
+
+    /// Encode a raw scalar target into a two-hot weight vector (length `bins`,
+    /// summing to 1) over the bins straddling `symlog(target)`. `out` must be
+    /// pre-zeroed and `bins` long; `target` must be finite. Targets outside the grid clamp to the
+    /// edge bin.
+    pub fn encode_into(&self, target: f32, out: &mut [f32]) {
+        debug_assert_eq!(out.len(), self.coords.len());
+        let n = self.coords.len();
+        let sy = symlog(target).clamp(self.lo, self.coords[n - 1]);
+        let pos = ((sy - self.lo) / self.step).clamp(0.0, (n - 1) as f32);
+        let i = pos.floor() as usize;
+        if i >= n - 1 {
+            out[n - 1] = 1.0;
+            return;
+        }
+        let frac = pos - i as f32;
+        out[i] = 1.0 - frac;
+        out[i + 1] = frac;
+    }
+
+    /// Decode a probability vector (softmax of the critic logits, length `bins`)
+    /// back to a raw scalar value: `symexp(Σ p_i · coord_i)`. `probs` must be finite, have length
+    /// `bins`, and sum to one.
+    pub fn decode(&self, probs: &[f32]) -> f32 {
+        debug_assert_eq!(probs.len(), self.coords.len());
+        let expected_symlog: f32 = probs.iter().zip(&self.coords).map(|(p, c)| p * c).sum();
+        symexp(expected_symlog)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallible_constructor_rejects_unrepresentable_grids_before_allocation() {
+        for (bins, range) in [
+            (1, 6.0),
+            (2, f32::MAX),
+            (2, 89.0),
+            (MAX_EXACT_BINS, f32::from_bits(1)),
+            (MAX_EXACT_BINS + 1, 6.0),
+        ] {
+            assert!(
+                Twohot::try_new(bins, range).is_err(),
+                "bins={bins}, range={range}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_reward_grid_keeps_its_existing_encoding() {
+        let codec = Twohot::try_new(5, 6.0).unwrap();
+        let mut encoded = [0.0; 5];
+        codec.encode_into(1.0, &mut encoded);
+        assert!((encoded[2] - 0.768_950_94).abs() < 1.0e-6);
+        assert!((encoded[3] - 0.231_049_06).abs() < 1.0e-6);
+        assert_eq!(codec.decode(&[0.0, 0.0, 1.0, 0.0, 0.0]), 0.0);
+    }
+}

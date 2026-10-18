@@ -1,0 +1,844 @@
+#![cfg(feature = "flex")]
+
+use burn::tensor::{Device, Tensor, TensorData};
+use world_model::{
+    config::Field,
+    data::{
+        BatchShape, DeviceTransitionBatchInput, TransitionBatchInput, TransitionDataInput,
+        TransitionMetadata, ValidatedBatch, ValidatedTransitionBatch,
+    },
+    dynamics::ConfigInput,
+    dynamics::{Noise, NoiseKey, StreamId},
+    error::{ConfigError, DataError},
+};
+
+#[test]
+fn sparse_configuration_resolves_layers_and_checks_dimensions() {
+    assert_eq!(
+        world_model::dynamics::DYNAMICS_DEFAULTS_VERSION,
+        "dynamics-defaults-v1"
+    );
+    let first = ConfigInput {
+        hidden: Field::Set(64),
+        ..Default::default()
+    };
+    let second = ConfigInput {
+        hidden: Field::ResetDefault,
+        obs_dim: Field::Set(3),
+        ..Default::default()
+    };
+    let config = ConfigInput::resolve_layers(&[first, second]).unwrap();
+    assert_eq!(config.hidden(), 128);
+    assert_eq!(config.obs_dim(), 3);
+    assert_eq!(
+        config.resolution_report().origin("hidden"),
+        Some(world_model::dynamics::ConfigOrigin::Layer(1))
+    );
+    assert_eq!(
+        config.resolution_report().operation("hidden"),
+        Some(world_model::dynamics::FieldOperation::ResetDefault)
+    );
+    assert_eq!(
+        config.resolution_report().operation("obs_dim"),
+        Some(world_model::dynamics::FieldOperation::Set)
+    );
+    assert_eq!(
+        config.resolution_report().defaults_version(),
+        world_model::dynamics::DYNAMICS_DEFAULTS_VERSION
+    );
+    let defaults = ConfigInput::resolve_layers(&[]).unwrap();
+    assert_eq!(
+        defaults.resolution_report().operation("hidden"),
+        Some(world_model::dynamics::FieldOperation::Default)
+    );
+    assert_eq!(
+        defaults.resolution_report().origin("hidden"),
+        Some(world_model::dynamics::ConfigOrigin::Default)
+    );
+
+    let bad = ConfigInput {
+        groups: Field::Set(0),
+        ..Default::default()
+    };
+    assert!(matches!(
+        ConfigInput::resolve_layers(&[bad]),
+        Err(ConfigError::Invalid {
+            field: "groups",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn model_forecast_carries_revision_and_stales_after_update() {
+    let device = Device::flex();
+    let config = ConfigInput::resolve_layers(&[]).unwrap();
+    let mut model = config.build_model(&device);
+    let carry = model.initial_carry(std::num::NonZeroUsize::new(2).unwrap());
+    let obs = Tensor::from_data(
+        TensorData::new(vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8], [2, 4]),
+        &device,
+    );
+    let posterior = model
+        .observe(
+            &carry,
+            obs,
+            Noise::Keyed {
+                key: NoiseKey::new(7),
+                stream: StreamId::new(11),
+            },
+        )
+        .unwrap();
+    let actions = Tensor::from_data(
+        TensorData::new(vec![1., 0., 0., 1., 1., 0., 0., 1.], [2, 2, 2]),
+        &device,
+    );
+    let forecast = model
+        .forecast_mean_field(&posterior, actions.clone())
+        .unwrap();
+    assert_eq!(forecast.future_observations.dims(), [2, 2, 4]);
+    let again = model
+        .forecast_mean_field(&posterior, actions.clone())
+        .unwrap();
+    assert_eq!(
+        bits(forecast.future_observations.clone()),
+        bits(again.future_observations)
+    );
+    let sampled = model
+        .forecast_sampled(
+            &posterior,
+            actions.clone(),
+            std::num::NonZeroUsize::new(2).unwrap(),
+            Noise::Keyed {
+                key: NoiseKey::new(7),
+                stream: StreamId::new(11),
+            },
+        )
+        .unwrap();
+    assert_eq!(sampled.future_observations.dims(), [2, 2, 2, 4]);
+    let sampled_latents = bits(sampled.future_latents);
+    let intervening = model
+        .forecast_sampled(
+            &posterior,
+            actions.clone(),
+            std::num::NonZeroUsize::new(2).unwrap(),
+            Noise::Keyed {
+                key: NoiseKey::new(99),
+                stream: StreamId::new(3),
+            },
+        )
+        .unwrap();
+    let _unrelated_backend_draws = Tensor::<1>::random(
+        [257],
+        burn::tensor::Distribution::Uniform(0.0, 1.0),
+        (&device, burn::tensor::DType::F32),
+    );
+    let repeated = model
+        .forecast_sampled(
+            &posterior,
+            actions.clone(),
+            std::num::NonZeroUsize::new(2).unwrap(),
+            Noise::Keyed {
+                key: NoiseKey::new(7),
+                stream: StreamId::new(11),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        bits(sampled.future_observations),
+        bits(repeated.future_observations)
+    );
+    assert_eq!(sampled_latents, bits(repeated.future_latents));
+    drop(intervening);
+    let clone = model.clone();
+    assert_eq!(model.revision(), clone.revision());
+    model.mark_updated();
+    assert!(matches!(
+        model.forecast_mean_field(&posterior, actions),
+        Err(world_model::error::ModelError::StaleCarry)
+    ));
+}
+
+#[test]
+fn mean_field_observe_is_deterministic_rng_free_and_history_conditioned() {
+    let device = Device::flex();
+    let config = ConfigInput::resolve_layers(&[ConfigInput {
+        hidden: Field::Set(8),
+        groups: Field::Set(2),
+        classes: Field::Set(3),
+        feature: Field::Set(8),
+        ..Default::default()
+    }])
+    .unwrap();
+    let model = config.build_model_with_init(
+        &device,
+        world_model::dynamics::Init::Keyed(NoiseKey::new(131)),
+    );
+    let carry = model.initial_carry(std::num::NonZeroUsize::new(1).unwrap());
+    let observation =
+        Tensor::from_data(TensorData::new(vec![0.1, -0.3, 0.2, 0.4], [1, 4]), &device);
+    let features = model.encode(observation.clone()).unwrap();
+    let built_in = model
+        .observe_mean_field(&carry, observation.clone())
+        .unwrap();
+    let attached = model.observe_features_mean_field(&carry, features).unwrap();
+    assert_eq!(
+        bits(model.reconstruct(&built_in).unwrap()),
+        bits(model.reconstruct(&attached).unwrap())
+    );
+
+    const RNG_SEED: u64 = 0x91a7;
+    device.seed(RNG_SEED);
+    let _ = model
+        .observe_mean_field(&carry, observation.clone())
+        .unwrap();
+    let sampled_after_mean_field = model
+        .observe(&carry, observation.clone(), Noise::Compat)
+        .unwrap();
+    device.seed(RNG_SEED);
+    let sampled_without_mean_field = model
+        .observe(&carry, observation.clone(), Noise::Compat)
+        .unwrap();
+    assert_eq!(
+        bits(model.reconstruct(&sampled_after_mean_field).unwrap()),
+        bits(model.reconstruct(&sampled_without_mean_field).unwrap())
+    );
+
+    let history_action = Tensor::from_data(TensorData::new(vec![0.7, -0.4], [1, 2]), &device);
+    let history = model.advance(&built_in, history_action).unwrap();
+    let after_history = model.observe_mean_field(&history, observation).unwrap();
+    assert_ne!(
+        bits(model.reconstruct(&built_in).unwrap()),
+        bits(model.reconstruct(&after_history).unwrap())
+    );
+}
+
+fn bits<const D: usize>(tensor: Tensor<D>) -> Vec<u32> {
+    tensor
+        .into_data()
+        .try_to_vec::<f32>()
+        .unwrap()
+        .into_iter()
+        .map(f32::to_bits)
+        .collect()
+}
+
+#[test]
+fn validated_batch_rejects_wrong_shapes_and_nonfinite_values() {
+    let config = ConfigInput::resolve_layers(&[]).unwrap();
+    let good = TransitionBatchInput::new(
+        BatchShape::new(1, 2, 4, 2),
+        vec![0.0; 8],
+        vec![0.0; 4],
+        vec![0.0; 2],
+        vec![1.0; 2],
+        vec![1.0; 2],
+    );
+    let validated = config.validate_batch(good.clone()).unwrap();
+    assert_eq!(validated.steps(), 2);
+    assert_eq!(
+        ValidatedBatch::try_from(good.clone()).unwrap().batch_size(),
+        1
+    );
+    let bad = TransitionBatchInput::new(
+        BatchShape::new(1, 2, 4, 2),
+        vec![0.0; 7],
+        vec![0.0; 4],
+        vec![0.0; 2],
+        vec![1.0; 2],
+        vec![1.0; 2],
+    );
+    assert!(matches!(
+        config.validate_batch(bad),
+        Err(DataError::Shape {
+            field: "observations",
+            ..
+        })
+    ));
+    let bad = TransitionBatchInput::new(
+        BatchShape::new(1, 2, 4, 2),
+        vec![0.0; 8],
+        vec![0.0; 4],
+        vec![0.0, f32::NAN],
+        vec![1.0; 2],
+        vec![1.0; 2],
+    );
+    assert!(matches!(
+        config.validate_batch(bad),
+        Err(DataError::NonFinite {
+            field: "rewards",
+            index: 1
+        })
+    ));
+}
+
+#[test]
+fn device_batch_validation_awaits_readback_and_checks_values() {
+    let device = Device::flex();
+    let observations = vec![0.11, 0.12, 0.13, 0.21, 0.22, 0.23];
+    let actions = vec![0.31, 0.32, 0.41, 0.42];
+    let rewards = vec![5.1, 5.2];
+    let continues = vec![0.6, 0.7];
+    let mask = vec![1.0, 0.0];
+    let valid = DeviceTransitionBatchInput::new(
+        Tensor::from_data(TensorData::new(observations.clone(), [1, 2, 3]), &device),
+        Tensor::from_data(TensorData::new(actions.clone(), [1, 2, 2]), &device),
+        Tensor::from_data(TensorData::new(rewards.clone(), [1, 2, 1]), &device),
+        Tensor::from_data(TensorData::new(continues.clone(), [1, 2, 1]), &device),
+        Tensor::from_data(TensorData::new(mask.clone(), [1, 2]), &device),
+    );
+    let batch = block_on(ValidatedBatch::try_from_device(valid)).unwrap();
+    assert_eq!(batch.batch_size(), 1);
+    assert_eq!(batch.steps(), 2);
+    assert_eq!(batch.observations(), observations);
+    assert_eq!(batch.actions(), actions);
+    assert_eq!(batch.rewards(), rewards);
+    assert_eq!(batch.continues(), continues);
+    assert_eq!(batch.mask(), mask);
+
+    let invalid = DeviceTransitionBatchInput::new(
+        Tensor::from_data(TensorData::new(vec![0.0; 8], [1, 2, 4]), &device),
+        Tensor::from_data(TensorData::new(vec![0.0; 4], [1, 2, 2]), &device),
+        Tensor::from_data(TensorData::new(vec![0.0; 2], [1, 2, 1]), &device),
+        Tensor::from_data(TensorData::new(vec![1.0; 2], [1, 2, 1]), &device),
+        Tensor::from_data(TensorData::new(vec![1.0, 0.5], [1, 2]), &device),
+    );
+    assert!(matches!(
+        block_on(ValidatedBatch::try_from_device(invalid)),
+        Err(DataError::InvalidValue {
+            field: "mask",
+            index: 1,
+        })
+    ));
+
+    let mismatch = DeviceTransitionBatchInput::new(
+        Tensor::from_data(TensorData::new(vec![0.0; 8], [1, 2, 4]), &device),
+        Tensor::from_data(TensorData::new(vec![0.0; 2], [1, 1, 2]), &device),
+        Tensor::from_data(TensorData::new(vec![0.0; 2], [1, 2, 1]), &device),
+        Tensor::from_data(TensorData::new(vec![1.0; 2], [1, 2, 1]), &device),
+        Tensor::from_data(TensorData::new(vec![1.0; 2], [1, 2]), &device),
+    );
+    assert!(matches!(
+        block_on(ValidatedBatch::try_from_device(mismatch)),
+        Err(DataError::Shape {
+            field: "actions",
+            ..
+        })
+    ));
+
+    let zero_batch = DeviceTransitionBatchInput::new(
+        Tensor::from_data(TensorData::new(Vec::<f32>::new(), [0, 2, 4]), &device),
+        Tensor::from_data(TensorData::new(Vec::<f32>::new(), [0, 2, 2]), &device),
+        Tensor::from_data(TensorData::new(Vec::<f32>::new(), [0, 2, 1]), &device),
+        Tensor::from_data(TensorData::new(Vec::<f32>::new(), [0, 2, 1]), &device),
+        Tensor::from_data(TensorData::new(Vec::<f32>::new(), [0, 2]), &device),
+    );
+    assert!(matches!(
+        block_on(ValidatedBatch::try_from_device(zero_batch)),
+        Err(DataError::Shape {
+            field: "batch/steps",
+            ..
+        })
+    ));
+}
+
+fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    use std::{
+        sync::Arc,
+        task::{Context, Poll, Wake, Waker},
+        thread,
+    };
+
+    struct ThreadWaker(thread::Thread);
+    impl Wake for ThreadWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+    let mut context = Context::from_waker(&waker);
+    let mut future = std::pin::pin!(future);
+    loop {
+        match future.as_mut().poll(&mut context) {
+            Poll::Ready(output) => return output,
+            Poll::Pending => thread::park(),
+        }
+    }
+}
+
+#[cfg(feature = "training")]
+#[test]
+fn fitter_update_invalidates_existing_carries() {
+    use world_model::dynamics::Fitter;
+    let device = Device::flex().autodiff();
+    let config = ConfigInput::resolve_layers(&[]).unwrap();
+    let input = TransitionDataInput::new(
+        BatchShape::new(1, 1, 4, 2),
+        vec![0.1, 0.2, 0.3, 0.4],
+        vec![1.0, 0.0],
+        vec![true],
+        Some(config.action_schema().clone()),
+        None,
+        None,
+        None,
+        None,
+        TransitionMetadata::default(),
+    );
+    let batch = ValidatedTransitionBatch::try_from(input).unwrap();
+    let recipe = world_model::dynamics::Recipe::default();
+    let mut fitter = Fitter::new(config, recipe, &device).unwrap();
+    let carry = fitter
+        .model()
+        .initial_carry(std::num::NonZeroUsize::new(1).unwrap());
+    let observation = Tensor::from_data(TensorData::new(vec![0.1, 0.2, 0.3, 0.4], [1, 4]), &device);
+    assert!(
+        fitter
+            .model()
+            .observe(&carry, observation.clone(), Noise::Compat)
+            .is_ok()
+    );
+    let outcome = fitter
+        .step(
+            &batch,
+            Noise::Keyed {
+                key: world_model::dynamics::NoiseKey::new(7),
+                stream: world_model::dynamics::StreamId::new(1),
+            },
+        )
+        .unwrap();
+    assert_ne!(carry.revision(), outcome.revision);
+    assert_eq!(outcome.revision, fitter.model().revision());
+    let actions = Tensor::from_data(TensorData::new(vec![1.0, 0.0], [1, 1, 2]), &device);
+    let posterior = fitter
+        .model()
+        .observe(&carry, observation, Noise::Compat)
+        .unwrap_err();
+    assert!(matches!(
+        posterior,
+        world_model::error::ModelError::StaleCarry
+    ));
+    let fresh = fitter
+        .model()
+        .initial_carry(std::num::NonZeroUsize::new(1).unwrap());
+    let posterior = fitter
+        .model()
+        .observe(
+            &fresh,
+            Tensor::from_data(TensorData::new(vec![0.1, 0.2, 0.3, 0.4], [1, 4]), &device),
+            Noise::Compat,
+        )
+        .unwrap();
+    let _ = fitter
+        .model()
+        .forecast_mean_field(&posterior, actions)
+        .unwrap();
+}
+
+#[test]
+fn strict_dynamics_losses_use_validated_transition_rows() {
+    let device = Device::flex();
+    let config = ConfigInput::resolve_layers(&[]).unwrap();
+    let model = config.build_model_with_init(
+        &device,
+        world_model::dynamics::Init::Keyed(NoiseKey::new(91)),
+    );
+    let batch = ValidatedTransitionBatch::try_from(TransitionDataInput::new(
+        BatchShape::new(1, 2, config.obs_dim(), config.action_dim()),
+        vec![0.1, 0.2, 0.3, 0.4, 0.2, 0.3, 0.4, 0.5],
+        vec![0.2, -0.1, -0.3, 0.4],
+        vec![true, true],
+        Some(config.action_schema().clone()),
+        None,
+        None,
+        None,
+        None,
+        TransitionMetadata::new(None, None, None, None),
+    ))
+    .unwrap();
+    let losses = model
+        .losses_transitions(
+            &batch,
+            &world_model::dynamics::Objective::default(),
+            Noise::Keyed {
+                key: NoiseKey::new(92),
+                stream: StreamId::new(1),
+            },
+        )
+        .unwrap();
+    assert_eq!(losses.reconstruction.dims(), [1]);
+    assert_eq!(losses.kl.dims(), [1]);
+
+    let empty = ValidatedTransitionBatch::try_from(TransitionDataInput::new(
+        BatchShape::new(1, 2, config.obs_dim(), config.action_dim()),
+        vec![0.1, 0.2, 0.3, 0.4, 0.2, 0.3, 0.4, 0.5],
+        vec![0.2, -0.1, -0.3, 0.4],
+        vec![false, false],
+        Some(config.action_schema().clone()),
+        None,
+        None,
+        None,
+        None,
+        TransitionMetadata::default(),
+    ))
+    .unwrap();
+    assert!(matches!(
+        model.losses_transitions(
+            &empty,
+            &world_model::dynamics::Objective::default(),
+            Noise::Compat
+        ),
+        Err(world_model::error::ModelError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn strict_dynamics_masks_extreme_padding_and_honors_reset_boundaries() {
+    let device = Device::flex();
+    let config = ConfigInput::resolve_layers(&[ConfigInput {
+        hidden: Field::Set(8),
+        groups: Field::Set(1),
+        classes: Field::Set(1),
+        feature: Field::Set(8),
+        ..Default::default()
+    }])
+    .unwrap();
+    let model = config.build_model_with_init(
+        &device,
+        world_model::dynamics::Init::Keyed(NoiseKey::new(113)),
+    );
+    let noise = Noise::Keyed {
+        key: NoiseKey::new(114),
+        stream: StreamId::new(1),
+    };
+    let make_batch = |observations: Vec<f32>,
+                      actions: Vec<f32>,
+                      valid: Vec<bool>,
+                      shape: BatchShape,
+                      metadata: TransitionMetadata| {
+        ValidatedTransitionBatch::try_from(TransitionDataInput::new(
+            shape,
+            observations,
+            actions,
+            valid,
+            Some(config.action_schema().clone()),
+            None,
+            None,
+            None,
+            None,
+            metadata,
+        ))
+        .unwrap()
+    };
+
+    let padded_shape = BatchShape::new(1, 2, config.obs_dim(), config.action_dim());
+    let common_obs = vec![0.1, -0.2, 0.3, -0.4];
+    let common_actions = vec![0.2, -0.1];
+    let zeros_padded = make_batch(
+        [common_obs.clone(), vec![0.0; 4]].concat(),
+        [common_actions.clone(), vec![0.0; 2]].concat(),
+        vec![true, false],
+        padded_shape,
+        TransitionMetadata::default(),
+    );
+    let extreme_padded = make_batch(
+        [common_obs, vec![f32::MAX; 4]].concat(),
+        [common_actions, vec![f32::MAX; 2]].concat(),
+        vec![true, false],
+        padded_shape,
+        TransitionMetadata::default(),
+    );
+    let zero_losses = model
+        .losses_transitions(
+            &zeros_padded,
+            &world_model::dynamics::Objective::default(),
+            noise,
+        )
+        .unwrap();
+    let extreme_losses = model
+        .losses_transitions(
+            &extreme_padded,
+            &world_model::dynamics::Objective::default(),
+            noise,
+        )
+        .unwrap();
+    assert_eq!(
+        tensor_values(zero_losses.reconstruction),
+        tensor_values(extreme_losses.reconstruction)
+    );
+    assert_eq!(
+        tensor_values(zero_losses.kl),
+        tensor_values(extreme_losses.kl)
+    );
+    let features_zero = Tensor::from_data(
+        TensorData::new(
+            vec![0.1; config.feature_dim()]
+                .into_iter()
+                .chain(vec![0.0; config.feature_dim()])
+                .collect(),
+            [1, 2, config.feature_dim()],
+        ),
+        &device,
+    );
+    let features_extreme = Tensor::from_data(
+        TensorData::new(
+            vec![0.1; config.feature_dim()]
+                .into_iter()
+                .chain(vec![f32::MAX; config.feature_dim()])
+                .collect(),
+            [1, 2, config.feature_dim()],
+        ),
+        &device,
+    );
+    let zero_feature_losses = model
+        .losses_transitions_with_features(
+            &zeros_padded,
+            features_zero,
+            &world_model::dynamics::Objective::default(),
+            noise,
+        )
+        .unwrap();
+    let extreme_feature_losses = model
+        .losses_transitions_with_features(
+            &zeros_padded,
+            features_extreme,
+            &world_model::dynamics::Objective::default(),
+            noise,
+        )
+        .unwrap();
+    assert_eq!(
+        tensor_values(zero_feature_losses.reconstruction),
+        tensor_values(extreme_feature_losses.reconstruction)
+    );
+    assert_eq!(
+        tensor_values(zero_feature_losses.kl),
+        tensor_values(extreme_feature_losses.kl)
+    );
+
+    let obs_a = vec![0.1, 0.2, -0.1, -0.2];
+    let obs_b = vec![-0.3, 0.4, 0.2, -0.1];
+    let combined = make_batch(
+        [obs_a.clone(), obs_b.clone()].concat(),
+        vec![0.0; 4],
+        vec![true, true],
+        BatchShape::new(1, 2, config.obs_dim(), config.action_dim()),
+        TransitionMetadata::new(
+            Some(vec![true, false]),
+            Some(vec![false, false]),
+            Some(vec![false, true]),
+            None,
+        ),
+    );
+    let independent = |observation: Vec<f32>, reset| {
+        make_batch(
+            observation,
+            vec![0.0; config.action_dim()],
+            vec![true],
+            BatchShape::new(1, 1, config.obs_dim(), config.action_dim()),
+            TransitionMetadata::new(
+                Some(vec![false]),
+                Some(vec![false]),
+                Some(vec![reset]),
+                None,
+            ),
+        )
+    };
+    let independent_a = independent(obs_a, false);
+    let independent_b = independent(obs_b, true);
+    let objective = world_model::dynamics::Objective::default();
+    let combined_losses = model
+        .losses_transitions(&combined, &objective, noise)
+        .unwrap();
+    let a_losses = model
+        .losses_transitions(&independent_a, &objective, noise)
+        .unwrap();
+    let b_losses = model
+        .losses_transitions(&independent_b, &objective, noise)
+        .unwrap();
+    let expected_reconstruction = (a_losses.reconstruction + b_losses.reconstruction) * 0.5;
+    let expected_kl = (a_losses.kl + b_losses.kl) * 0.5;
+    assert!(
+        (tensor_values(combined_losses.reconstruction)[0]
+            - tensor_values(expected_reconstruction)[0])
+            .abs()
+            < 1e-5
+    );
+    assert!((tensor_values(combined_losses.kl)[0] - tensor_values(expected_kl)[0]).abs() < 1e-5);
+}
+
+#[test]
+fn transition_feature_losses_ignore_nonfinite_padding_and_preserve_valid_gradients() {
+    let device = Device::flex();
+    let config = ConfigInput::resolve_layers(&[ConfigInput {
+        hidden: Field::Set(8),
+        groups: Field::Set(1),
+        classes: Field::Set(1),
+        feature: Field::Set(8),
+        ..Default::default()
+    }])
+    .unwrap();
+    let model = config.build_model_with_init(
+        &device,
+        world_model::dynamics::Init::Keyed(NoiseKey::new(115)),
+    );
+    let batch = ValidatedTransitionBatch::try_from(TransitionDataInput::new(
+        BatchShape::new(1, 2, config.obs_dim(), config.action_dim()),
+        vec![0.1, -0.2, 0.3, -0.4, 0.0, 0.0, 0.0, 0.0],
+        vec![0.2, -0.1, 0.0, 0.0],
+        vec![true, false],
+        Some(config.action_schema().clone()),
+        None,
+        None,
+        None,
+        None,
+        TransitionMetadata::default(),
+    ))
+    .unwrap();
+    let valid_features = vec![0.1; config.feature_dim()];
+    let noise = Noise::Keyed {
+        key: NoiseKey::new(116),
+        stream: StreamId::new(1),
+    };
+    let losses = |padding: Vec<f32>| {
+        let features = Tensor::from_data(
+            TensorData::new(
+                [valid_features.clone(), padding].concat(),
+                [1, 2, config.feature_dim()],
+            ),
+            &device,
+        );
+        model
+            .losses_transitions_with_features(
+                &batch,
+                features,
+                &world_model::dynamics::Objective::default(),
+                noise,
+            )
+            .unwrap()
+    };
+    let zero_losses = losses(vec![0.0; config.feature_dim()]);
+    for padding in [
+        vec![f32::NAN; config.feature_dim()],
+        vec![f32::INFINITY; config.feature_dim()],
+        vec![f32::NEG_INFINITY; config.feature_dim()],
+    ] {
+        let nonfinite_losses = losses(padding);
+        assert_eq!(
+            tensor_values(zero_losses.reconstruction.clone()),
+            tensor_values(nonfinite_losses.reconstruction)
+        );
+        assert_eq!(
+            tensor_values(zero_losses.kl.clone()),
+            tensor_values(nonfinite_losses.kl)
+        );
+    }
+
+    #[cfg(feature = "training")]
+    {
+        let autodiff_device = Device::flex().autodiff();
+        let autodiff_model = config.build_model_with_init(
+            &autodiff_device,
+            world_model::dynamics::Init::Keyed(NoiseKey::new(115)),
+        );
+        let feature_gradients = |padding: Vec<f32>| {
+            let features = Tensor::from_data(
+                TensorData::new(
+                    [valid_features.clone(), padding].concat(),
+                    [1, 2, config.feature_dim()],
+                ),
+                &autodiff_device,
+            )
+            .require_grad();
+            let losses = autodiff_model
+                .losses_transitions_with_features(
+                    &batch,
+                    features.clone(),
+                    &world_model::dynamics::Objective::default(),
+                    noise,
+                )
+                .unwrap();
+            let gradients = (losses.reconstruction.sum() + losses.kl.sum()).backward();
+            features
+                .grad(&gradients)
+                .unwrap()
+                .into_data()
+                .try_to_vec::<f32>()
+                .unwrap()
+        };
+        let zero_gradients = feature_gradients(vec![0.0; config.feature_dim()]);
+        for padding in [
+            vec![f32::NAN; config.feature_dim()],
+            vec![f32::INFINITY; config.feature_dim()],
+            vec![f32::NEG_INFINITY; config.feature_dim()],
+        ] {
+            let gradients = feature_gradients(padding);
+            assert_eq!(
+                &gradients[..config.feature_dim()],
+                &zero_gradients[..config.feature_dim()]
+            );
+            assert!(
+                gradients[config.feature_dim()..]
+                    .iter()
+                    .all(|gradient| *gradient == 0.0)
+            );
+        }
+    }
+}
+
+#[test]
+fn forecast_limits_reject_horizon_before_rollout() {
+    let device = Device::flex();
+    let config = ConfigInput::resolve_layers(&[]).unwrap();
+    let model = config.build_model_with_init(
+        &device,
+        world_model::dynamics::Init::Keyed(NoiseKey::new(101)),
+    );
+    assert!(matches!(
+        model.initial_carry_with_limit(std::num::NonZeroUsize::new(1).unwrap(), 1),
+        Err(world_model::error::ModelError::Limit {
+            what: "carry state bytes"
+        })
+    ));
+    let carry = model.initial_carry(std::num::NonZeroUsize::new(1).unwrap());
+    let observation = Tensor::zeros([1, config.obs_dim()], &device);
+    let posterior = model.observe(&carry, observation, Noise::Compat).unwrap();
+    let actions = Tensor::zeros([1, 2, config.action_dim()], &device);
+    let limits = world_model::dynamics::ForecastLimits::new(1, 1, 1024).unwrap();
+    assert!(matches!(
+        model.forecast_mean_field_with_limits(&posterior, actions, limits),
+        Err(world_model::error::ModelError::Limit {
+            what: "forecast steps"
+        })
+    ));
+}
+
+#[cfg(feature = "training")]
+#[test]
+fn module_device_moves_are_derived_from_parameters_and_check_autodiff() {
+    use burn::module::Module;
+    let auto = Device::flex().autodiff();
+    let config = ConfigInput::resolve_layers(&[]).unwrap();
+    let model = config.build_model(&auto);
+    let auto_carry = model.initial_carry(std::num::NonZeroUsize::new(1).unwrap());
+    assert!(auto_carry.is_autodiff());
+    let inference = model.clone().to_device(&Device::flex());
+    let observation = Tensor::from_data(TensorData::new(vec![0.1, 0.2, 0.3, 0.4], [1, 4]), &auto);
+    let result = inference.observe(&auto_carry, observation, Noise::Compat);
+    assert!(
+        result.is_ok(),
+        "the moved module keeps its parameter autodiff context: {result:?}"
+    );
+    assert_eq!(
+        inference
+            .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+            .revision(),
+        model.revision()
+    );
+}
+
+fn tensor_values(tensor: Tensor<1>) -> Vec<f32> {
+    tensor.into_data().try_to_vec::<f32>().unwrap()
+}

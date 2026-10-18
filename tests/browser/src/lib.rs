@@ -1,0 +1,285 @@
+#![cfg(test)]
+
+use std::num::NonZeroUsize;
+
+use burn::tensor::{Device, Tensor, TensorData};
+use wasm_bindgen_test::{wasm_bindgen_test, wasm_bindgen_test_configure};
+use world_model::{
+    config::Field,
+    data::{DeviceTransitionBatchInput, ValidatedBatch},
+    dynamics::{
+        ConfigInput as DynamicsConfigInput, Init as DynamicsInit, Noise, NoiseKey, StreamId,
+    },
+};
+
+#[cfg(any(
+    all(feature = "browser-flex", feature = "browser-webgpu"),
+    not(any(feature = "browser-flex", feature = "browser-webgpu"))
+))]
+compile_error!("enable exactly one of browser-flex or browser-webgpu");
+
+wasm_bindgen_test_configure!(run_in_browser);
+
+fn tensor<const D: usize>(values: Vec<f32>, shape: [usize; D], device: &Device) -> Tensor<D> {
+    Tensor::from_data(TensorData::new(values, shape), device)
+}
+
+async fn checked_values<const D: usize>(tensor: Tensor<D>, label: &str) -> Vec<f32> {
+    let values = tensor
+        .into_data_async()
+        .await
+        .unwrap_or_else(|error| panic!("{label} async readback failed: {error}"))
+        .try_to_vec::<f32>()
+        .unwrap_or_else(|error| panic!("{label} was not F32: {error}"));
+    assert!(!values.is_empty(), "{label} has no elements");
+    assert!(
+        values.iter().all(|value| value.is_finite()),
+        "{label} has non-finite values: {values:?}"
+    );
+    values
+}
+
+async fn checked_gradient<const D: usize>(
+    gradient: Tensor<D>,
+    shape: [usize; D],
+    label: &str,
+) -> Vec<f32> {
+    assert_eq!(gradient.dims(), shape, "{label} shape");
+    let values = checked_values(gradient, label).await;
+    assert!(
+        values.iter().any(|value| value.abs() > 1.0e-8),
+        "{label} is entirely zero: {values:?}"
+    );
+    values
+}
+
+async fn qualify_attached_gradients(device: &Device) -> (usize, usize) {
+    let autodiff_device = device.clone().autodiff();
+
+    let dynamics_config = DynamicsConfigInput::resolve_layers(&[DynamicsConfigInput {
+        hidden: Field::Set(8),
+        groups: Field::Set(2),
+        classes: Field::Set(3),
+        feature: Field::Set(8),
+        obs_dim: Field::Set(4),
+        n_actions: Field::Set(2),
+        ..Default::default()
+    }])
+    .expect("small bounded dynamics model gradient config");
+    let trainable_dynamics = dynamics_config
+        .build_model_with_init(&autodiff_device, DynamicsInit::Keyed(NoiseKey::new(11)));
+    let dynamics_observation =
+        tensor(vec![0.2, -0.1, 0.4, 0.3], [1, 4], &autodiff_device).require_grad();
+    let dynamics_actions = tensor(
+        vec![0.8, 0.2, 0.1, 0.9, 0.7, 0.3],
+        [1, 3, 2],
+        &autodiff_device,
+    )
+    .require_grad();
+    let posterior = trainable_dynamics
+        .observe_mean_field(
+            &trainable_dynamics.initial_carry(NonZeroUsize::new(1).expect("one sample")),
+            dynamics_observation.clone(),
+        )
+        .expect("dynamics model mean-field observation for gradient qualification");
+    let forecast = trainable_dynamics
+        .forecast_mean_field(&posterior, dynamics_actions.clone())
+        .expect("dynamics model forecast for gradient qualification");
+    let dynamics_gradients = forecast.future_observations.sum().backward();
+    let dynamics_observation_gradient = dynamics_observation
+        .grad(&dynamics_gradients)
+        .expect("dynamics model observation gradient remains attached");
+    let dynamics_action_gradient = dynamics_actions
+        .grad(&dynamics_gradients)
+        .expect("dynamics model action gradient remains attached");
+    let dynamics_observation_values = checked_gradient(
+        dynamics_observation_gradient,
+        [1, 4],
+        "dynamics model observation gradient",
+    )
+    .await;
+    let dynamics_action_values = checked_gradient(
+        dynamics_action_gradient,
+        [1, 3, 2],
+        "dynamics model action gradient",
+    )
+    .await;
+
+    let groups = [&dynamics_observation_values, &dynamics_action_values];
+    let readback_elements = groups.iter().map(|values| values.len()).sum::<usize>();
+    assert_eq!(readback_elements, 10, "gradient readback element count");
+    (readback_elements, groups.len())
+}
+
+#[cfg(feature = "browser-flex")]
+fn assert_same_bits(left: &[f32], right: &[f32], label: &str) {
+    assert_eq!(left.len(), right.len(), "{label} element count");
+    assert!(
+        left.iter()
+            .zip(right)
+            .all(|(left, right)| left.to_bits() == right.to_bits()),
+        "{label} changed across checkpoint roundtrip"
+    );
+}
+
+async fn qualify_models(device: Device, backend: &str, adapter: Option<String>) {
+    let dynamics_config = DynamicsConfigInput::resolve_layers(&[DynamicsConfigInput {
+        hidden: Field::Set(8),
+        groups: Field::Set(2),
+        classes: Field::Set(3),
+        feature: Field::Set(8),
+        obs_dim: Field::Set(4),
+        n_actions: Field::Set(2),
+        ..Default::default()
+    }])
+    .expect("small bounded dynamics model config");
+    let dynamics =
+        dynamics_config.build_model_with_init(&device, DynamicsInit::Keyed(NoiseKey::new(11)));
+    let observations = vec![0.2, -0.1, 0.4, 0.3];
+    let posterior = dynamics
+        .observe(
+            &dynamics.initial_carry(NonZeroUsize::new(1).expect("one sample")),
+            tensor(observations.clone(), [1, 4], &device),
+            Noise::Keyed {
+                key: NoiseKey::new(17),
+                stream: StreamId::new(2),
+            },
+        )
+        .expect("keyed dynamics model observation");
+    let actions = vec![0.8, 0.2, 0.1, 0.9, 0.7, 0.3];
+    let forecast = dynamics
+        .forecast_mean_field(&posterior, tensor(actions.clone(), [1, 3, 2], &device))
+        .expect("bounded dynamics model forecast");
+    assert_eq!(forecast.future_observations.dims(), [1, 3, 4]);
+    assert_eq!(forecast.future_latents.dims(), [1, 3, 6]);
+    let dynamics_observations =
+        checked_values(forecast.future_observations, "dynamics model forecast").await;
+    let dynamics_latents = checked_values(forecast.future_latents, "dynamics model latents").await;
+
+    #[cfg(feature = "browser-flex")]
+    {
+        let checkpoint = dynamics
+            .save_checkpoint()
+            .expect("save dynamics model checkpoint");
+        let restored =
+            world_model::dynamics::Model::load_checkpoint(&dynamics_config, &device, checkpoint)
+                .expect("restore dynamics model checkpoint");
+        let restored_posterior = restored
+            .observe(
+                &restored.initial_carry(NonZeroUsize::new(1).expect("one sample")),
+                tensor(observations, [1, 4], &device),
+                Noise::Keyed {
+                    key: NoiseKey::new(17),
+                    stream: StreamId::new(2),
+                },
+            )
+            .expect("keyed dynamics model observation after restore");
+        let restored_forecast = restored
+            .forecast_mean_field(&restored_posterior, tensor(actions, [1, 3, 2], &device))
+            .expect("dynamics model forecast after restore");
+        let restored_observations = checked_values(
+            restored_forecast.future_observations,
+            "restored dynamics model forecast",
+        )
+        .await;
+        let restored_latents = checked_values(
+            restored_forecast.future_latents,
+            "restored dynamics model latents",
+        )
+        .await;
+        assert_same_bits(
+            &dynamics_observations,
+            &restored_observations,
+            "dynamics model observations",
+        );
+        assert_same_bits(
+            &dynamics_latents,
+            &restored_latents,
+            "dynamics model latents",
+        );
+    }
+
+    let ingress = ValidatedBatch::try_from_device(DeviceTransitionBatchInput::new(
+        tensor(
+            vec![0.1, 0.2, 0.3, 0.4, 0.2, 0.3, 0.4, 0.5],
+            [1, 2, 4],
+            &device,
+        ),
+        tensor(vec![1.0, 0.0, 0.0, 1.0], [1, 2, 2], &device),
+        tensor(vec![0.0, 0.1], [1, 2, 1], &device),
+        tensor(vec![1.0, 1.0], [1, 2, 1], &device),
+        tensor(vec![1.0, 1.0], [1, 2], &device),
+    ))
+    .await
+    .expect("validated async device ingress");
+    assert_eq!(
+        (ingress.batch_size(), ingress.steps(), ingress.obs_dim()),
+        (1, 2, 4)
+    );
+    assert_eq!(ingress.action_dim(), 2);
+    for (label, values) in [
+        ("ingress observations", ingress.observations()),
+        ("ingress actions", ingress.actions()),
+        ("ingress rewards", ingress.rewards()),
+        ("ingress continues", ingress.continues()),
+        ("ingress mask", ingress.mask()),
+    ] {
+        assert!(
+            values.iter().all(|value| value.is_finite()),
+            "{label} is non-finite"
+        );
+    }
+
+    let readback_elements = dynamics_observations.len() + dynamics_latents.len();
+    let ingress_elements = ingress.observations().len()
+        + ingress.actions().len()
+        + ingress.rewards().len()
+        + ingress.continues().len()
+        + ingress.mask().len();
+    assert!(readback_elements > 0 && ingress_elements > 0);
+    let (gradient_readback_elements, gradient_nonzero_groups) =
+        qualify_attached_gradients(&device).await;
+    wasm_bindgen_test::console_log!(
+        "browser summary {}",
+        serde_json::json!({
+            "mode": backend,
+            "backend": backend,
+            "adapter": adapter,
+            "readback_elements": readback_elements,
+            "ingress_elements": ingress_elements,
+            "gradient_readback_elements": gradient_readback_elements,
+            "gradient_nonzero_groups": gradient_nonzero_groups,
+            "checkpoint_roundtrip": cfg!(feature = "browser-flex"),
+        })
+    );
+}
+
+#[cfg(feature = "browser-flex")]
+#[wasm_bindgen_test]
+async fn browser_flex_qualifies_actual_models_and_ingress() {
+    qualify_models(Device::flex(), "burn-flex-wasm", None).await;
+}
+
+#[cfg(feature = "browser-webgpu")]
+#[wasm_bindgen_test]
+async fn browser_webgpu_qualifies_actual_models_and_ingress() {
+    let (device, setup) = Device::wgpu_options()
+        .init_with_setup_async()
+        .await
+        .expect("initialize browser-selected WebGPU adapter");
+    let info = setup.adapter.get_info();
+    let identity = format!(
+        "name={:?},vendor={:#06x},device={:#06x},type={:?},backend={:?}",
+        info.name, info.vendor, info.device, info.device_type, info.backend
+    );
+    assert!(
+        !info.name.trim().is_empty(),
+        "adapter identity has no name: {info:?}"
+    );
+    let backend = format!("{:?}", info.backend);
+    assert!(
+        backend.contains("WebGpu"),
+        "Burn selected a non-browser WebGPU backend: {info:?}"
+    );
+    qualify_models(device, "burn-wgpu-browser", Some(identity)).await;
+}

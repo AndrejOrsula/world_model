@@ -1,0 +1,424 @@
+use world_model::data::{
+    ActionSchema, BatchShape, ContinuationConvention, DataLimits, PackedTargetBlock,
+    TransitionDataInput, TransitionMetadata, ValidatedTransitionBatch,
+};
+use world_model::error::DataError;
+
+fn schema() -> ActionSchema {
+    ActionSchema::Continuous {
+        lower_bounds: vec![-1.0],
+        upper_bounds: vec![1.0],
+        units: vec!["m/s".to_owned()],
+        preprocessing: "identity".to_owned(),
+    }
+}
+
+fn input(
+    valid: Vec<bool>,
+    successors: Option<PackedTargetBlock>,
+    rewards: Option<PackedTargetBlock>,
+    metadata: TransitionMetadata,
+) -> TransitionDataInput {
+    TransitionDataInput::new(
+        BatchShape::new(1, 3, 2, 1),
+        vec![0.0, 1.0, 1.0, 2.0, 2.0, 3.0],
+        vec![0.25, -0.5, 0.0],
+        valid,
+        Some(schema()),
+        successors,
+        rewards,
+        None,
+        None,
+        metadata,
+    )
+}
+
+#[test]
+fn sparse_reward_does_not_require_successor_and_boundary_metadata_is_atomic() {
+    let reward_only = PackedTargetBlock::new(vec![0], 1, vec![2.5]);
+    let metadata = TransitionMetadata::new(
+        Some(vec![true, false, false]),
+        Some(vec![false, false, false]),
+        Some(vec![false, true, false]),
+        Some(vec![0.1, 0.2, f32::NAN]),
+    );
+    let batch = ValidatedTransitionBatch::try_from(input(
+        vec![true, true, false],
+        None,
+        Some(reward_only),
+        metadata,
+    ))
+    .unwrap();
+    assert!(batch.successors().is_none());
+    assert_eq!(batch.rewards().unwrap().indices(), &[0]);
+    assert_eq!(batch.valid(), &[true, true, false]);
+    assert_eq!(batch.metadata().dt().unwrap()[..2], [0.1, 0.2]);
+    assert!(matches!(
+        batch.validate_time_conditioning_request(true),
+        Err(DataError::UnsupportedCapability {
+            capability: "learned time conditioning"
+        })
+    ));
+    assert!(batch.validate_time_conditioning_request(false).is_ok());
+
+    let successor_only = ValidatedTransitionBatch::try_from(input(
+        vec![true, true, false],
+        Some(PackedTargetBlock::new(vec![1], 2, vec![3.0, 4.0])),
+        None,
+        TransitionMetadata::default(),
+    ))
+    .unwrap();
+    assert_eq!(successor_only.successors().unwrap().indices(), &[1]);
+    assert!(successor_only.rewards().is_none());
+    assert!(successor_only.continuations().is_none());
+
+    let partial_metadata = TransitionMetadata::new(Some(vec![false; 3]), None, None, None);
+    assert!(matches!(
+        ValidatedTransitionBatch::try_from(input(
+            vec![true, true, false],
+            None,
+            None,
+            partial_metadata
+        )),
+        Err(DataError::InvalidValue {
+            field: "episode_metadata.atomic_group",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn rejects_interior_padding_and_boundary_without_following_reset() {
+    assert!(matches!(
+        ValidatedTransitionBatch::try_from(input(
+            vec![true, false, true],
+            None,
+            None,
+            TransitionMetadata::default()
+        )),
+        Err(DataError::InvalidValue {
+            field: "valid.interior_hole",
+            index: 2
+        })
+    ));
+
+    let boundary = TransitionMetadata::new(
+        Some(vec![true, false, false]),
+        Some(vec![false, false, false]),
+        Some(vec![false, false, false]),
+        None,
+    );
+    assert!(matches!(
+        ValidatedTransitionBatch::try_from(input(vec![true, true, false], None, None, boundary)),
+        Err(DataError::InvalidValue {
+            field: "episode_metadata.missing_reset_after_boundary",
+            index: 1
+        })
+    ));
+}
+
+#[test]
+fn packed_targets_must_be_sorted_unique_and_point_to_valid_rows() {
+    let unsorted = PackedTargetBlock::new(vec![1, 0], 2, vec![0.0; 4]);
+    assert!(matches!(
+        ValidatedTransitionBatch::try_from(input(
+            vec![true, true, false],
+            Some(unsorted),
+            None,
+            TransitionMetadata::default()
+        )),
+        Err(DataError::InvalidValue {
+            field: "packed_target.indices_sorted_unique_in_range",
+            ..
+        })
+    ));
+
+    let padded = PackedTargetBlock::new(vec![2], 2, vec![0.0; 2]);
+    assert!(matches!(
+        ValidatedTransitionBatch::try_from(input(
+            vec![true, true, false],
+            Some(padded),
+            None,
+            TransitionMetadata::default()
+        )),
+        Err(DataError::InvalidValue {
+            field: "packed_target.index_on_valid_transition",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn continuation_targets_require_and_follow_declared_truncation_convention() {
+    let metadata = TransitionMetadata::new(
+        Some(vec![false, false, false]),
+        Some(vec![true, false, false]),
+        Some(vec![false, true, false]),
+        None,
+    );
+    let valid = vec![true, true, false];
+    let matching = TransitionDataInput::new(
+        BatchShape::new(1, 3, 2, 1),
+        vec![0.0; 6],
+        vec![0.0; 3],
+        valid.clone(),
+        Some(schema()),
+        None,
+        None,
+        Some(PackedTargetBlock::new(vec![0], 1, vec![1.0])),
+        Some(ContinuationConvention::BootstrapAtTruncation),
+        metadata.clone(),
+    );
+    assert!(ValidatedTransitionBatch::try_from(matching).is_ok());
+
+    let mismatch = TransitionDataInput::new(
+        BatchShape::new(1, 3, 2, 1),
+        vec![0.0; 6],
+        vec![0.0; 3],
+        valid.clone(),
+        Some(schema()),
+        None,
+        None,
+        Some(PackedTargetBlock::new(vec![0], 1, vec![0.0])),
+        Some(ContinuationConvention::BootstrapAtTruncation),
+        metadata.clone(),
+    );
+    assert!(matches!(
+        ValidatedTransitionBatch::try_from(mismatch),
+        Err(DataError::InvalidValue {
+            field: "continuations.boundary_target_mismatch",
+            ..
+        })
+    ));
+
+    let no_convention = TransitionDataInput::new(
+        BatchShape::new(1, 3, 2, 1),
+        vec![0.0; 6],
+        vec![0.0; 3],
+        valid,
+        Some(schema()),
+        None,
+        None,
+        Some(PackedTargetBlock::new(vec![0], 1, vec![1.0])),
+        None,
+        metadata,
+    );
+    assert!(matches!(
+        ValidatedTransitionBatch::try_from(no_convention),
+        Err(DataError::InvalidValue {
+            field: "continuations.missing_convention",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn validates_action_bounds_and_checks_dimension_products_before_buffer_lengths() {
+    let out_of_bounds = TransitionDataInput::new(
+        BatchShape::new(1, 3, 2, 1),
+        vec![0.0; 6],
+        vec![1.5, 0.0, 0.0],
+        vec![true, true, false],
+        Some(schema()),
+        None,
+        None,
+        None,
+        None,
+        TransitionMetadata::default(),
+    );
+    assert!(matches!(
+        ValidatedTransitionBatch::try_from(out_of_bounds),
+        Err(DataError::InvalidValue {
+            field: "actions.out_of_bounds",
+            index: 0
+        })
+    ));
+
+    let overflow = TransitionDataInput::new(
+        BatchShape::new(usize::MAX, 2, 2, 1),
+        vec![],
+        vec![],
+        vec![],
+        Some(schema()),
+        None,
+        None,
+        None,
+        None,
+        TransitionMetadata::default(),
+    );
+    assert!(matches!(
+        ValidatedTransitionBatch::try_from(overflow),
+        Err(DataError::DimensionOverflow {
+            field: "batch/steps"
+        })
+    ));
+}
+
+#[test]
+fn configured_limits_reject_host_payload_before_value_validation() {
+    let input = input(
+        vec![true, true, false],
+        None,
+        None,
+        TransitionMetadata::default(),
+    );
+    let limits = DataLimits::default().with_max_elements(4);
+    assert!(matches!(
+        ValidatedTransitionBatch::try_from_with_limits(input, limits),
+        Err(DataError::Limit {
+            what: "transition payload elements"
+        })
+    ));
+}
+
+#[test]
+fn requires_action_schema_and_valid_one_hot_encoding() {
+    let no_schema = TransitionDataInput::new(
+        BatchShape::new(1, 1, 2, 2),
+        vec![0.0; 2],
+        vec![1.0, 0.0],
+        vec![true],
+        None,
+        None,
+        None,
+        None,
+        None,
+        TransitionMetadata::default(),
+    );
+    assert!(matches!(
+        ValidatedTransitionBatch::try_from(no_schema),
+        Err(DataError::InvalidValue {
+            field: "missing action_schema",
+            ..
+        })
+    ));
+
+    let bad_one_hot = TransitionDataInput::new(
+        BatchShape::new(1, 1, 2, 2),
+        vec![0.0; 2],
+        vec![1.0, 1.0],
+        vec![true],
+        Some(ActionSchema::DiscreteOneHot { cardinality: 2 }),
+        None,
+        None,
+        None,
+        None,
+        TransitionMetadata::default(),
+    );
+    assert!(matches!(
+        ValidatedTransitionBatch::try_from(bad_one_hot),
+        Err(DataError::InvalidValue {
+            field: "actions.one_hot",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn rejects_malformed_continuous_schema_before_indexing_action_bounds() {
+    let malformed = TransitionDataInput::new(
+        BatchShape::new(1, 1, 2, 1),
+        vec![0.0; 2],
+        vec![0.0],
+        vec![true],
+        Some(ActionSchema::Continuous {
+            lower_bounds: vec![-1.0],
+            upper_bounds: vec![],
+            units: vec!["m/s".to_owned()],
+            preprocessing: "identity".to_owned(),
+        }),
+        None,
+        None,
+        None,
+        None,
+        TransitionMetadata::default(),
+    );
+    assert!(matches!(
+        ValidatedTransitionBatch::try_from(malformed),
+        Err(DataError::Shape {
+            field: "action_schema.upper_bounds",
+            ..
+        })
+    ));
+}
+
+#[cfg(feature = "flex")]
+#[test]
+fn device_ingress_is_async_and_uses_the_same_host_validation() {
+    use burn::tensor::{Device, Tensor, TensorData};
+    use world_model::data::{DeviceTransitionDataInput, ValidatedTransitionBatch};
+
+    let device = Device::flex();
+    let input = DeviceTransitionDataInput::new(
+        Tensor::from_data(TensorData::new(vec![0.0; 4], [1, 2, 2]), &device),
+        Tensor::from_data(TensorData::new(vec![0.25, -0.5], [1, 2, 1]), &device),
+        Tensor::from_data(TensorData::new(vec![1.0, 1.0], [1, 2]), &device),
+        Some(schema()),
+        None,
+        None,
+        None,
+        None,
+        TransitionMetadata::default(),
+    );
+    let validated = block_on(ValidatedTransitionBatch::try_from_device(input)).unwrap();
+    assert_eq!(validated.shape(), BatchShape::new(1, 2, 2, 1));
+    assert_eq!(validated.valid(), &[true, true]);
+}
+
+#[cfg(feature = "flex")]
+#[test]
+fn configured_device_limit_rejects_before_async_readback() {
+    use burn::tensor::{Device, Tensor, TensorData};
+    use world_model::data::DeviceTransitionDataInput;
+
+    let device = Device::flex();
+    let input = DeviceTransitionDataInput::new(
+        Tensor::from_data(TensorData::new(vec![0.0; 4], [1, 2, 2]), &device),
+        Tensor::from_data(TensorData::new(vec![0.25, -0.5], [1, 2, 1]), &device),
+        Tensor::from_data(TensorData::new(vec![1.0, 1.0], [1, 2]), &device),
+        Some(schema()),
+        None,
+        None,
+        None,
+        None,
+        TransitionMetadata::default(),
+    );
+    let future = ValidatedTransitionBatch::try_from_device_with_limits(
+        input,
+        DataLimits::default().with_max_bytes(4),
+    );
+    assert!(matches!(
+        block_on(future),
+        Err(DataError::Limit {
+            what: "transition payload bytes"
+        })
+    ));
+}
+
+fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    use std::{
+        sync::Arc,
+        task::{Context, Poll, Wake, Waker},
+        thread,
+    };
+
+    struct ThreadWaker(thread::Thread);
+    impl Wake for ThreadWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+    let mut context = Context::from_waker(&waker);
+    let mut future = std::pin::pin!(future);
+    loop {
+        match future.as_mut().poll(&mut context) {
+            Poll::Ready(output) => return output,
+            Poll::Pending => thread::park(),
+        }
+    }
+}

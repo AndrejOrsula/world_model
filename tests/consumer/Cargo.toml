@@ -1,0 +1,11 @@
+[package]
+name = "world_model_consumer_fixture"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+
+[workspace]
+
+[dependencies]
+world_model = { path = "../..", features = ["training"] }
+burn = { version = "=0.22.0", default-features = false, features = ["std"] }

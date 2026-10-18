@@ -1,0 +1,63 @@
+[package]
+name = "world_model"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0 OR MIT"
+description = "Reusable action-conditioned dynamics models in Rust"
+repository = "https://github.com/AndrejOrsula/world_model"
+include = [
+    "Cargo.toml",
+    "LICENSE-APACHE",
+    "LICENSE-MIT",
+    "NOTICE",
+    "src/**",
+]
+
+[features]
+# Single-threaded CPU backend for the default inference path.
+default = ["flex"]
+flex = ["burn/flex"]
+# Enables Burn autodiff and optimizers, including the standalone dynamics model fitter.
+training = ["burn/autodiff", "burn/optim"]
+# Adds serialization for configuration and provenance types.
+serde = ["dep:serde"]
+# Adds versioned inference snapshots and resumable trainer checkpoint codecs.
+checkpoint = [
+    "serde",
+    "dep:serde_json",
+    "dep:burn-store",
+    "dep:burn-pack",
+    "dep:safetensors",
+    "dep:serde_path_to_error",
+    "dep:sha2",
+    "burn/safetensors",
+]
+# Enables SIMD Flex kernels; numerical comparisons use the declared tolerances.
+simd = ["flex", "burn/simd"]
+# Enables parallel Flex kernels; numerical comparisons use the declared tolerances.
+rayon = ["flex", "burn/rayon"]
+# Enables the WGPU backend; callers choose the device at runtime.
+wgpu = ["burn/wgpu"]
+
+[dependencies]
+burn = { version = "=0.22.0", default-features = false, features = ["std"] }
+rand = "0.10.3"
+thiserror = "2.0.21"
+serde = { version = "1.0.229", features = ["derive"], optional = true }
+serde_json = { version = "1.0.154", features = ["float_roundtrip"], optional = true }
+burn-store = { version = "=0.22.0", default-features = false, features = ["std", "safetensors"], optional = true }
+burn-pack = { version = "=0.22.0", optional = true }
+safetensors = { version = "=0.8.0", optional = true }
+serde_path_to_error = { version = "0.1.20", optional = true }
+sha2 = { version = "0.11.1", optional = true }
+document-features = "0.2.12"
+
+[workspace]
+resolver = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[package.metadata.docs.rs]
+all-features = true

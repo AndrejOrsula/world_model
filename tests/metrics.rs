@@ -1,0 +1,99 @@
+use world_model::metrics::{
+    SquaredError, SquaredErrorError, mean_squared_error, root_mean_squared_error,
+};
+
+#[test]
+fn computes_hand_calculated_mse_and_rmse() {
+    let mut errors = SquaredError::new();
+    errors.update(2.0, 1.0).unwrap();
+    errors.update(1.0, 3.0).unwrap();
+
+    assert_eq!(errors.count(), 2);
+    assert_eq!(errors.mse().unwrap(), 2.5);
+    assert_eq!(errors.rmse().unwrap(), 2.5_f64.sqrt());
+    assert_eq!(mean_squared_error(&[2.0, 1.0], &[1.0, 3.0]).unwrap(), 2.5);
+    assert_eq!(
+        root_mean_squared_error(&[2.0, 1.0], &[1.0, 3.0]).unwrap(),
+        2.5_f64.sqrt()
+    );
+}
+
+#[test]
+fn merge_matches_single_stream_and_empty_merge_is_identity() {
+    let mut left = SquaredError::new();
+    left.update(4.0, 1.0).unwrap();
+    let mut right = SquaredError::new();
+    right.update(3.0, 5.0).unwrap();
+
+    let mut merged = left;
+    merged.merge(right).unwrap();
+    let mut single = SquaredError::new();
+    single.update_slices(&[4.0, 3.0], &[1.0, 5.0]).unwrap();
+    assert_eq!(merged, single);
+
+    merged.merge(SquaredError::new()).unwrap();
+    assert_eq!(merged, single);
+    let mut empty = SquaredError::new();
+    empty.merge(single).unwrap();
+    assert_eq!(empty, single);
+}
+
+#[test]
+fn refuses_empty_and_mismatched_slices() {
+    let empty = SquaredError::new();
+    assert_eq!(empty.mse(), Err(SquaredErrorError::Empty));
+    assert_eq!(empty.rmse(), Err(SquaredErrorError::Empty));
+    assert_eq!(mean_squared_error(&[], &[]), Err(SquaredErrorError::Empty));
+    assert_eq!(
+        mean_squared_error(&[1.0], &[]),
+        Err(SquaredErrorError::LengthMismatch {
+            predicted: 1,
+            target: 0,
+        })
+    );
+
+    let mut errors = SquaredError::new();
+    errors.update(1.0, 1.0).unwrap();
+    let before = errors;
+    assert_eq!(
+        errors.update_slices(&[2.0], &[]),
+        Err(SquaredErrorError::LengthMismatch {
+            predicted: 1,
+            target: 0,
+        })
+    );
+    assert_eq!(errors, before);
+}
+
+#[test]
+fn rejects_nonfinite_inputs_and_overflow_without_mutation() {
+    let mut errors = SquaredError::new();
+    errors.update(1.0, 0.0).unwrap();
+    let before = errors;
+    assert_eq!(
+        errors.update(f64::NAN, 0.0),
+        Err(SquaredErrorError::NonFiniteInput)
+    );
+    assert_eq!(
+        errors.update(f64::INFINITY, 0.0),
+        Err(SquaredErrorError::NonFiniteInput)
+    );
+    assert_eq!(errors, before);
+
+    assert_eq!(
+        errors.update(f64::MAX, -f64::MAX),
+        Err(SquaredErrorError::Overflow)
+    );
+    assert_eq!(errors, before);
+
+    let large_error = f64::MAX.sqrt();
+    let mut large = SquaredError::new();
+    large.update(large_error, 0.0).unwrap();
+    let before = large;
+    assert_eq!(large.merge(before), Err(SquaredErrorError::Overflow));
+    assert_eq!(large, before);
+    assert_eq!(
+        mean_squared_error(&[0.0], &[f64::MAX]),
+        Err(SquaredErrorError::Overflow)
+    );
+}

@@ -1,0 +1,202 @@
+use std::collections::BTreeSet;
+
+use burn::{
+    module::{Module, ModuleVisitor, Param},
+    nn::{Linear, LinearConfig},
+    optim::{AdamConfig, GradientsParams},
+    tensor::{Device, Tensor, TensorData},
+};
+use world_model::{
+    config::Field,
+    data::{
+        ActionSchema, BatchShape, TransitionDataInput, TransitionMetadata, ValidatedTransitionBatch,
+    },
+    dynamics::{ConfigInput as DynamicsConfigInput, Fitter, Noise, NoiseKey, Recipe, StreamId},
+    error::{DataError, ModelError},
+};
+
+fn transition_batch() -> ValidatedTransitionBatch {
+    ValidatedTransitionBatch::try_from(TransitionDataInput::new(
+        BatchShape::new(1, 2, 4, 2),
+        vec![0.1, 0.2, 0.3, 0.4, 0.2, 0.3, 0.4, 0.5],
+        vec![1.0, 0.0, 0.0, 1.0],
+        vec![true, true],
+        Some(ActionSchema::DiscreteOneHot { cardinality: 2 }),
+        None,
+        None,
+        None,
+        None,
+        TransitionMetadata::default(),
+    ))
+    .unwrap()
+}
+
+fn tensor<const D: usize>(values: Vec<f32>, shape: [usize; D], device: &Device) -> Tensor<D> {
+    Tensor::from_data(TensorData::new(values, shape), device)
+}
+
+#[derive(Module, Debug)]
+struct CustomEncoder {
+    projection: Linear,
+}
+
+impl CustomEncoder {
+    fn new(device: &Device) -> Self {
+        Self {
+            projection: LinearConfig::new(4, 8).init(device),
+        }
+    }
+
+    fn forward(&self, observations: Tensor<3>) -> Tensor<3> {
+        let [batch, steps, obs_dim] = observations.dims();
+        self.projection
+            .forward(observations.reshape([batch * steps, obs_dim]))
+            .reshape([batch, steps, 8])
+    }
+}
+
+#[derive(Module, Debug)]
+struct DynamicsComposition {
+    encoder: CustomEncoder,
+    model: world_model::dynamics::Model,
+}
+
+struct ParamIds(BTreeSet<u64>, bool);
+
+impl ModuleVisitor for ParamIds {
+    fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+        self.1 &= self.0.insert(param.id.val());
+    }
+}
+
+#[test]
+fn external_dynamics_custom_encoder_and_model_share_one_update() {
+    let batch = transition_batch();
+    let device = Device::flex().autodiff();
+    let config = DynamicsConfigInput {
+        hidden: Field::Set(8),
+        groups: Field::Set(2),
+        classes: Field::Set(3),
+        feature: Field::Set(8),
+        obs_dim: Field::Set(4),
+        n_actions: Field::Set(2),
+        action_schema: Field::Set(ActionSchema::DiscreteOneHot { cardinality: 2 }),
+        ..Default::default()
+    };
+    let resolved = DynamicsConfigInput::resolve_layers(&[config]).unwrap();
+    let composition = DynamicsComposition {
+        encoder: CustomEncoder::new(&device),
+        model: resolved.build_model(&device),
+    };
+    let mut ids = ParamIds(BTreeSet::new(), true);
+    composition.visit(&mut ids);
+    assert!(ids.1, "composed module has duplicate Burn ParamIds");
+    assert!(!ids.0.is_empty());
+
+    let observations = tensor(batch.observations().to_vec(), [1, 2, 4], &device);
+    let features = composition.encoder.forward(observations);
+    let losses = composition
+        .model
+        .losses_transitions_with_features(
+            &batch,
+            features,
+            &world_model::dynamics::Objective::default(),
+            Noise::Keyed {
+                key: NoiseKey::new(71),
+                stream: StreamId::new(9),
+            },
+        )
+        .unwrap();
+    let before = composition
+        .encoder
+        .projection
+        .weight
+        .val()
+        .into_data()
+        .try_to_vec::<f32>()
+        .unwrap();
+    let mut optimizer = AdamConfig::new().init();
+    let gradients =
+        GradientsParams::from_grads(losses.weighted_total(0.2).backward(), &composition);
+    let weight_gradient = gradients
+        .get::<2>(composition.encoder.projection.weight.id)
+        .unwrap()
+        .into_data()
+        .try_to_vec::<f32>()
+        .unwrap();
+    assert!(
+        weight_gradient
+            .iter()
+            .any(|value| value.is_finite() && *value != 0.0)
+    );
+    let updated = optimizer.step(1.0e-3, composition, gradients);
+    let after = updated
+        .encoder
+        .projection
+        .weight
+        .val()
+        .into_data()
+        .try_to_vec::<f32>()
+        .unwrap();
+    assert_ne!(
+        before, after,
+        "one consumer optimizer step changes encoder parameters"
+    );
+}
+
+#[test]
+fn external_dynamics_fitter_uses_validated_batch_and_rejects_stale_state() {
+    let device = Device::flex().autodiff();
+    let config = DynamicsConfigInput {
+        action_schema: Field::Set(ActionSchema::DiscreteOneHot { cardinality: 2 }),
+        ..Default::default()
+    };
+    let config = DynamicsConfigInput::resolve_layers(&[config]).unwrap();
+    let mut fitter = Fitter::new(config, Recipe::default(), &device).unwrap();
+    let batch = transition_batch();
+    let carry = fitter
+        .model()
+        .initial_carry(std::num::NonZeroUsize::new(1).unwrap());
+    let outcome = fitter
+        .step(
+            &batch,
+            Noise::Keyed {
+                key: NoiseKey::new(4),
+                stream: StreamId::new(2),
+            },
+        )
+        .unwrap();
+    assert_eq!(outcome.revision, fitter.model().revision());
+    assert!(matches!(
+        fitter.model().observe(
+            &carry,
+            tensor(vec![0.1, 0.2, 0.3, 0.4], [1, 4], &device),
+            Noise::Compat,
+        ),
+        Err(ModelError::StaleCarry)
+    ));
+}
+
+#[test]
+fn external_transition_validation_rejects_invalid_shape() {
+    let error = ValidatedTransitionBatch::try_from(TransitionDataInput::new(
+        BatchShape::new(1, 2, 4, 2),
+        vec![0.0; 7],
+        vec![0.0; 4],
+        vec![true; 2],
+        Some(ActionSchema::DiscreteOneHot { cardinality: 2 }),
+        None,
+        None,
+        None,
+        None,
+        TransitionMetadata::default(),
+    ))
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        DataError::Shape {
+            field: "observations",
+            ..
+        }
+    ));
+}
