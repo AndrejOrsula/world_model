@@ -27,17 +27,18 @@ impl ForecastLimits {
         })
     }
 
-    fn addressable() -> Self {
+    /// The limits the forecast methods without `_with_limits` use: any horizon and particle
+    /// count, and outputs up to `isize::MAX` bytes, the largest allocation Rust can address. These
+    /// bound representability, not a workload; a caller that admits untrusted requests passes its
+    /// own budget to a `_with_limits` method.
+    #[must_use]
+    pub const fn addressable() -> Self {
         Self {
             max_steps: usize::MAX,
             max_particles: usize::MAX,
             max_output_bytes: isize::MAX as usize,
         }
     }
-}
-
-pub(super) fn addressable_limits() -> ForecastLimits {
-    ForecastLimits::addressable()
 }
 
 #[must_use]
@@ -124,7 +125,7 @@ pub(super) fn forecast_sampled(
 ) -> Result<SampledForecast, ModelError> {
     let [batch, horizon, action_dim] = check_actions(model, from, &actions)?;
     let shape = model.shape();
-    let device = model.device()?;
+    let device = model.device();
     let particle_count = particles.get();
     check_limits(limits, horizon, particle_count)?;
     let output_bytes = check_forecast_capacity(&[batch, particle_count, horizon, shape.obs])?
@@ -141,80 +142,131 @@ pub(super) fn forecast_sampled(
         .ok_or(ModelError::InvalidInput(
             "forecast random lane count overflow",
         ))?;
-    lanes_per_particle
-        .checked_mul(particle_count)
-        .ok_or(ModelError::InvalidInput(
-            "forecast random lane count overflow",
-        ))?;
+    let draws_per_step =
+        lanes_per_particle
+            .checked_mul(particle_count)
+            .ok_or(ModelError::InvalidInput(
+                "forecast random lane count overflow",
+            ))?;
     from.step
         .checked_add(horizon as u64)
         .ok_or(ModelError::InvalidInput("forecast step counter exhausted"))?;
+    // Particles fold into the batch, particle-major: row `particle * batch + lane` rolls lane
+    // `lane` of particle `particle`, so every network runs once per horizon step.
+    let rows = batch * particle_count;
+    let latent = shape.groups * shape.classes;
+    let draws = forecast_draws(
+        noise,
+        lanes_per_particle,
+        draws_per_step,
+        particle_count,
+        horizon,
+        from.step,
+        &device,
+    );
+    let actions = Tensor::cat(vec![actions; particle_count], 0);
+    let action = |t: usize| {
+        actions
+            .clone()
+            .slice([0..rows, t..t + 1, 0..action_dim])
+            .squeeze_dim::<2>(1)
+    };
+    let mut h = model.inner().gru.step(
+        Tensor::cat(
+            vec![
+                Tensor::cat(vec![from.z.clone(); particle_count], 0),
+                action(0),
+            ],
+            1,
+        ),
+        Tensor::cat(vec![from.h.clone(); particle_count], 0),
+    );
     let mut outputs = Vec::with_capacity(horizon);
     let mut latents = Vec::with_capacity(horizon);
-    for particle in 0..particle_count {
-        let first_action = actions
-            .clone()
-            .slice([0..batch, 0..1, 0..action_dim])
-            .squeeze_dim::<2>(1);
-        let mut h = model.inner().gru.step(
-            Tensor::cat(vec![from.z.clone(), first_action], 1),
-            from.h.clone(),
+    for (t, draws) in draws.into_iter().enumerate() {
+        let logits =
+            model
+                .inner()
+                .prior
+                .forward(h.clone())
+                .reshape([rows, shape.groups, shape.classes]);
+        let probs = crate::distributions::soft_latent_unimix(logits, shape.unimix).reshape([
+            rows,
+            shape.groups,
+            shape.classes,
+        ]);
+        let z = crate::distributions::sample_categorical(probs, draws).reshape([rows, latent]);
+        outputs.push(
+            model
+                .inner()
+                .decoder
+                .forward(Tensor::cat(vec![h.clone(), z.clone()], 1))
+                .reshape([rows, 1, shape.obs]),
         );
-        let mut particle_outputs = Vec::with_capacity(horizon);
-        let mut particle_latents = Vec::with_capacity(horizon);
-        for t in 0..horizon {
-            let logits = model.inner().prior.forward(h.clone()).reshape([
-                batch,
-                shape.groups,
-                shape.classes,
-            ]);
-            let probs = crate::distributions::soft_latent_unimix(logits, shape.unimix).reshape([
-                batch,
-                shape.groups,
-                shape.classes,
-            ]);
-            let draws = super::noise::inference_uniforms(
-                noise,
-                lanes_per_particle,
-                from.step + t as u64 + 1,
-                particle
-                    .checked_mul(lanes_per_particle)
-                    .ok_or(ModelError::InvalidInput(
-                        "forecast random lane offset overflow",
-                    ))?,
-                super::noise::NoisePurpose::Forecast,
-                &device,
-            );
-            let z = crate::distributions::sample_categorical(probs, draws)
-                .reshape([batch, shape.groups * shape.classes]);
-            particle_outputs.push(
-                model
-                    .inner()
-                    .decoder
-                    .forward(Tensor::cat(vec![h.clone(), z.clone()], 1))
-                    .reshape([batch, 1, shape.obs]),
-            );
-            particle_latents.push(z.clone().reshape([batch, 1, shape.groups * shape.classes]));
-            if t + 1 < horizon {
-                let action = actions
-                    .clone()
-                    .slice([0..batch, t + 1..t + 2, 0..action_dim])
-                    .squeeze_dim::<2>(1);
-                h = model.inner().gru.step(Tensor::cat(vec![z, action], 1), h);
-            }
+        latents.push(z.clone().reshape([rows, 1, latent]));
+        if t + 1 < horizon {
+            h = model
+                .inner()
+                .gru
+                .step(Tensor::cat(vec![z, action(t + 1)], 1), h);
         }
-        outputs.push(Tensor::cat(particle_outputs, 1).reshape([batch, 1, horizon, shape.obs]));
-        latents.push(Tensor::cat(particle_latents, 1).reshape([
-            batch,
-            1,
-            horizon,
-            shape.groups * shape.classes,
-        ]));
     }
+    let lane_major = |steps: Vec<Tensor<3>>, width: usize| {
+        Tensor::cat(steps, 1)
+            .reshape([particle_count, batch, horizon, width])
+            .swap_dims(0, 1)
+    };
     Ok(SampledForecast {
-        future_observations: Tensor::cat(outputs, 1),
-        future_latents: Tensor::cat(latents, 1),
+        future_observations: lane_major(outputs, shape.obs),
+        future_latents: lane_major(latents, latent),
     })
+}
+
+/// The forecast's categorical draws, one `[draws_per_step]` (`particles * lanes_per_particle`)
+/// tensor per horizon step in particle-major order. Keyed draws address lane
+/// `particle * lanes_per_particle + lane` at step `from_step + t + 1`; compatibility draws keep the
+/// device-RNG call sequence of a particle-by-particle rollout (`particles * horizon` calls of
+/// `lanes_per_particle` values, particle outermost), so a stateful backend stream yields the same
+/// values in the same places.
+fn forecast_draws(
+    noise: Noise,
+    lanes_per_particle: usize,
+    draws_per_step: usize,
+    particles: usize,
+    horizon: usize,
+    from_step: u64,
+    device: &burn::tensor::Device,
+) -> Vec<Tensor<1>> {
+    let draw = |count: usize, t: usize| {
+        super::noise::inference_uniforms(
+            noise,
+            count,
+            from_step + t as u64 + 1,
+            0,
+            super::noise::NoisePurpose::Forecast,
+            device,
+        )
+    };
+    match noise {
+        Noise::Keyed { .. } => (0..horizon).map(|t| draw(draws_per_step, t)).collect(),
+        Noise::Compat => {
+            let per_particle = (0..particles)
+                .map(|_| {
+                    (0..horizon)
+                        .map(|t| draw(lanes_per_particle, t))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            (0..horizon)
+                .map(|t| {
+                    Tensor::cat(
+                        per_particle.iter().map(|steps| steps[t].clone()).collect(),
+                        0,
+                    )
+                })
+                .collect()
+        }
+    }
 }
 
 fn check_actions(

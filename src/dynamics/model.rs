@@ -14,7 +14,7 @@ use crate::{
     data::{ValidatedBatch, ValidatedTransitionBatch},
     dynamics::config::ResolvedConfig,
     dynamics::{
-        compat::{Dynamics, DynamicsConfig},
+        core::{Dynamics, DynamicsConfig, StepInputs},
         losses::{DynamicsLosses, Objective},
         noise::Noise,
     },
@@ -62,6 +62,39 @@ pub struct TransitionOutputs {
 }
 
 pub use crate::config::Init;
+
+/// A validated transition batch uploaded once to a model's device, for repeated loss evaluation or
+/// fitting (for example the same minibatch in every epoch) without re-uploading it. Invalid rows
+/// are zeroed and the valid-row mask and reset boundaries are device tensors, exactly as
+/// [`Model::losses_transitions`] prepares them on every call. Any model with the same
+/// observation and action widths and the same action-schema identity, on the same device,
+/// accepts it.
+#[derive(Clone, Debug)]
+#[must_use]
+pub struct PreparedTransitions {
+    observations: Tensor<3>,
+    actions: Tensor<3>,
+    mask: Tensor<2>,
+    reset: Tensor<2>,
+    valid_rows: usize,
+    /// [`crate::data::ActionSchema::semantic_identity_material`] of the batch's schema.
+    action_schema: String,
+}
+
+impl PreparedTransitions {
+    /// Lane count `B`.
+    pub fn batch_size(&self) -> usize {
+        self.mask.dims()[0]
+    }
+    /// Step count `T`.
+    pub fn steps(&self) -> usize {
+        self.mask.dims()[1]
+    }
+    /// Number of valid rows; at least one.
+    pub fn valid_rows(&self) -> usize {
+        self.valid_rows
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(super) struct ModelShape {
@@ -146,13 +179,7 @@ impl Model {
                 .into_iter()
                 .filter_map(|(enabled, name)| enabled.then_some(name.to_owned()))
                 .collect(),
-                backend_device: format!(
-                    "{:?}",
-                    self.device()
-                        .map_err(|error| crate::error::SnapshotError::Backend {
-                            reason: error.to_string(),
-                        })?
-                ),
+                backend_device: format!("{:?}", self.device()),
             },
         )?;
         crate::snapshot::Checkpoint::from_parts(manifest, weights)
@@ -283,9 +310,7 @@ impl Model {
                 what: "carry state bytes",
             });
         }
-        let device = self
-            .device()
-            .expect("built dynamics models contain parameters on a device");
+        let device = self.device();
         Ok(Carry::new(
             Tensor::zeros(
                 [batch, self.shape.hidden],
@@ -347,7 +372,7 @@ impl Model {
         let batch = carry.h.dims()[0];
         let expected_feature = self.shape.resolved.feature_dim();
         self.check_input("features", &features, &[batch, expected_feature])?;
-        let device = self.device()?;
+        let device = self.device();
         let logits = self
             .inner
             .posterior
@@ -394,7 +419,7 @@ impl Model {
             &features,
             &[batch, self.shape.resolved.feature_dim()],
         )?;
-        let device = self.device()?;
+        let device = self.device();
         let logits = self
             .inner
             .posterior
@@ -423,7 +448,7 @@ impl Model {
             .step
             .checked_add(1)
             .ok_or(ModelError::InvalidInput("state step counter exhausted"))?;
-        let device = self.device()?;
+        let device = self.device();
         let h = self.inner.gru.step(
             Tensor::cat(vec![posterior.z.clone(), actions], 1),
             posterior.h.clone(),
@@ -450,6 +475,9 @@ impl Model {
             ))
             .reshape([batch, self.shape.obs]))
     }
+    /// [`Self::forecast_mean_field_with_limits`] under [`ForecastLimits::addressable`].
+    ///
+    /// [`ForecastLimits::addressable`]: super::forecast::ForecastLimits::addressable
     pub fn forecast_mean_field(
         &self,
         posterior: &Posterior,
@@ -458,7 +486,7 @@ impl Model {
         self.forecast_mean_field_with_limits(
             posterior,
             actions,
-            super::forecast::addressable_limits(),
+            super::forecast::ForecastLimits::addressable(),
         )
     }
 
@@ -471,6 +499,9 @@ impl Model {
         self.check_posterior(posterior)?;
         super::forecast::forecast_mean_field(self, posterior, actions, limits)
     }
+    /// [`Self::forecast_sampled_with_limits`] under [`ForecastLimits::addressable`].
+    ///
+    /// [`ForecastLimits::addressable`]: super::forecast::ForecastLimits::addressable
     pub fn forecast_sampled(
         &self,
         posterior: &Posterior,
@@ -483,7 +514,7 @@ impl Model {
             actions,
             particles,
             noise,
-            super::forecast::addressable_limits(),
+            super::forecast::ForecastLimits::addressable(),
         )
     }
 
@@ -527,7 +558,7 @@ impl Model {
         noise: Noise,
     ) -> Result<DynamicsLosses, ModelError> {
         self.check_batch_dimensions(batch)?;
-        let device = self.device()?;
+        let device = self.device();
         let features = self.encode_sequence(batch, &device)?;
         self.losses_with_features(batch, features, objective, noise)
     }
@@ -546,7 +577,7 @@ impl Model {
         let t = batch.steps();
         self.check_batch_dimensions(batch)?;
         let expected_feature = self.shape.resolved.feature_dim();
-        let device = self.device()?;
+        let device = self.device();
         self.check_input("features", &features, &[n, t, expected_feature])?;
         let observations: Tensor<3> = Tensor::from_data(
             burn::tensor::TensorData::new(batch.observations().to_vec(), [n, t, self.shape.obs]),
@@ -566,13 +597,15 @@ impl Model {
         // Compat keeps Oniro's Rand conversion; Keyed uses the crate's 23-bit transform.
         let mut source = super::noise::sequence_rng(noise);
         let config = self.shape.resolved.legacy(objective);
-        let (reconstruction, kl) = super::compat::sequence_reconstruction_kl(
+        let (reconstruction, kl) = super::core::sequence_reconstruction_kl(
             self.inner(),
             &config,
-            &observations,
-            &actions,
-            &mask,
-            &features,
+            StepInputs {
+                observations: &observations,
+                actions: &actions,
+                mask: &mask,
+                features: &features,
+            },
             valid,
             || source.uniform_f32(),
             &device,
@@ -589,19 +622,20 @@ impl Model {
         objective: &Objective,
         noise: Noise,
     ) -> Result<DynamicsLosses, ModelError> {
-        let shape = batch.shape();
-        self.check_transition_batch(batch, shape.obs_dim(), shape.action_dim())?;
-        let device = self.device()?;
-        let observations = zero_invalid_rows(batch.observations(), batch.valid(), shape.obs_dim());
-        let observations = Tensor::from_data(
-            burn::tensor::TensorData::new(
-                observations,
-                [shape.batch_size(), shape.steps(), shape.obs_dim()],
-            ),
-            &device,
-        );
-        let features = self.encode_sequence_values(&observations)?;
-        self.losses_transitions_with_features(batch, features, objective, noise)
+        self.losses_prepared(&self.prepare_transitions(batch)?, objective, noise)
+    }
+
+    /// [`Model::losses_transitions`] over a batch already uploaded by
+    /// [`Model::prepare_transitions`]: the same values, without the host-to-device copies.
+    pub fn losses_prepared(
+        &self,
+        batch: &PreparedTransitions,
+        objective: &Objective,
+        noise: Noise,
+    ) -> Result<DynamicsLosses, ModelError> {
+        self.check_prepared(batch)?;
+        let features = self.encode_sequence_values(&batch.observations)?;
+        self.prepared_losses_with_features(batch, features, objective, noise)
     }
 
     /// Compute reconstruction+KL with caller-produced attached features
@@ -613,16 +647,26 @@ impl Model {
         objective: &Objective,
         noise: Noise,
     ) -> Result<DynamicsLosses, ModelError> {
+        let batch = self.prepare_transitions(batch)?;
+        self.prepared_losses_with_features(&batch, features, objective, noise)
+    }
+
+    /// Upload a validated transition batch to this model's device once; see
+    /// [`PreparedTransitions`].
+    ///
+    /// # Errors
+    ///
+    /// The checks of [`Model::losses_transitions`]: observation and action widths and the action
+    /// schema must match this model and the batch must hold a valid row.
+    pub fn prepare_transitions(
+        &self,
+        batch: &ValidatedTransitionBatch,
+    ) -> Result<PreparedTransitions, ModelError> {
         let shape = batch.shape();
         self.check_transition_batch(batch, shape.obs_dim(), shape.action_dim())?;
         let n = shape.batch_size();
         let t = shape.steps();
-        let device = self.device()?;
-        self.check_input(
-            "features",
-            &features,
-            &[n, t, self.shape.resolved.feature_dim()],
-        )?;
+        let device = self.device();
         let observations = zero_invalid_rows(batch.observations(), batch.valid(), self.shape.obs);
         let observations = Tensor::from_data(
             burn::tensor::TensorData::new(observations, [n, t, self.shape.obs]),
@@ -657,6 +701,50 @@ impl Model {
             .collect::<Vec<f32>>();
         let mask = Tensor::from_data(burn::tensor::TensorData::new(mask, [n, t]), &device);
         let reset = Tensor::from_data(burn::tensor::TensorData::new(reset, [n, t]), &device);
+        Ok(PreparedTransitions {
+            observations,
+            actions,
+            mask,
+            reset,
+            valid_rows: batch.valid_rows(),
+            action_schema: batch.action_schema().semantic_identity_material(),
+        })
+    }
+
+    fn check_prepared(&self, batch: &PreparedTransitions) -> Result<(), ModelError> {
+        let [n, t] = batch.mask.dims();
+        self.check_input("observations", &batch.observations, &[n, t, self.shape.obs])?;
+        self.check_input("actions", &batch.actions, &[n, t, self.shape.actions])?;
+        if batch.action_schema
+            != self
+                .shape
+                .resolved
+                .action_schema()
+                .semantic_identity_material()
+        {
+            return Err(ModelError::InvalidInput(
+                "action schema does not match model identity",
+            ));
+        }
+        Ok(())
+    }
+
+    fn prepared_losses_with_features(
+        &self,
+        batch: &PreparedTransitions,
+        features: Tensor<3>,
+        objective: &Objective,
+        noise: Noise,
+    ) -> Result<DynamicsLosses, ModelError> {
+        self.check_prepared(batch)?;
+        let [n, t] = batch.mask.dims();
+        self.check_input(
+            "features",
+            &features,
+            &[n, t, self.shape.resolved.feature_dim()],
+        )?;
+        let device = self.device();
+        let mask = batch.mask.clone();
         let features = features.mask_fill(
             mask.clone().equal_elem(0.0).reshape([n, t, 1]).expand([
                 n,
@@ -666,16 +754,18 @@ impl Model {
             0.0,
         );
         let config = self.shape.resolved.legacy(objective);
-        let (reconstruction, kl) = super::compat::reconstruction_kl(
+        let (reconstruction, kl) = super::core::reconstruction_kl(
             self.inner(),
             &config,
-            &observations,
-            &actions,
-            &mask,
-            &reset,
-            Some(&features),
+            StepInputs {
+                observations: &batch.observations,
+                actions: &batch.actions,
+                mask: &mask,
+                features: &features,
+            },
+            &batch.reset,
             noise,
-            batch.valid_rows(),
+            batch.valid_rows,
             &device,
         )?;
         Ok(DynamicsLosses { reconstruction, kl })
@@ -720,44 +810,28 @@ impl Model {
         Ok(())
     }
 
+    /// Encode `[B, T, obs_dim]` in one encoder pass over its `B * T` rows: `[B, T, feature_dim]`.
     fn encode_sequence_values(&self, observations: &Tensor<3>) -> Result<Tensor<3>, ModelError> {
-        let [n, t, obs_dim] = observations.dims();
-        let encoded = (0..t)
-            .map(|step| {
-                let obs = observations
-                    .clone()
-                    .slice([0..n, step..step + 1, 0..obs_dim])
-                    .squeeze_dim::<2>(1);
-                Ok(self
-                    .encode(obs)?
-                    .reshape([n, 1, self.shape.resolved.feature_dim()]))
-            })
-            .collect::<Result<Vec<_>, ModelError>>()?;
-        Ok(Tensor::cat(encoded, 1))
+        let [n, t, _] = observations.dims();
+        self.check_input("observations", observations, &[n, t, self.shape.obs])?;
+        Ok(super::core::encode_steps(
+            self.inner(),
+            observations.clone(),
+        ))
     }
     fn encode_sequence(
         &self,
         batch: &ValidatedBatch,
         device: &Device,
     ) -> Result<Tensor<3>, ModelError> {
-        let n = batch.batch_size();
-        let t = batch.steps();
         let observations: Tensor<3> = Tensor::from_data(
-            burn::tensor::TensorData::new(batch.observations().to_vec(), [n, t, self.shape.obs]),
+            burn::tensor::TensorData::new(
+                batch.observations().to_vec(),
+                [batch.batch_size(), batch.steps(), self.shape.obs],
+            ),
             device,
         );
-        let encoded = (0..t)
-            .map(|step| {
-                let obs = observations
-                    .clone()
-                    .slice([0..n, step..step + 1, 0..self.shape.obs])
-                    .squeeze_dim::<2>(1);
-                Ok(self
-                    .encode(obs)?
-                    .reshape([n, 1, self.shape.resolved.feature_dim()]))
-            })
-            .collect::<Result<Vec<_>, ModelError>>()?;
-        Ok(Tensor::cat(encoded, 1))
+        self.encode_sequence_values(&observations)
     }
     fn check_batch_dimensions(&self, batch: &ValidatedBatch) -> Result<(), ModelError> {
         if batch.obs_dim() != self.shape.obs {
@@ -804,7 +878,7 @@ impl Model {
                 "model inputs must use f32 tensors",
             ));
         }
-        let device = self.device()?;
+        let device = self.device();
         if input.device() != device || input.is_autodiff() != device.is_autodiff() {
             return Err(ModelError::DeviceMismatch);
         }
@@ -823,7 +897,7 @@ impl Model {
                 actual: carry.config_digest,
             });
         }
-        let device = self.device()?;
+        let device = self.device();
         if carry.device != device || carry.autodiff != device.is_autodiff() {
             return Err(ModelError::DeviceMismatch);
         }
@@ -842,7 +916,7 @@ impl Model {
                 actual: posterior.config_digest,
             });
         }
-        let device = self.device()?;
+        let device = self.device();
         if posterior.device != device || posterior.autodiff != device.is_autodiff() {
             return Err(ModelError::DeviceMismatch);
         }
@@ -851,12 +925,10 @@ impl Model {
     pub(crate) fn inner(&self) -> &Dynamics {
         &self.inner
     }
-    pub(crate) fn device(&self) -> Result<Device, ModelError> {
-        self.inner
-            .devices()
-            .into_iter()
-            .next()
-            .ok_or(ModelError::InvalidInput("model has no parameter device"))
+    /// The device of the model's parameters, read from one encoder weight (see
+    /// `LatentEncoder::device`).
+    pub(crate) fn device(&self) -> Device {
+        self.inner.encoder.device()
     }
     pub(super) fn shape(&self) -> &ModelShape {
         &self.shape
@@ -1585,14 +1657,16 @@ mod tests {
         let mask = Tensor::from_data(TensorData::new(batch.mask().to_vec(), [n, t]), &device);
         let legacy_config = config.legacy(&objective);
         let mut source = super::super::noise::sequence_rng(noise);
-        let expected = super::super::compat::run_sequence(
+        let expected = super::super::legacy::run_sequence(
             model.inner(),
             &legacy_config,
-            &observations,
-            &actions,
-            &rewards,
-            &continues,
-            &mask,
+            super::super::legacy::SequenceInputs {
+                observations: &observations,
+                actions: &actions,
+                rewards: &rewards,
+                continues: &continues,
+                mask: &mask,
+            },
             t,
             || source.uniform_f32(),
             &device,
@@ -1760,14 +1834,16 @@ mod tests {
         );
         let mask = Tensor::from_data(TensorData::new(batch.mask().to_vec(), [n, t]), &device);
         let mut keyed_rng = super::super::noise::sequence_rng(noise);
-        let rand_converted = super::super::compat::run_sequence(
+        let rand_converted = super::super::legacy::run_sequence(
             model.inner(),
             &legacy_config,
-            &observations,
-            &actions,
-            &rewards,
-            &continues,
-            &mask,
+            super::super::legacy::SequenceInputs {
+                observations: &observations,
+                actions: &actions,
+                rewards: &rewards,
+                continues: &continues,
+                mask: &mask,
+            },
             t,
             || keyed_rng.random::<f32>(),
             &device,
@@ -2017,13 +2093,17 @@ mod tests {
     fn legacy_batch_losses_match_the_recorded_oracle() {
         let report = legacy_batch_oracle(&Device::flex());
         println!("{report}");
-        assert_eq!(
-            report,
-            "\
-             T=1 losses recon=3ea51b03 kl=3dccccce\n\
-             T=1 losses_with_features recon=3ea13c83 kl=3dccccce\n\
-             T=2 losses recon=3ea8fc1a kl=3dd630f3\n\
-             T=2 losses_with_features recon=3ea8fc1a kl=3dce64a7\n"
+        crate::internal::golden::assert_report(
+            "legacy batch losses",
+            &report,
+            &[(
+                "x86_64-fma",
+                "\
+                 T=1 losses recon=3ea51b03 kl=3dccccce\n\
+                 T=1 losses_with_features recon=3ea13c83 kl=3dccccce\n\
+                 T=2 losses recon=3ea8fc1a kl=3dd630f3\n\
+                 T=2 losses_with_features recon=3ea8fc1a kl=3dce64a7\n",
+            )],
         );
     }
 
@@ -2032,13 +2112,20 @@ mod tests {
     fn legacy_batch_gradients_match_the_recorded_oracle() {
         let report = legacy_batch_oracle(&Device::flex().autodiff());
         println!("{report}");
-        assert_eq!(
-            report,
-            "\
-             T=1 losses recon=3ea51b03 kl=3dccccce grads=9a4de38622b0a58d\n\
-             T=1 losses_with_features recon=3ea13c83 kl=3dccccce grads=beb96e01d2c07a54\n\
-             T=2 losses recon=3ea8fc1a kl=3dd630f2 grads=8998e042a1583935\n\
-             T=2 losses_with_features recon=3ea8fc1a kl=3dce64a8 grads=a3128b8131332696\n"
+        // The T=2 `losses` digest was re-recorded for single-pass encoding: its one flattened
+        // encoder pass reassociates the encoder weight gradient while the losses keep their bits;
+        // the attached-features rows, encoded outside the loss, are unchanged.
+        crate::internal::golden::assert_report(
+            "legacy batch gradients",
+            &report,
+            &[(
+                "x86_64-fma",
+                "\
+                 T=1 losses recon=3ea51b03 kl=3dccccce grads=9a4de38622b0a58d\n\
+                 T=1 losses_with_features recon=3ea13c83 kl=3dccccce grads=beb96e01d2c07a54\n\
+                 T=2 losses recon=3ea8fc1a kl=3dd630f2 grads=9bf49bbe4a6abe6d\n\
+                 T=2 losses_with_features recon=3ea8fc1a kl=3dce64a8 grads=a3128b8131332696\n",
+            )],
         );
     }
 

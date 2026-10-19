@@ -89,20 +89,21 @@ pub(crate) enum NoisePurpose {
 
 /// Generate one keyed initialization value for a named parameter element.
 ///
-/// Parameter paths use 64-bit FNV-1a as the counter step; the flat index is the lane.
+/// `path_id` is [`parameter_path_id`] of the parameter's path and is the counter step; the flat
+/// index is the lane. Callers hash the path once per tensor, not once per element.
 pub(crate) fn parameter_uniform(
     key: NoiseKey,
     stream: StreamId,
-    parameter_path: &str,
+    path_id: u64,
     flat_index: u64,
     low: f32,
     high: f32,
 ) -> f32 {
-    let path_hash = parameter_path_id(parameter_path);
-    let unit = key.uniform(stream, path_hash, flat_index, NoisePurpose::Initialize);
+    let unit = key.uniform(stream, path_id, flat_index, NoisePurpose::Initialize);
     low + unit * (high - low)
 }
 
+/// 64-bit FNV-1a of a parameter path: the counter step of [`parameter_uniform`].
 pub(crate) fn parameter_path_id(parameter_path: &str) -> u64 {
     parameter_path
         .as_bytes()

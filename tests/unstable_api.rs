@@ -5,8 +5,9 @@ use rand::{Rng, RngExt, SeedableRng, rngs::StdRng};
 use world_model::error::{ConfigError, ModelError};
 use world_model::unstable::{
     ConvEncoder, Dynamics, DynamicsConfig, GruCell, LatentEncoder, MixedComponentDescriptor,
-    MixedEncoder, Mlp, Twohot, TwohotError, continue_bce, mean_field_score_step,
-    model_horizon_error, run_sequence, soft_latent_unimix, straight_through_unimix, symexp, symlog,
+    MixedEncoder, MixedPart, MixedPixelsPart, MixedStatePart, Mlp, SequenceInputs, Twohot,
+    TwohotError, continue_bce, model_horizon_error, run_sequence, soft_latent_unimix,
+    straight_through_unimix, straight_through_unimix_async, symexp, symlog,
 };
 
 #[test]
@@ -314,11 +315,13 @@ fn unstable_entry_points_return_errors_for_inputs_their_types_allow() {
         run_sequence(
             &model,
             &config,
-            &observations,
-            &actions,
-            &rewards,
-            &continues,
-            &mask,
+            SequenceInputs {
+                observations: &observations,
+                actions: &actions,
+                rewards: &rewards,
+                continues: &continues,
+                mask: &mask,
+            },
             1,
             || rng.random::<f32>(),
             &device,
@@ -354,11 +357,13 @@ fn unstable_entry_points_return_errors_for_inputs_their_types_allow() {
         run_sequence(
             &model,
             &config,
-            &observations,
-            &actions,
-            &Tensor::<3>::zeros([1, steps, 1], &device),
-            &continues,
-            &short_mask,
+            SequenceInputs {
+                observations: &observations,
+                actions: &actions,
+                rewards: &Tensor::<3>::zeros([1, steps, 1], &device),
+                continues: &continues,
+                mask: &short_mask,
+            },
             1,
             || rng.random::<f32>(),
             &device,
@@ -382,45 +387,6 @@ fn ramp(len: usize, offset: f32) -> Vec<f32> {
     (0..len)
         .map(|index| (index as f32 * 0.37 + offset).sin() * 0.9)
         .collect()
-}
-
-#[test]
-fn mean_field_score_step_decodes_the_prior_mean() {
-    let device = Device::flex();
-    let config = DynamicsConfig {
-        hidden: 8,
-        groups: 2,
-        classes: 3,
-        feature: 8,
-        ..DynamicsConfig::default()
-    };
-    let model = Dynamics::new(&config, &device).unwrap();
-    let hidden = Tensor::<2>::from_data(TensorData::new(ramp(16, 0.2), [2, 8]), &device);
-
-    let (latent, observation) = mean_field_score_step(&model, &config, hidden.clone()).unwrap();
-    let mean = burn::tensor::activation::softmax(
-        model.prior.forward(hidden.clone()).reshape([2, 2, 3]),
-        2,
-    )
-    .reshape([2, 6]);
-    assert_eq!(bits(latent.clone()), bits(mean.clone()));
-    assert_eq!(
-        bits(observation.clone()),
-        bits(model.decoder.forward(Tensor::cat(vec![hidden, mean], 1)))
-    );
-    assert_eq!(observation.dims(), [2, config.obs_dim]);
-    for group in values(latent).chunks(config.classes) {
-        assert!((group.iter().sum::<f32>() - 1.0).abs() < 1e-6);
-    }
-
-    assert_eq!(
-        mean_field_score_step(&model, &config, Tensor::<2>::zeros([2, 7], &device)).err(),
-        Some(ModelError::Shape {
-            field: "hidden",
-            expected: vec![2, 8],
-            actual: vec![2, 7],
-        })
-    );
 }
 
 #[test]
@@ -475,11 +441,13 @@ fn run_sequence_draws_once_per_row_and_group_and_overshoot_draws_nothing() {
         let losses = run_sequence(
             &model,
             &config,
-            &observations,
-            &actions,
-            &rewards,
-            &continues,
-            &mask,
+            SequenceInputs {
+                observations: &observations,
+                actions: &actions,
+                rewards: &rewards,
+                continues: &continues,
+                mask: &mask,
+            },
             warmup,
             || {
                 draws += 1;
@@ -579,4 +547,113 @@ fn model_horizon_error_scores_each_horizon_against_its_own_step() {
     );
     assert_ne!(moved_rolled[1].to_bits(), rolled[1].to_bits());
     assert_ne!(moved_frozen[1].to_bits(), frozen[1].to_bits());
+}
+
+#[test]
+fn mixed_encoder_parts_are_the_declared_branches_in_order() {
+    let device = Device::flex();
+    let mixed = MixedEncoder::try_new_compat(
+        &[
+            MixedComponentDescriptor::Pixels {
+                offset: 0,
+                channels: 1,
+                height: 4,
+                width: 4,
+            },
+            MixedComponentDescriptor::State { offset: 16, dim: 3 },
+        ],
+        19,
+        4,
+        2,
+        &device,
+    )
+    .unwrap();
+    assert!(matches!(
+        mixed.parts.as_slice(),
+        [
+            MixedPart::Pixels(MixedPixelsPart {
+                offset: 0,
+                len: 16,
+                ..
+            }),
+            MixedPart::State(MixedStatePart {
+                offset: 16,
+                dim: 3,
+                ..
+            }),
+        ]
+    ));
+
+    // The fused feature is the fuse layer over the branch features in declaration order.
+    let observation = Tensor::<2>::from_data(TensorData::new(ramp(2 * 19, 0.4), [2, 19]), &device);
+    let branches = mixed
+        .parts
+        .iter()
+        .map(|part| match part {
+            MixedPart::Pixels(part) => part.conv.forward_flat(
+                observation
+                    .clone()
+                    .slice([0..2, part.offset..part.offset + part.len]),
+            ),
+            MixedPart::State(part) => part.mlp.forward(
+                observation
+                    .clone()
+                    .slice([0..2, part.offset..part.offset + part.dim]),
+            ),
+        })
+        .collect();
+    assert_eq!(
+        bits(mixed.forward(observation)),
+        bits(mixed.fuse.forward(Tensor::cat(branches, 1)))
+    );
+}
+
+#[test]
+fn async_straight_through_sampler_matches_the_synchronous_one() {
+    let device = Device::flex();
+    let logits = Tensor::<3>::from_data(TensorData::new(ramp(2 * 3 * 4, 0.2), [2, 3, 4]), &device);
+    let sample = |seed: u64| {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut draws = 0usize;
+        let result = {
+            let mut future = std::pin::pin!(straight_through_unimix_async(
+                logits.clone(),
+                || {
+                    draws += 1;
+                    rng.random::<f32>()
+                },
+                &device,
+                0.1,
+            ));
+            let std::task::Poll::Ready(result) = future
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            else {
+                panic!("the asynchronous sampler awaits nothing");
+            };
+            result
+        };
+        (draws, result)
+    };
+    let (draws, sampled) = sample(5);
+    assert_eq!(draws, 2 * 3);
+    let mut rng = StdRng::seed_from_u64(5);
+    let synchronous =
+        straight_through_unimix(logits.clone(), || rng.random::<f32>(), &device, 0.1).unwrap();
+    assert_eq!(bits(sampled.unwrap()), bits(synchronous));
+
+    let classless = Tensor::<3>::zeros([1, 2, 0], &device);
+    let mut future = std::pin::pin!(straight_through_unimix_async(
+        classless,
+        || unreachable!("no draw without classes"),
+        &device,
+        0.0,
+    ));
+    let std::task::Poll::Ready(result) = future
+        .as_mut()
+        .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+    else {
+        panic!("the asynchronous sampler awaits nothing");
+    };
+    assert!(result.is_err());
 }

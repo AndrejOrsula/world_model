@@ -206,19 +206,28 @@ mod tests {
     fn parameter_uniform_is_keyed_by_path_and_flat_index() {
         let key = NoiseKey::new(17);
         let stream = StreamId::new(23);
-        let value = parameter_uniform(key, stream, "encoder.weight", 5, -2.0, 3.0);
+        let encoder = parameter_path_id("encoder.weight");
+        let value = parameter_uniform(key, stream, encoder, 5, -2.0, 3.0);
         assert_eq!(
             value.to_bits(),
-            parameter_uniform(key, stream, "encoder.weight", 5, -2.0, 3.0).to_bits()
+            parameter_uniform(key, stream, encoder, 5, -2.0, 3.0).to_bits()
         );
         assert!((-2.0..=3.0).contains(&value));
         assert_ne!(
             value.to_bits(),
-            parameter_uniform(key, stream, "encoder.weight", 6, -2.0, 3.0).to_bits()
+            parameter_uniform(key, stream, encoder, 6, -2.0, 3.0).to_bits()
         );
         assert_ne!(
             value.to_bits(),
-            parameter_uniform(key, stream, "decoder.weight", 5, -2.0, 3.0).to_bits()
+            parameter_uniform(
+                key,
+                stream,
+                parameter_path_id("decoder.weight"),
+                5,
+                -2.0,
+                3.0
+            )
+            .to_bits()
         );
         assert_ne!(
             value.to_bits(),

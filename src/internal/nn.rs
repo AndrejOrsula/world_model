@@ -218,6 +218,17 @@ impl LatentEncoder {
             Self::Mixed(mixed) => mixed.forward(obs),
         }
     }
+
+    /// The device of the encoder's parameters, read from one weight instead of collecting every
+    /// parameter's device. A module's parameters share one device, and `to_device` and `fork`
+    /// move them together, so this follows the module wherever it is moved.
+    pub(crate) fn device(&self) -> Device {
+        match self {
+            Self::Vector(mlp) => mlp.fc1.weight.device(),
+            Self::Pixel(conv) => conv.head.weight.device(),
+            Self::Mixed(mixed) => mixed.fuse.weight.device(),
+        }
+    }
 }
 
 /// Ordered, neutral description of one component in a flat mixed observation.
@@ -602,12 +613,13 @@ fn keyed_tensor<const D: usize>(
     stream: crate::internal::random::StreamId,
 ) -> Tensor<D> {
     let elements = dims.iter().product::<usize>();
+    let path_id = crate::internal::random::parameter_path_id(path);
     let values = (0..elements)
         .map(|index| {
             crate::internal::random::parameter_uniform(
                 key,
                 stream,
-                path,
+                path_id,
                 index as u64,
                 -bound,
                 bound,

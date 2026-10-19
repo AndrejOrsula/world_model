@@ -1,11 +1,14 @@
 pub mod carry;
-pub(crate) mod compat;
 pub mod config;
+pub(crate) mod core;
 pub mod forecast;
 mod identity;
+pub(crate) mod legacy;
 pub mod losses;
 pub mod model;
 pub mod noise;
+#[cfg(all(test, feature = "flex"))]
+mod refactor_oracle;
 #[cfg(feature = "training")]
 pub mod training;
 
@@ -14,7 +17,7 @@ pub use carry::{Carry, Posterior, WeightRevision};
 pub use config::{ConfigInput, DYNAMICS_DEFAULTS_VERSION, ResolvedConfig};
 pub use forecast::{Forecast, ForecastLimits, SampledForecast};
 pub use losses::{DynamicsLosses, Objective};
-pub use model::{Init, Model, TransitionOutputs};
+pub use model::{Init, Model, PreparedTransitions, TransitionOutputs};
 pub use noise::{Noise, NoiseKey, StreamId};
 #[cfg(feature = "training")]
 pub use training::{FitLossReport, FitOutcome, FitState, Fitter, Recipe};

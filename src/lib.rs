@@ -13,19 +13,22 @@ pub mod snapshot;
 
 /// Concrete composition primitives needed by downstream model adapters.
 ///
-/// These exports are unstable composition API. The `try_new_compat` constructors
-/// validate positive dimensions, derived widths, and representable F32 parameter
-/// bytes before allocation; they do not impose a resource-admission budget. Callers
-/// remain responsible for tensor shapes and matching devices, except that `run_sequence`
-/// and `model_horizon_error` check their tensors' shapes from metadata. Synchronous
-/// helpers do not read tensor values back to validate them.
+/// These exports are unstable composition API, enumerated from what Oniro's cutover onto this crate
+/// consumes: the network modules and the mixed encoder's descriptor and parts, the latent samplers
+/// and continuation BCE, the two-hot codec with its transforms, and the legacy dynamics model
+/// sequence objective with its horizon diagnostic. Each export has a direct test in
+/// `tests/unstable_api.rs`. The `try_new_compat` constructors validate positive dimensions, derived
+/// widths, and representable F32 parameter bytes before allocation; they do not impose a
+/// resource-admission budget. Callers remain responsible for tensor shapes and matching devices,
+/// except that `run_sequence` and `model_horizon_error` check their tensors' shapes from metadata.
+/// Synchronous helpers do not read tensor values back to validate them.
 pub mod unstable {
     pub use crate::distributions::{
         continue_bce, soft_latent_unimix, straight_through_unimix, straight_through_unimix_async,
     };
-    pub use crate::dynamics::compat::{
-        Dynamics, DynamicsConfig, SeqLosses, mean_field_score_step, model_horizon_error,
-        run_sequence,
+    pub use crate::dynamics::core::{Dynamics, DynamicsConfig};
+    pub use crate::dynamics::legacy::{
+        SeqLosses, SequenceInputs, model_horizon_error, run_sequence,
     };
     pub use crate::internal::nn::{
         ConvEncoder, GruCell, LatentEncoder, MixedComponentDescriptor, MixedEncoder, MixedPart,

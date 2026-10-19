@@ -1,7 +1,7 @@
-use crate::config::{ConfigOrigin, Field, FieldOperation, ResolutionEntry, ResolutionReport};
+use crate::config::{Field, LayeredResolution, ResolutionReport};
 use crate::{
     data::{ActionSchema, TransitionBatchInput, ValidatedBatch},
-    dynamics::{compat::DynamicsConfig, losses::Objective},
+    dynamics::{core::DynamicsConfig, losses::Objective},
     error::ConfigError,
 };
 
@@ -39,108 +39,41 @@ pub struct ResolvedConfig {
 }
 
 impl ConfigInput {
+    /// Resolve `layers` over the built-in defaults (`dynamics-defaults-v1`): every field but
+    /// `pixel` and `action_schema` is required with a default, `pixel` is optional, and an unset
+    /// `action_schema` is derived from `n_actions` at validation. An empty layer list is the
+    /// defaults.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::ClearRequired`] for a `Clear` of a required field or of
+    /// `action_schema`, and the validation errors of the merged configuration.
     pub fn resolve_layers(layers: &[ConfigInput]) -> Result<ResolvedConfig, ConfigError> {
         let defaults = DynamicsConfig::default();
-        let mut raw = defaults.clone();
-        let names = [
-            "hidden",
-            "groups",
-            "classes",
-            "feature",
-            "obs_dim",
-            "n_actions",
-            "pixel",
-            "unimix",
-            "reward_bins",
-            "reward_symlog_range",
-            "action_schema",
-        ];
-        let mut entries = names
-            .iter()
-            .map(|name| ResolutionEntry::new(name, FieldOperation::Default, ConfigOrigin::Default))
-            .collect::<Vec<_>>();
-        // `required` fields reject `Clear`; `optional` fields (`Option<T>`) clear to `None`.
-        // Each match is exhaustive inside the defining crate: a new variant fails to compile here.
-        macro_rules! apply {
-            ($field:ident, $default:expr, $index:expr, required) => {
-                for (i, layer) in layers.iter().enumerate() {
-                    match &layer.$field {
-                        Field::Inherit => {}
-                        Field::Set(value) => {
-                            raw.$field = value.clone();
-                            entries[$index].record(FieldOperation::Set, ConfigOrigin::Layer(i));
-                        }
-                        Field::ResetDefault => {
-                            raw.$field = $default.clone();
-                            entries[$index]
-                                .record(FieldOperation::ResetDefault, ConfigOrigin::Layer(i));
-                        }
-                        Field::Clear => {
-                            return Err(ConfigError::ClearRequired {
-                                field: stringify!($field),
-                            });
-                        }
-                    }
-                }
-            };
-            ($field:ident, $default:expr, $index:expr, optional) => {
-                for (i, layer) in layers.iter().enumerate() {
-                    match &layer.$field {
-                        Field::Inherit => {}
-                        Field::Set(value) => {
-                            raw.$field = value.clone();
-                            entries[$index].record(FieldOperation::Set, ConfigOrigin::Layer(i));
-                        }
-                        Field::ResetDefault => {
-                            raw.$field = $default.clone();
-                            entries[$index]
-                                .record(FieldOperation::ResetDefault, ConfigOrigin::Layer(i));
-                        }
-                        Field::Clear => {
-                            raw.$field = None;
-                            entries[$index].record(FieldOperation::Clear, ConfigOrigin::Layer(i));
-                        }
-                    }
-                }
-            };
-        }
-        apply!(hidden, defaults.hidden, 0, required);
-        apply!(groups, defaults.groups, 1, required);
-        apply!(classes, defaults.classes, 2, required);
-        apply!(feature, defaults.feature, 3, required);
-        apply!(obs_dim, defaults.obs_dim, 4, required);
-        apply!(n_actions, defaults.n_actions, 5, required);
-        apply!(pixel, defaults.pixel, 6, optional);
-        apply!(unimix, defaults.unimix, 7, required);
-        apply!(reward_bins, defaults.reward_bins, 8, required);
-        apply!(
-            reward_symlog_range,
-            defaults.reward_symlog_range,
-            9,
-            required
-        );
-        let mut action_schema = None;
-        for (i, layer) in layers.iter().enumerate() {
-            match &layer.action_schema {
-                Field::Inherit => {}
-                Field::Set(value) => {
-                    action_schema = Some(value.clone());
-                    entries[10].record(FieldOperation::Set, ConfigOrigin::Layer(i));
-                }
-                Field::ResetDefault => {
-                    action_schema = None;
-                    entries[10].record(FieldOperation::ResetDefault, ConfigOrigin::Layer(i));
-                }
-                Field::Clear => {
-                    return Err(ConfigError::ClearRequired {
-                        field: "action_schema",
-                    });
-                }
-            }
-        }
+        let mut layered = LayeredResolution::new(layers);
+        // Field order is the report's entry order and the error precedence.
+        let raw = DynamicsConfig {
+            hidden: layered.with_default("hidden", defaults.hidden, |l| &l.hidden)?,
+            groups: layered.with_default("groups", defaults.groups, |l| &l.groups)?,
+            classes: layered.with_default("classes", defaults.classes, |l| &l.classes)?,
+            feature: layered.with_default("feature", defaults.feature, |l| &l.feature)?,
+            obs_dim: layered.with_default("obs_dim", defaults.obs_dim, |l| &l.obs_dim)?,
+            n_actions: layered.with_default("n_actions", defaults.n_actions, |l| &l.n_actions)?,
+            pixel: layered.optional("pixel", defaults.pixel, |l| &l.pixel)?,
+            unimix: layered.with_default("unimix", defaults.unimix, |l| &l.unimix)?,
+            reward_bins: layered
+                .with_default("reward_bins", defaults.reward_bins, |l| &l.reward_bins)?,
+            reward_symlog_range: layered.with_default(
+                "reward_symlog_range",
+                defaults.reward_symlog_range,
+                |l| &l.reward_symlog_range,
+            )?,
+            ..defaults
+        };
+        let action_schema = layered.derived("action_schema", |l| &l.action_schema)?;
         RequestedConfig {
             raw,
-            report: ResolutionReport::new(entries, DYNAMICS_DEFAULTS_VERSION),
+            report: layered.finish(DYNAMICS_DEFAULTS_VERSION),
             action_schema,
         }
         .validate()
@@ -455,16 +388,16 @@ pub(crate) fn identity_fixtures() -> Vec<(&'static str, ResolvedConfig)> {
                 groups: Set(3),
                 classes: Set(4),
                 feature: Set(5),
-                obs_dim: Set(4),
-                n_actions: Set(2),
-                pixel: Set(Some((1, 2, 2))),
+                obs_dim: Set(6),
+                n_actions: Set(3),
+                pixel: Set(Some((2, 1, 3))),
                 unimix: Set(0.05),
                 reward_bins: Set(5),
                 reward_symlog_range: Set(3.0),
                 action_schema: Set(ActionSchema::Continuous {
-                    lower_bounds: vec![-1.0, 0.5],
-                    upper_bounds: vec![1.0, 2.0],
-                    units: vec!["m/s".into(), "\u{3bc}s".into()],
+                    lower_bounds: vec![-1.0, 0.5, -0.25],
+                    upper_bounds: vec![1.0, 2.0, 0.75],
+                    units: vec!["m/s".into(), "\u{3bc}s".into(), "rad".into()],
                     preprocessing: "scale:2".into(),
                 }),
             }])
@@ -476,6 +409,7 @@ pub(crate) fn identity_fixtures() -> Vec<(&'static str, ResolvedConfig)> {
 #[cfg(test)]
 mod clear_tests {
     use super::*;
+    use crate::config::{ConfigOrigin, FieldOperation};
 
     #[test]
     fn carry_identity_v1_matches_the_recorded_goldens() {
@@ -496,7 +430,7 @@ mod clear_tests {
             concat!(
                 r#"defaults {"hidden":128,"groups":8,"classes":8,"feature":128,"obs_dim":4,"n_actions":2,"action_schema":"continuous:v1:2:ff7fffff:7f7fffff:ff7fffff:7f7fffff:756e69746c657373:756e69746c657373:6964656e74697479","pixel":null,"unimix":0,"reward":"scalar"} 3e5b6d925d68a70415a8063b3b5b7bce"#,
                 "\n",
-                r#"pixel-continuous-twohot {"hidden":6,"groups":3,"classes":4,"feature":5,"obs_dim":4,"n_actions":2,"action_schema":"continuous:v1:2:bf800000:3f800000:3f000000:40000000:6d2f73:cebc73:7363616c653a32","pixel":[1,2,2],"unimix":0.05,"reward":"categorical:5:40400000"} c386e9c04db7571a48b599875f0c48a2"#,
+                r#"pixel-continuous-twohot {"hidden":6,"groups":3,"classes":4,"feature":5,"obs_dim":6,"n_actions":3,"action_schema":"continuous:v1:3:bf800000:3f800000:3f000000:40000000:be800000:3f400000:6d2f73:cebc73:726164:7363616c653a32","pixel":[2,1,3],"unimix":0.05,"reward":"categorical:5:40400000"} 4c1b7ac7a5446b337ea5d6e0563135dc"#,
                 "\n",
             )
         );

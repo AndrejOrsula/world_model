@@ -53,13 +53,6 @@ fn sparse_reward_does_not_require_successor_and_boundary_metadata_is_atomic() {
     assert_eq!(batch.rewards().unwrap().indices(), &[0]);
     assert_eq!(batch.valid(), &[true, true, false]);
     assert_eq!(batch.metadata().dt().unwrap()[..2], [0.1, 0.2]);
-    assert!(matches!(
-        batch.validate_time_conditioning_request(true),
-        Err(DataError::UnsupportedCapability {
-            capability: "learned time conditioning"
-        })
-    ));
-    assert!(batch.validate_time_conditioning_request(false).is_ok());
 
     let successor_only = ValidatedTransitionBatch::try_from(input(
         vec![true, true, false],
@@ -393,6 +386,93 @@ fn configured_device_limit_rejects_before_async_readback() {
             what: "transition payload bytes"
         })
     ));
+}
+
+#[test]
+fn zero_dimensions_name_the_first_offending_dimension() {
+    // Batch, steps, observation width, action width, in that order; the first zero is reported.
+    let cases = [
+        ((0, 3, 2, 1), "batch"),
+        ((1, 0, 2, 1), "steps"),
+        ((1, 3, 0, 1), "obs_dim"),
+        ((1, 3, 2, 0), "action_dim"),
+        ((1, 0, 0, 0), "steps"),
+    ];
+    for ((batch, steps, obs_dim, action_dim), field) in cases {
+        let input = TransitionDataInput::new(
+            BatchShape::new(batch, steps, obs_dim, action_dim),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Some(schema()),
+            None,
+            None,
+            None,
+            None,
+            TransitionMetadata::default(),
+        );
+        assert_eq!(
+            ValidatedTransitionBatch::try_from(input).err(),
+            Some(DataError::Shape {
+                field,
+                expected: vec![1],
+                actual: vec![0],
+            }),
+            "host ingress {batch}x{steps}x{obs_dim}x{action_dim}"
+        );
+    }
+}
+
+#[cfg(feature = "flex")]
+#[test]
+fn device_zero_dimensions_name_the_first_offending_dimension() {
+    use burn::tensor::{Device, Tensor, TensorData};
+    use world_model::data::DeviceTransitionDataInput;
+
+    let device = Device::flex();
+    let cases = [
+        ((0, 2, 2, 1), "batch"),
+        ((1, 0, 2, 1), "steps"),
+        ((1, 2, 0, 1), "obs_dim"),
+        ((1, 2, 2, 0), "action_dim"),
+    ];
+    for ((batch, steps, obs_dim, action_dim), field) in cases {
+        let input = DeviceTransitionDataInput::new(
+            Tensor::from_data(
+                TensorData::new(
+                    vec![0.0f32; batch * steps * obs_dim],
+                    [batch, steps, obs_dim],
+                ),
+                &device,
+            ),
+            Tensor::from_data(
+                TensorData::new(
+                    vec![0.0f32; batch * steps * action_dim],
+                    [batch, steps, action_dim],
+                ),
+                &device,
+            ),
+            Tensor::from_data(
+                TensorData::new(vec![1.0f32; batch * steps], [batch, steps]),
+                &device,
+            ),
+            Some(schema()),
+            None,
+            None,
+            None,
+            None,
+            TransitionMetadata::default(),
+        );
+        assert_eq!(
+            block_on(ValidatedTransitionBatch::try_from_device(input)).err(),
+            Some(DataError::Shape {
+                field,
+                expected: vec![1],
+                actual: vec![0],
+            }),
+            "device ingress {batch}x{steps}x{obs_dim}x{action_dim}"
+        );
+    }
 }
 
 fn block_on<F: std::future::Future>(future: F) -> F::Output {

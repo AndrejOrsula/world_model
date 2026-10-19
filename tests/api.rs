@@ -894,6 +894,112 @@ fn module_device_moves_are_derived_from_parameters_and_check_autodiff() {
     );
 }
 
+#[test]
+fn dynamics_layered_resolution_rules_and_provenance_are_the_shared_ones() {
+    use world_model::config::{ConfigOrigin, FieldOperation};
+    use world_model::data::ActionSchema;
+
+    let report = ConfigInput::resolve_layers(&[])
+        .unwrap()
+        .resolution_report()
+        .clone();
+    assert_eq!(
+        report
+            .fields()
+            .iter()
+            .map(|entry| entry.field())
+            .collect::<Vec<_>>(),
+        [
+            "hidden",
+            "groups",
+            "classes",
+            "feature",
+            "obs_dim",
+            "n_actions",
+            "pixel",
+            "unimix",
+            "reward_bins",
+            "reward_symlog_range",
+            "action_schema"
+        ]
+    );
+    assert!(
+        report
+            .fields()
+            .iter()
+            .all(|entry| entry.operation() == FieldOperation::Default
+                && entry.origin() == ConfigOrigin::Default)
+    );
+
+    // `pixel` resets and clears to `None`, recording the operation and its layer.
+    let pixel = ConfigInput {
+        obs_dim: Field::Set(6),
+        pixel: Field::Set(Some((1, 2, 3))),
+        ..Default::default()
+    };
+    for (operation, recorded) in [
+        (Field::ResetDefault, FieldOperation::ResetDefault),
+        (Field::Clear, FieldOperation::Clear),
+    ] {
+        let upper = ConfigInput {
+            pixel: operation,
+            ..Default::default()
+        };
+        let config = ConfigInput::resolve_layers(&[pixel.clone(), upper]).unwrap();
+        assert_eq!(
+            config.resolution_report().operation("pixel"),
+            Some(recorded)
+        );
+        assert_eq!(
+            config.resolution_report().origin("pixel"),
+            Some(ConfigOrigin::Layer(1))
+        );
+    }
+
+    // An explicit schema resets to the derived identity schema; clearing it is rejected.
+    let schema = ConfigInput {
+        action_schema: Field::Set(ActionSchema::DiscreteOneHot { cardinality: 2 }),
+        ..Default::default()
+    };
+    let reset = ConfigInput {
+        action_schema: Field::ResetDefault,
+        ..Default::default()
+    };
+    let config = ConfigInput::resolve_layers(&[schema.clone(), reset]).unwrap();
+    assert!(matches!(
+        config.action_schema(),
+        ActionSchema::Continuous { .. }
+    ));
+    assert_eq!(
+        config.resolution_report().operation("action_schema"),
+        Some(FieldOperation::ResetDefault)
+    );
+    let clear = ConfigInput {
+        action_schema: Field::Clear,
+        ..Default::default()
+    };
+    assert!(matches!(
+        ConfigInput::resolve_layers(&[schema, clear]),
+        Err(ConfigError::ClearRequired {
+            field: "action_schema"
+        })
+    ));
+
+    // Field order decides which rejected operation is reported, not layer order.
+    let early = ConfigInput {
+        classes: Field::Clear,
+        ..Default::default()
+    };
+    let late = ConfigInput {
+        hidden: Field::Clear,
+        ..Default::default()
+    };
+    assert!(matches!(
+        ConfigInput::resolve_layers(&[early, late]),
+        Err(ConfigError::ClearRequired { field: "hidden" })
+    ));
+}
+
 fn tensor_values(tensor: Tensor<1>) -> Vec<f32> {
     tensor.into_data().try_to_vec::<f32>().unwrap()
 }

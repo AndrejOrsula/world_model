@@ -8,10 +8,11 @@ use world_model::{
         ValidatedTransitionBatch,
     },
     dynamics::{ConfigInput, Fitter, Init, Noise, NoiseKey, Objective, Recipe, StreamId},
+    error::{FitError, ModelError},
 };
 
-fn config() -> world_model::dynamics::ResolvedConfig {
-    ConfigInput::resolve_layers(&[ConfigInput {
+fn layers() -> ConfigInput {
+    ConfigInput {
         hidden: Field::Set(8),
         groups: Field::Set(2),
         classes: Field::Set(3),
@@ -24,11 +25,19 @@ fn config() -> world_model::dynamics::ResolvedConfig {
             preprocessing: "identity".into(),
         }),
         ..Default::default()
-    }])
-    .unwrap()
+    }
+}
+
+fn config() -> world_model::dynamics::ResolvedConfig {
+    ConfigInput::resolve_layers(&[layers()]).unwrap()
 }
 
 fn batch(with_successors: bool) -> ValidatedTransitionBatch {
+    batch_with_units(with_successors, "control")
+}
+
+/// [`batch`] with its one action's unit renamed, which changes only the schema identity.
+fn batch_with_units(with_successors: bool, unit: &str) -> ValidatedTransitionBatch {
     let successors = with_successors.then(|| {
         PackedTargetBlock::new(vec![0, 1], 4, vec![0.2, 0.3, 0.4, 0.5, 0.3, 0.4, 0.5, 0.6])
     });
@@ -40,7 +49,7 @@ fn batch(with_successors: bool) -> ValidatedTransitionBatch {
         Some(ActionSchema::Continuous {
             lower_bounds: vec![-1.0],
             upper_bounds: vec![1.0],
-            units: vec!["control".into()],
+            units: vec![unit.into()],
             preprocessing: "identity".into(),
         }),
         successors,
@@ -217,6 +226,99 @@ fn tensor_bits(tensor: burn::tensor::Tensor<1>) -> Vec<u32> {
         .into_iter()
         .map(f32::to_bits)
         .collect()
+}
+
+#[test]
+fn prepared_batches_fit_bit_for_bit_like_uploaded_batches() {
+    let device = Device::flex().autodiff();
+    let fitter = || {
+        Fitter::new_with_init(
+            config(),
+            Recipe::default(),
+            &device,
+            Init::Keyed(NoiseKey::new(77)),
+        )
+        .unwrap()
+    };
+    let (mut uploaded, mut prepared) = (fitter(), fitter());
+    let data = batch(false);
+    // Uploaded once and reused for every step, as across epochs.
+    let reused = prepared.model().prepare_transitions(&data).unwrap();
+    assert_eq!(
+        (reused.batch_size(), reused.steps(), reused.valid_rows()),
+        (1, 2, 2)
+    );
+    for step in 0..4 {
+        let a = uploaded.step(&data, noise(step)).unwrap();
+        let b = prepared.step_prepared(&reused, noise(step)).unwrap();
+        assert_eq!(
+            tensor_bits(a.losses.reconstruction),
+            tensor_bits(b.losses.reconstruction)
+        );
+        assert_eq!(tensor_bits(a.losses.kl), tensor_bits(b.losses.kl));
+    }
+    assert_eq!(prepared.fit_steps(), 4);
+    let objective = Objective::default();
+    let direct = uploaded
+        .model()
+        .losses_transitions(&data, &objective, noise(9))
+        .unwrap();
+    let cached = prepared
+        .model()
+        .losses_prepared(&reused, &objective, noise(9))
+        .unwrap();
+    assert_eq!(
+        tensor_bits(direct.reconstruction),
+        tensor_bits(cached.reconstruction)
+    );
+    assert_eq!(tensor_bits(direct.kl), tensor_bits(cached.kl));
+}
+
+#[test]
+fn prepared_batches_reject_other_widths_and_devices() {
+    let device = Device::flex().autodiff();
+    let mut fitter = Fitter::new(config(), Recipe::default(), &device).unwrap();
+    let revision = fitter.model().revision();
+    let wider = ConfigInput::resolve_layers(&[ConfigInput {
+        obs_dim: Field::Set(5),
+        ..Default::default()
+    }])
+    .unwrap()
+    .build_model(&device)
+    .unwrap();
+    assert!(wider.prepare_transitions(&batch(false)).is_err());
+
+    let inference = config().build_model(&Device::flex()).unwrap();
+    let elsewhere = inference.prepare_transitions(&batch(false)).unwrap();
+    assert!(fitter.step_prepared(&elsewhere, noise(0)).is_err());
+
+    // Same widths and device, different action schema: refused as a schema mismatch.
+    let volts = ConfigInput::resolve_layers(&[
+        layers(),
+        ConfigInput {
+            action_schema: Field::Set(ActionSchema::Continuous {
+                lower_bounds: vec![-1.0],
+                upper_bounds: vec![1.0],
+                units: vec!["volt".into()],
+                preprocessing: "identity".into(),
+            }),
+            ..Default::default()
+        },
+    ])
+    .unwrap()
+    .build_model(&device)
+    .unwrap();
+    let other_schema = volts
+        .prepare_transitions(&batch_with_units(false, "volt"))
+        .unwrap();
+    assert!(matches!(
+        fitter.step_prepared(&other_schema, noise(0)),
+        Err(FitError::Model(ModelError::InvalidInput(
+            "action schema does not match model identity"
+        )))
+    ));
+    assert_eq!(fitter.fit_steps(), 0);
+    assert_eq!(fitter.model().revision(), revision);
 }
 
 #[cfg(feature = "checkpoint")]

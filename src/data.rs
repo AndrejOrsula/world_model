@@ -610,18 +610,6 @@ impl ValidatedTransitionBatch {
         &self.0.metadata
     }
 
-    /// Reject an explicit request for learned time conditioning. The `dt` column
-    /// remains available as consumer metadata and is never silently consumed.
-    pub fn validate_time_conditioning_request(&self, requested: bool) -> Result<(), DataError> {
-        if requested {
-            Err(DataError::UnsupportedCapability {
-                capability: "learned time conditioning",
-            })
-        } else {
-            Ok(())
-        }
-    }
-
     /// Read arbitrary device tensors asynchronously, then apply the exact host
     /// validation path. No executor or runtime is created or hidden here.
     pub async fn try_from_device(input: DeviceTransitionDataInput) -> Result<Self, DataError> {
@@ -637,13 +625,7 @@ impl ValidatedTransitionBatch {
         let [batch, steps, obs_dim] = input.observations.dims();
         let [action_batch, action_steps, action_dim] = input.actions.dims();
         let [mask_batch, mask_steps] = input.valid.dims();
-        if batch == 0 || steps == 0 || obs_dim == 0 || action_dim == 0 {
-            return Err(DataError::Shape {
-                field: "batch/steps/dimensions",
-                expected: vec![1],
-                actual: vec![batch.min(steps).min(obs_dim).min(action_dim)],
-            });
-        }
+        require_nonzero_dimensions(batch, steps, obs_dim, action_dim)?;
         check_dense_sizes(batch, steps, obs_dim, action_dim)?;
         if [action_batch, action_steps] != [batch, steps] {
             return Err(DataError::Shape {
@@ -1083,6 +1065,32 @@ impl TryFrom<TransitionDataInput> for ValidatedTransitionBatch {
     }
 }
 
+/// Reject the first zero among a transition batch's dimensions, in the order batch, steps,
+/// observation width, action width, naming that dimension: `expected [1]` means at least one.
+fn require_nonzero_dimensions(
+    batch: usize,
+    steps: usize,
+    obs_dim: usize,
+    action_dim: usize,
+) -> Result<(), DataError> {
+    match [
+        ("batch", batch),
+        ("steps", steps),
+        ("obs_dim", obs_dim),
+        ("action_dim", action_dim),
+    ]
+    .into_iter()
+    .find(|(_, value)| *value == 0)
+    {
+        Some((field, _)) => Err(DataError::Shape {
+            field,
+            expected: vec![1],
+            actual: vec![0],
+        }),
+        None => Ok(()),
+    }
+}
+
 impl ValidatedTransitionBatch {
     pub fn try_from_with_limits(
         input: TransitionDataInput,
@@ -1094,13 +1102,7 @@ impl ValidatedTransitionBatch {
             obs_dim,
             action_dim,
         } = input.shape;
-        if b == 0 || t == 0 || obs_dim == 0 || action_dim == 0 {
-            return Err(DataError::Shape {
-                field: "batch/steps/dimensions",
-                expected: vec![1],
-                actual: vec![b.min(t).min(obs_dim).min(action_dim)],
-            });
-        }
+        require_nonzero_dimensions(b, t, obs_dim, action_dim)?;
         let rows = b.checked_mul(t).ok_or(DataError::DimensionOverflow {
             field: "batch/steps",
         })?;

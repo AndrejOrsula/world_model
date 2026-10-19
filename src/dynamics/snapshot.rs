@@ -652,7 +652,7 @@ fn validate_config_v1(config: &ConfigV1) -> Result<(), SnapshotError> {
             && (!config.reward_symlog_range.is_finite() || config.reward_symlog_range <= 0.0))
         || (config.reward_bins < 2
             && config.reward_symlog_range
-                != crate::dynamics::compat::DynamicsConfig::default().reward_symlog_range)
+                != crate::dynamics::core::DynamicsConfig::default().reward_symlog_range)
     {
         return Err(SnapshotError::Manifest {
             reason: "invalid or unsupported resolved config".into(),
@@ -1110,7 +1110,7 @@ mod tests {
             concat!(
                 r#"defaults b5c0d95d5a8db722a02b5f15fe16bb33e1be57ded55412e42b9c5c83d67d7f75"#,
                 "\n",
-                r#"pixel-continuous-twohot 9356cdbd3b01a1c29f8e71516edeff57607423748acee8284fbbf20d4a9c8510"#,
+                r#"pixel-continuous-twohot 140ff0ce35d64d14b4942f87e5c9271207a3862cdcbffb843f24e9593fe59cf3"#,
                 "\n",
             )
         );
@@ -1160,7 +1160,7 @@ mod tests {
             pixel: None,
             unimix: 0.0,
             reward_bins: 0,
-            reward_symlog_range: crate::dynamics::compat::DynamicsConfig::default()
+            reward_symlog_range: crate::dynamics::core::DynamicsConfig::default()
                 .reward_symlog_range,
         };
         let mut weights = (19_u64).to_le_bytes().to_vec();

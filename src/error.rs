@@ -47,8 +47,6 @@ pub enum DataError {
     NonFinite { field: &'static str, index: usize },
     #[error("{field} has invalid value at index {index}")]
     InvalidValue { field: &'static str, index: usize },
-    #[error("unsupported data capability: {capability}")]
-    UnsupportedCapability { capability: &'static str },
     #[error("dimension product overflow while validating {field}")]
     DimensionOverflow { field: &'static str },
     #[error("data exceeds the {what} limit")]

@@ -4,7 +4,7 @@ use crate::{
     dynamics::{
         carry::WeightRevision,
         losses::{DynamicsLosses, Objective},
-        model::{Init, Model},
+        model::{Init, Model, PreparedTransitions},
         noise::Noise,
     },
     error::{FitError, RecipeError},
@@ -234,19 +234,29 @@ impl Fitter {
         batch: &ValidatedTransitionBatch,
         noise: Noise,
     ) -> Result<FitOutcome, FitError> {
-        let next_fit_steps = self
-            .fit_steps
-            .checked_add(1)
-            .ok_or(crate::error::FitError::StepCounterOverflow)?;
+        self.check_step_counter()?;
         if batch.valid_rows() == 0 {
             return Err(crate::error::ModelError::InvalidInput(
                 "batch has no valid observation rows",
             )
             .into());
         }
+        let batch = self.model.prepare_transitions(batch)?;
+        self.step_prepared(&batch, noise)
+    }
+
+    /// [`Fitter::step`] over a batch uploaded once by [`Model::prepare_transitions`] on
+    /// [`Fitter::model`], so a minibatch reused across epochs is not copied to the device again.
+    /// The update is the one [`Fitter::step`] makes on the same batch, bit for bit.
+    pub fn step_prepared(
+        &mut self,
+        batch: &PreparedTransitions,
+        noise: Noise,
+    ) -> Result<FitOutcome, FitError> {
+        let next_fit_steps = self.check_step_counter()?;
         let losses = self
             .model
-            .losses_transitions(batch, &self.recipe.objective, noise)?;
+            .losses_prepared(batch, &self.recipe.objective, noise)?;
         let total = self.recipe.weighted_total(&losses);
         let gradients = GradientsParams::from_grads(total.backward(), &self.model);
         self.model = self
@@ -258,6 +268,11 @@ impl Fitter {
             losses,
             revision: self.model.revision(),
         })
+    }
+    fn check_step_counter(&self) -> Result<u64, FitError> {
+        self.fit_steps
+            .checked_add(1)
+            .ok_or(crate::error::FitError::StepCounterOverflow)
     }
     pub fn into_parts(self) -> (Model, FitState) {
         (
