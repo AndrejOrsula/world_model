@@ -1,3 +1,17 @@
+# Cargo build output (root crate and the nested tests/{browser,consumer,ui} projects)
 /target/
+target/
+# Python bytecode and test caches
 __pycache__/
 .pytest_cache/
+# Local scratch, logs and editor files
+*.log
+*.tmp
+*.swp
+*~
+.DS_Store
+# Secrets and local environment files; never commit credentials
+.env
+.env.*
+*.pem
+*.key
