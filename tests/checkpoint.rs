@@ -31,9 +31,11 @@ fn safetensors_checkpoint_roundtrips_weights_revision_and_forecast() {
     }])
     .unwrap();
     device.seed(13);
-    let model = config.build_model(&device);
+    let model = config.build_model(&device).unwrap();
     let checkpoint = model.save_checkpoint().unwrap();
-    let saved_carry = model.initial_carry(std::num::NonZeroUsize::new(1).unwrap());
+    let saved_carry = model
+        .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+        .unwrap();
     let restored = Model::load_checkpoint(&config, &device, checkpoint.clone()).unwrap();
     assert_ne!(model.revision(), restored.revision());
     assert!(matches!(
@@ -62,7 +64,9 @@ fn safetensors_checkpoint_roundtrips_weights_revision_and_forecast() {
             .is_ok()
     );
     let obs = Tensor::from_data(TensorData::new(vec![0.1, 0.2, 0.3, 0.4], [1, 4]), &device);
-    let carry = model.initial_carry(std::num::NonZeroUsize::new(1).unwrap());
+    let carry = model
+        .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+        .unwrap();
     let noise = Noise::Keyed {
         key: NoiseKey::new(21),
         stream: StreamId::new(5),
@@ -70,7 +74,9 @@ fn safetensors_checkpoint_roundtrips_weights_revision_and_forecast() {
     let posterior = model.observe(&carry, obs.clone(), noise).unwrap();
     let restored_posterior = restored
         .observe(
-            &restored.initial_carry(std::num::NonZeroUsize::new(1).unwrap()),
+            &restored
+                .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+                .unwrap(),
             obs,
             noise,
         )
@@ -93,7 +99,11 @@ fn safetensors_checkpoint_roundtrips_weights_revision_and_forecast() {
 fn manifest_and_safetensors_are_strictly_validated() {
     let device = Device::flex();
     let config = ConfigInput::resolve_layers(&[]).unwrap();
-    let checkpoint = config.build_model(&device).save_checkpoint().unwrap();
+    let checkpoint = config
+        .build_model(&device)
+        .unwrap()
+        .save_checkpoint()
+        .unwrap();
 
     assert!(matches!(
         Checkpoint::from_parts("{\"format_version\":".into(), checkpoint.weights().to_vec()),
@@ -179,7 +189,10 @@ fn manifest_and_safetensors_are_strictly_validated() {
         manifest["producer"]["package_version"],
         env!("CARGO_PKG_VERSION")
     );
-    assert_eq!(manifest["producer"]["burn_version"], "0.22.0");
+    assert_eq!(
+        manifest["producer"]["burn_version"],
+        world_model::snapshot::BURN_VERSION
+    );
     assert!(manifest["producer"]["features"].is_array());
     assert!(manifest["producer"]["backend_device"].is_string());
     let revision = manifest["model_revision"].as_str().unwrap();
@@ -272,7 +285,11 @@ fn manifest_and_safetensors_are_strictly_validated() {
 fn checkpoint_ingress_rejects_dimensions_at_json_integer_boundary() {
     let device = Device::flex();
     let config = ConfigInput::resolve_layers(&[]).unwrap();
-    let checkpoint = config.build_model(&device).save_checkpoint().unwrap();
+    let checkpoint = config
+        .build_model(&device)
+        .unwrap()
+        .save_checkpoint()
+        .unwrap();
     let manifest: serde_json::Value = serde_json::from_str(checkpoint.manifest_json()).unwrap();
 
     for path in ["observation", "action"] {
@@ -314,7 +331,11 @@ fn checkpoint_ingress_rejects_dimensions_at_json_integer_boundary() {
 fn model_revision_is_hex_and_roundtrips_above_json_exact_integer_range() {
     let device = Device::flex();
     let config = ConfigInput::resolve_layers(&[]).unwrap();
-    let mut checkpoint = config.build_model(&device).save_checkpoint().unwrap();
+    let mut checkpoint = config
+        .build_model(&device)
+        .unwrap()
+        .save_checkpoint()
+        .unwrap();
     let mut manifest: serde_json::Value = serde_json::from_str(checkpoint.manifest_json()).unwrap();
     let revision = format!("{:032x}", (1u128 << 100) + 17);
     manifest["model_revision"] = revision.clone().into();
@@ -334,7 +355,11 @@ fn model_revision_is_hex_and_roundtrips_above_json_exact_integer_range() {
 fn checkpoint_rejects_configuration_mismatch() {
     let device = Device::flex();
     let config = ConfigInput::resolve_layers(&[]).unwrap();
-    let checkpoint = config.build_model(&device).save_checkpoint().unwrap();
+    let checkpoint = config
+        .build_model(&device)
+        .unwrap()
+        .save_checkpoint()
+        .unwrap();
     let other = ConfigInput::resolve_layers(&[ConfigInput {
         obs_dim: Field::Set(5),
         ..Default::default()
@@ -530,7 +555,11 @@ fn digest(bytes: &[u8]) -> String {
 fn manifest_tensor_inventory_must_match_payload_exactly() {
     let device = Device::flex();
     let config = ConfigInput::resolve_layers(&[]).unwrap();
-    let checkpoint = config.build_model(&device).save_checkpoint().unwrap();
+    let checkpoint = config
+        .build_model(&device)
+        .unwrap()
+        .save_checkpoint()
+        .unwrap();
     let manifest: serde_json::Value = serde_json::from_str(checkpoint.manifest_json()).unwrap();
 
     for mutate in ["remove", "duplicate", "shape", "dtype"] {

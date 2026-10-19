@@ -45,6 +45,12 @@ pub enum TwohotError {
     /// The range, grid spacing, coordinates, or inverse symlog is not representable.
     #[error("two-hot grid is not representable with finite inverse symlog")]
     UnrepresentableGrid,
+    /// An encoded target was NaN or infinite.
+    #[error("two-hot target must be finite")]
+    NonFiniteTarget,
+    /// The output slice length differs from the codec's bin count.
+    #[error("two-hot output has {actual} bins, expected {expected}")]
+    OutputLength { expected: usize, actual: usize },
 }
 
 pub(crate) const MAX_EXACT_BINS: usize = 1 << 24;
@@ -102,21 +108,35 @@ impl Twohot {
 
     /// Encode a raw scalar target into a two-hot weight vector (length `bins`,
     /// summing to 1) over the bins straddling `symlog(target)`. `out` must be
-    /// pre-zeroed and `bins` long; `target` must be finite. Targets outside the grid clamp to the
-    /// edge bin.
-    pub fn encode_into(&self, target: f32, out: &mut [f32]) {
-        debug_assert_eq!(out.len(), self.coords.len());
+    /// pre-zeroed. Targets outside the grid clamp to the edge bin.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TwohotError::NonFiniteTarget`] for a NaN or infinite target and
+    /// [`TwohotError::OutputLength`] when `out` is not `bins` long; `out` is untouched in both
+    /// cases.
+    pub fn encode_into(&self, target: f32, out: &mut [f32]) -> Result<(), TwohotError> {
         let n = self.coords.len();
+        if out.len() != n {
+            return Err(TwohotError::OutputLength {
+                expected: n,
+                actual: out.len(),
+            });
+        }
+        if !target.is_finite() {
+            return Err(TwohotError::NonFiniteTarget);
+        }
         let sy = symlog(target).clamp(self.lo, self.coords[n - 1]);
         let pos = ((sy - self.lo) / self.step).clamp(0.0, (n - 1) as f32);
         let i = pos.floor() as usize;
         if i >= n - 1 {
             out[n - 1] = 1.0;
-            return;
+            return Ok(());
         }
         let frac = pos - i as f32;
         out[i] = 1.0 - frac;
         out[i + 1] = frac;
+        Ok(())
     }
 
     /// Decode a probability vector (softmax of the critic logits, length `bins`)
@@ -153,9 +173,31 @@ mod tests {
     fn default_reward_grid_keeps_its_existing_encoding() {
         let codec = Twohot::try_new(5, 6.0).unwrap();
         let mut encoded = [0.0; 5];
-        codec.encode_into(1.0, &mut encoded);
+        codec.encode_into(1.0, &mut encoded).unwrap();
         assert!((encoded[2] - 0.768_950_94).abs() < 1.0e-6);
         assert!((encoded[3] - 0.231_049_06).abs() < 1.0e-6);
         assert_eq!(codec.decode(&[0.0, 0.0, 1.0, 0.0, 0.0]), 0.0);
+    }
+
+    #[test]
+    fn encode_into_rejects_non_finite_target() {
+        let codec = Twohot::try_new(5, 6.0).unwrap();
+        for target in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut encoded = [0.0; 5];
+            assert_eq!(
+                codec.encode_into(target, &mut encoded),
+                Err(TwohotError::NonFiniteTarget)
+            );
+            assert_eq!(encoded, [0.0; 5]);
+        }
+        let mut short = [0.0; 4];
+        assert_eq!(
+            codec.encode_into(1.0, &mut short),
+            Err(TwohotError::OutputLength {
+                expected: 5,
+                actual: 4
+            })
+        );
+        assert_eq!(short, [0.0; 4]);
     }
 }

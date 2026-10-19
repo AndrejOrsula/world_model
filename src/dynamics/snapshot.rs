@@ -1,5 +1,7 @@
 //! model-specific snapshot DTOs, strict codecs, and checkpoint validation.
 
+#[cfg(feature = "checkpoint")]
+use crate::snapshot::BURN_VERSION;
 #[cfg(all(feature = "training", feature = "checkpoint"))]
 use crate::snapshot::{RngSnapshot, StreamCursor, TrainerCheckpoint, TrainerStream};
 use crate::{
@@ -134,30 +136,45 @@ enum ActionSchemaV1 {
 }
 
 #[cfg(feature = "checkpoint")]
-impl ActionSchemaV1 {
-    fn semantic_identity_material(&self) -> String {
-        match self {
-            Self::DiscreteOneHot { cardinality } => {
-                format!("discrete_one_hot:v1:{cardinality}")
-            }
-            Self::Continuous {
+impl From<&crate::data::ActionSchema> for ActionSchemaV1 {
+    fn from(schema: &crate::data::ActionSchema) -> Self {
+        match schema {
+            crate::data::ActionSchema::DiscreteOneHot { cardinality } => Self::DiscreteOneHot {
+                cardinality: *cardinality,
+            },
+            crate::data::ActionSchema::Continuous {
                 lower_bounds,
                 upper_bounds,
                 units,
                 preprocessing,
-            } => {
-                let mut out = format!("continuous:v1:{}", lower_bounds.len());
-                for (lower, upper) in lower_bounds.iter().zip(upper_bounds) {
-                    out.push_str(&format!(":{:08x}:{:08x}", lower.to_bits(), upper.to_bits()));
-                }
-                for unit in units {
-                    out.push(':');
-                    out.push_str(&hex(unit.as_bytes()));
-                }
-                out.push(':');
-                out.push_str(&hex(preprocessing.as_bytes()));
-                out
-            }
+            } => Self::Continuous {
+                lower_bounds: lower_bounds.clone(),
+                upper_bounds: upper_bounds.clone(),
+                units: units.clone(),
+                preprocessing: preprocessing.clone(),
+            },
+        }
+    }
+}
+
+#[cfg(feature = "checkpoint")]
+impl From<&ActionSchemaV1> for crate::data::ActionSchema {
+    fn from(schema: &ActionSchemaV1) -> Self {
+        match schema {
+            ActionSchemaV1::DiscreteOneHot { cardinality } => Self::DiscreteOneHot {
+                cardinality: *cardinality,
+            },
+            ActionSchemaV1::Continuous {
+                lower_bounds,
+                upper_bounds,
+                units,
+                preprocessing,
+            } => Self::Continuous {
+                lower_bounds: lower_bounds.clone(),
+                upper_bounds: upper_bounds.clone(),
+                units: units.clone(),
+                preprocessing: preprocessing.clone(),
+            },
         }
     }
 }
@@ -462,24 +479,7 @@ pub(crate) fn config_v1(config: &crate::dynamics::ResolvedConfig) -> ConfigV1 {
         feature: raw.feature,
         obs_dim: raw.obs_dim,
         n_actions: raw.n_actions,
-        action_schema: match config.action_schema() {
-            crate::data::ActionSchema::DiscreteOneHot { cardinality } => {
-                ActionSchemaV1::DiscreteOneHot {
-                    cardinality: *cardinality,
-                }
-            }
-            crate::data::ActionSchema::Continuous {
-                lower_bounds,
-                upper_bounds,
-                units,
-                preprocessing,
-            } => ActionSchemaV1::Continuous {
-                lower_bounds: lower_bounds.clone(),
-                upper_bounds: upper_bounds.clone(),
-                units: units.clone(),
-                preprocessing: preprocessing.clone(),
-            },
-        },
+        action_schema: config.action_schema().into(),
         pixel: raw.pixel,
         unimix: raw.unimix,
         reward_bins: raw.reward_bins,
@@ -487,27 +487,25 @@ pub(crate) fn config_v1(config: &crate::dynamics::ResolvedConfig) -> ConfigV1 {
     }
 }
 
+/// Lowercase hexadecimal SHA-256 of the manifest identity of `config`
+/// ([`SemanticFields::manifest_json_v1`](super::identity::SemanticFields::manifest_json_v1)).
 #[cfg(feature = "checkpoint")]
-pub(crate) fn semantic_identity(config: &ConfigV1) -> Result<String, SnapshotError> {
-    let pixel = match config.pixel {
-        Some((channels, height, width)) => format!("[{channels},{height},{width}]"),
-        None => "null".to_owned(),
+pub(crate) fn semantic_identity(config: &ConfigV1) -> String {
+    let action_schema = crate::data::ActionSchema::from(&config.action_schema);
+    let fields = super::identity::SemanticFields {
+        hidden: config.hidden,
+        groups: config.groups,
+        classes: config.classes,
+        feature: config.feature,
+        obs_dim: config.obs_dim,
+        n_actions: config.n_actions,
+        action_schema: &action_schema,
+        pixel: config.pixel,
+        unimix: config.unimix,
+        reward_bins: config.reward_bins,
+        reward_symlog_range: config.reward_symlog_range,
     };
-    let identity = format!(
-        "{{\"hidden\":{},\"groups\":{},\"classes\":{},\"feature\":{},\"obs_dim\":{},\"n_actions\":{},\"action_schema\":\"{}\",\"pixel\":{},\"unimix\":{},\"reward_bins\":{},\"reward_symlog_range\":{}}}",
-        config.hidden,
-        config.groups,
-        config.classes,
-        config.feature,
-        config.obs_dim,
-        config.n_actions,
-        config.action_schema.semantic_identity_material(),
-        pixel,
-        config.unimix,
-        config.reward_bins,
-        config.reward_symlog_range
-    );
-    Ok(hex(&Sha256::digest(identity.as_bytes())))
+    hex(&Sha256::digest(fields.manifest_json_v1().as_bytes()))
 }
 
 #[cfg(feature = "checkpoint")]
@@ -526,7 +524,7 @@ pub(crate) fn encode_inference_manifest(
         model_revision: format!("{revision:032x}"),
         architecture: ArchitectureV1 {
             family: "dynamics".into(),
-            semantic_identity: semantic_identity(&resolved_config)?,
+            semantic_identity: semantic_identity(&resolved_config),
             resolved_config,
             output_meaning: "categorical latent, reconstructed observation".into(),
         },
@@ -588,7 +586,7 @@ pub(crate) fn parse_inference_manifest(
         || dto.action.dtype != "F32"
         || dto.action.encoding != "real_vector"
         || dto.producer.package_version.is_empty()
-        || dto.producer.burn_version != "0.22.0"
+        || dto.producer.burn_version != BURN_VERSION
         || dto.producer.backend_device.is_empty()
     {
         return Err(SnapshotError::Manifest {
@@ -603,7 +601,7 @@ pub(crate) fn parse_inference_manifest(
     }
     if dto.architecture.resolved_config.obs_dim != dto.observation.dim
         || dto.architecture.resolved_config.n_actions != dto.action.dim
-        || semantic_identity(&dto.architecture.resolved_config)?
+        || semantic_identity(&dto.architecture.resolved_config)
             != dto.architecture.semantic_identity
     {
         return Err(SnapshotError::ConfigMismatch);
@@ -700,24 +698,7 @@ fn validate_config_v1(config: &ConfigV1) -> Result<(), SnapshotError> {
             });
         }
     }
-    let action_schema = match &config.action_schema {
-        ActionSchemaV1::DiscreteOneHot { cardinality } => {
-            crate::data::ActionSchema::DiscreteOneHot {
-                cardinality: *cardinality,
-            }
-        }
-        ActionSchemaV1::Continuous {
-            lower_bounds,
-            upper_bounds,
-            units,
-            preprocessing,
-        } => crate::data::ActionSchema::Continuous {
-            lower_bounds: lower_bounds.clone(),
-            upper_bounds: upper_bounds.clone(),
-            units: units.clone(),
-            preprocessing: preprocessing.clone(),
-        },
-    };
+    let action_schema = crate::data::ActionSchema::from(&config.action_schema);
     crate::dynamics::ConfigInput::resolve_layers(&[crate::dynamics::ConfigInput {
         hidden: crate::config::Field::Set(config.hidden),
         groups: crate::config::Field::Set(config.groups),
@@ -794,7 +775,7 @@ pub(crate) fn encode_trainer_manifest(
         },
         optimizer: OptimizerV1 {
             codec: "burnpack".into(),
-            burn_version: "0.22.0".into(),
+            burn_version: BURN_VERSION.into(),
             len: optimizer.len(),
             sha256: digest(optimizer),
             parameter_paths: parameter_paths.to_vec(),
@@ -832,7 +813,7 @@ pub(crate) fn parse_trainer_manifest(
     validate_hex(&dto.inference_manifest_sha256, 64)?;
     validate_hex(&dto.model_revision, 32)?;
     validate_hex(&dto.recipe.recipe_identity, 64)?;
-    if dto.optimizer.codec != "burnpack" || dto.optimizer.burn_version != "0.22.0" {
+    if dto.optimizer.codec != "burnpack" || dto.optimizer.burn_version != BURN_VERSION {
         return Err(SnapshotError::Manifest {
             reason: "unsupported optimizer codec or Burn version".into(),
         });
@@ -1109,17 +1090,41 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(all(test, feature = "checkpoint", feature = "flex"))]
 mod tests {
     use super::{
-        ActionSchemaV1, ActionV1, ArchitectureV1, ConfigV1, FORMAT_VERSION, INFERENCE_FORMAT,
-        InferenceManifestV1, ObservationV1, Producer, digest, semantic_identity,
+        ActionSchemaV1, ActionV1, ArchitectureV1, BURN_VERSION, ConfigV1, FORMAT_VERSION,
+        INFERENCE_FORMAT, InferenceManifestV1, ObservationV1, Producer, digest, semantic_identity,
     };
     use crate::{dynamics::ConfigInput, error::SnapshotError, snapshot::Checkpoint};
     use burn::tensor::Device;
 
     #[test]
+    fn manifest_identity_v1_matches_the_recorded_goldens() {
+        let report = crate::dynamics::config::identity_fixtures()
+            .into_iter()
+            .map(|(name, config)| {
+                format!("{name} {}\n", semantic_identity(&super::config_v1(&config)))
+            })
+            .collect::<String>();
+        println!("{report}");
+        assert_eq!(
+            report,
+            concat!(
+                r#"defaults b5c0d95d5a8db722a02b5f15fe16bb33e1be57ded55412e42b9c5c83d67d7f75"#,
+                "\n",
+                r#"pixel-continuous-twohot 9356cdbd3b01a1c29f8e71516edeff57607423748acee8284fbbf20d4a9c8510"#,
+                "\n",
+            )
+        );
+    }
+
+    #[test]
     fn scalar_reward_manifest_requires_default_symlog_range_after_identity_recompute() {
         let device = Device::flex();
         let config = ConfigInput::resolve_layers(&[]).unwrap();
-        let checkpoint = config.build_model(&device).save_checkpoint().unwrap();
+        let checkpoint = config
+            .build_model(&device)
+            .unwrap()
+            .save_checkpoint()
+            .unwrap();
         let mut manifest: serde_json::Value =
             serde_json::from_str(checkpoint.manifest_json()).unwrap();
         let resolved_config = &mut manifest["architecture"]["resolved_config"];
@@ -1127,7 +1132,7 @@ mod tests {
         resolved_config["reward_symlog_range"] = serde_json::json!(-1.0);
 
         let config: ConfigV1 = serde_json::from_value(resolved_config.clone()).unwrap();
-        manifest["architecture"]["semantic_identity"] = semantic_identity(&config).unwrap().into();
+        manifest["architecture"]["semantic_identity"] = semantic_identity(&config).into();
 
         let error = Checkpoint::from_parts(
             serde_json::to_string(&manifest).unwrap(),
@@ -1166,7 +1171,7 @@ mod tests {
             model_revision: "00000000000000000000000000000001".into(),
             architecture: ArchitectureV1 {
                 family: "dynamics".into(),
-                semantic_identity: semantic_identity(&resolved_config).unwrap(),
+                semantic_identity: semantic_identity(&resolved_config),
                 resolved_config,
                 output_meaning: "categorical latent, reconstructed observation".into(),
             },
@@ -1184,7 +1189,7 @@ mod tests {
             weights_sha256: digest(&weights),
             producer: Producer {
                 package_version: env!("CARGO_PKG_VERSION").into(),
-                burn_version: "0.22.0".into(),
+                burn_version: BURN_VERSION.into(),
                 features: Vec::new(),
                 backend_device: "test".into(),
             },
@@ -1201,7 +1206,7 @@ mod tests {
         resolved_config["classes"] = serde_json::json!(1_u64 << 52);
 
         let config: ConfigV1 = serde_json::from_value(resolved_config.clone()).unwrap();
-        manifest["architecture"]["semantic_identity"] = semantic_identity(&config).unwrap().into();
+        manifest["architecture"]["semantic_identity"] = semantic_identity(&config).into();
 
         let error =
             Checkpoint::from_parts(serde_json::to_string(&manifest).unwrap(), weights).unwrap_err();

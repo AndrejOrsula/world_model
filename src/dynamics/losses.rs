@@ -10,24 +10,28 @@ pub struct Objective {
     kl_scale: f64,
 }
 
+/// Whether `value` survives the `f32` conversion the loss tensors use: finite, and a nonzero
+/// value does not underflow to zero (which would silently remove its term).
+fn representable_as_f32(value: f64) -> bool {
+    let narrowed = value as f32;
+    value.is_finite() && narrowed.is_finite() && (value == 0.0 || narrowed != 0.0)
+}
+
 impl Objective {
     pub fn new(free_bits: f64, kl_balance: f64, kl_scale: f64) -> Result<Self, ObjectiveError> {
-        if !free_bits.is_finite() || !(free_bits as f32).is_finite() || free_bits < 0.0 {
+        if !representable_as_f32(free_bits) || free_bits < 0.0 {
             return Err(ObjectiveError::Invalid {
                 field: "free_bits",
                 reason: "must be finite and nonnegative",
             });
         }
-        if !kl_balance.is_finite()
-            || !(kl_balance as f32).is_finite()
-            || !(0.0..=1.0).contains(&kl_balance)
-        {
+        if !representable_as_f32(kl_balance) || !(0.0..=1.0).contains(&kl_balance) {
             return Err(ObjectiveError::Invalid {
                 field: "kl_balance",
                 reason: "must be finite and in [0, 1]",
             });
         }
-        if !kl_scale.is_finite() || !(kl_scale as f32).is_finite() || kl_scale < 0.0 {
+        if !representable_as_f32(kl_scale) || kl_scale < 0.0 {
             return Err(ObjectiveError::Invalid {
                 field: "kl_scale",
                 reason: "must be finite and nonnegative",
@@ -116,5 +120,22 @@ mod objective_tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn objective_rejects_positive_fields_that_underflow_f32() {
+        for (objective, field) in [
+            (Objective::new(1e-50, 0.8, 0.2), "free_bits"),
+            (Objective::new(0.1, 1e-50, 0.2), "kl_balance"),
+            (Objective::new(0.1, 0.8, 1e-50), "kl_scale"),
+        ] {
+            assert!(
+                matches!(objective, Err(ObjectiveError::Invalid { field: actual, .. }) if actual == field),
+                "{field}: {objective:?}"
+            );
+        }
+        let smallest = f64::from(f32::from_bits(1));
+        assert!(Objective::new(smallest, smallest, smallest).is_ok());
+        assert!(Objective::new(0.0, 0.0, 0.0).is_ok());
     }
 }

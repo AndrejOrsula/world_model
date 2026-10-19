@@ -1,5 +1,3 @@
-#![allow(deprecated, dead_code, private_interfaces)]
-
 //! The latent dynamics model: a deterministic
 //! GRU state `h` + a grouped-categorical stochastic latent `z` (prior predicts
 //! `z` from `h`; posterior from `h` + the encoded observation), with decoder,
@@ -7,29 +5,28 @@
 //! KL(posterior‖prior) + a free-running latent-overshoot term.
 //!
 //! START-STATE CONVENTION (`h_0 = 0`), crate-wide and load-bearing. Every recursion over the
-//! dynamics model — the two training passes in [`run_sequence`] and its async twin, the
-//! [`model_horizon_error`] diagnostic, action selection, the replay-prefix recursion that
-//! `world_model::sample_start_states` roots imagination with, and the GPU-resident collectors —
-//! reads its first posterior at the zero recurrent state and only then advances
-//! `h_{t+1} = GRU(z_t, a_t; h_t)`. Note what that does and does not say about imagination since A
-//! rollout's root is a mid-episode state at recurrent depth `min(t, imag_root_prefix)`, because
-//! rooting an arbitrary replay row at `h = 0` claimed a depth the deployed policy never had there;
-//! the recursion that recovers it still starts at `h = 0`, at the prefix's first row. The
-//! convention is about where a recursion begins, not where imagination starts from. This crate uses
-//! the unprimed convention: resident collectors reset recurrent state with a multiplicative mask
-//! (`h.mul(keep)`), which represents zero and no other initial state.
+//! dynamics model — the two training passes in [`run_sequence`], the teacher-forced pass alone
+//! behind `Model::losses_with_features`, the [`model_horizon_error`] diagnostic, action selection,
+//! the replay-prefix recursion that `world_model::sample_start_states` roots imagination with, and
+//! the GPU-resident collectors — reads its first posterior at the zero recurrent state and only
+//! then advances `h_{t+1} = GRU(z_t, a_t; h_t)`. Note what that does and does not say about
+//! imagination since A rollout's root is a mid-episode state at recurrent depth
+//! `min(t, imag_root_prefix)`, because rooting an arbitrary replay row at `h = 0` claimed a depth
+//! the deployed policy never had there; the recursion that recovers it still starts at `h = 0`, at
+//! the prefix's first row. The convention is about where a recursion begins, not where imagination
+//! starts from. This crate uses the unprimed convention: resident collectors reset recurrent state
+//! with a multiplicative mask (`h.mul(keep)`), which represents zero and no other initial state.
 
 use burn::module::Module;
 use burn::tensor::activation::log_softmax;
 use burn::tensor::{Device, Tensor, TensorData};
-use rand::RngExt;
-use rand::rand_core::RngCore;
 
 use crate::distributions::{
-    continue_bce, kl_balanced_unimix, soft_latent_unimix, straight_through_unimix_with_uniform,
+    continue_bce, kl_balanced_unimix, soft_latent_unimix, straight_through_unimix,
 };
+use crate::error::{ConfigError, ModelError};
 use crate::internal::nn::{ConvEncoder, GruCell, LatentEncoder, Mlp};
-use crate::twohot::Twohot;
+use crate::twohot::{Twohot, TwohotError};
 
 /// Upweight the rare terminal ("fall") class in the continuation BCE.
 const CONTINUE_POS_WEIGHT: f64 = 15.0;
@@ -88,8 +85,17 @@ impl Default for DynamicsConfig {
 }
 
 impl DynamicsConfig {
-    pub fn latent_dim(&self) -> usize {
-        self.groups * self.classes
+    /// Flattened stochastic latent width, `groups * classes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::DimensionOverflow`] when the product does not fit `usize`.
+    pub fn latent_dim(&self) -> Result<usize, ConfigError> {
+        self.groups
+            .checked_mul(self.classes)
+            .ok_or(ConfigError::DimensionOverflow {
+                field: "latent width",
+            })
     }
 
     /// Reward-head output width: `1` for the scalar-MSE head (`reward_bins` 0/1, the
@@ -107,8 +113,15 @@ impl DynamicsConfig {
     /// host-side, so it is rebuilt at each call site rather than stored in the
     /// `#[derive(Module)]` [`Dynamics`]. Consumed by the CONTINUOUS training loss
     /// ([`run_sequence`]) and imagination decode; the discrete path keeps the scalar head.
-    pub fn reward_twohot(&self) -> Option<Twohot> {
-        (self.reward_bins >= 2).then(|| Twohot::new(self.reward_bins, self.reward_symlog_range))
+    ///
+    /// # Errors
+    ///
+    /// Returns the codec's [`TwohotError`] when `reward_bins` and `reward_symlog_range` do not
+    /// describe a representable grid.
+    pub fn reward_twohot(&self) -> Result<Option<Twohot>, TwohotError> {
+        (self.reward_bins >= 2)
+            .then(|| Twohot::try_new(self.reward_bins, self.reward_symlog_range))
+            .transpose()
     }
 
     // Reward-head compatibility is resolved by the consumer.
@@ -131,10 +144,18 @@ pub struct Dynamics {
 }
 
 impl Dynamics {
-    pub fn new(config: &DynamicsConfig, device: &Device) -> Self {
-        let latent = config.latent_dim();
+    /// Construct every parameter from the backend's seeded initializers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError`] when `hidden`, `groups`, `classes`, `feature` or `obs_dim` is zero,
+    /// a pixel shape's product is not `obs_dim`, a derived width or parameter count overflows, or
+    /// the reward two-hot grid is unrepresentable; no parameter is created then. `n_actions` may
+    /// be zero, which builds an action-free model.
+    pub fn new(config: &DynamicsConfig, device: &Device) -> Result<Self, ConfigError> {
+        let latent = Self::check(config)?;
         let h = config.hidden;
-        Self {
+        Ok(Self {
             encoder: match config.pixel {
                 Some((c, h, w)) => {
                     LatentEncoder::Pixel(ConvEncoder::new(c, h, w, config.feature, device))
@@ -159,7 +180,71 @@ impl Dynamics {
                 device,
             ),
             continue_head: Mlp::new(h + latent + config.n_actions, h, 1, device),
+        })
+    }
+
+    /// Validate every width the constructors derive from `config` before any parameter exists,
+    /// returning the flattened latent width.
+    fn check(config: &DynamicsConfig) -> Result<usize, ConfigError> {
+        for (field, value) in [
+            ("hidden", config.hidden),
+            ("groups", config.groups),
+            ("classes", config.classes),
+            ("feature", config.feature),
+            ("obs_dim", config.obs_dim),
+        ] {
+            if value == 0 {
+                return Err(ConfigError::Invalid {
+                    field,
+                    reason: "must be nonzero",
+                });
+            }
         }
+        let latent = config.latent_dim()?;
+        let h = config.hidden;
+        let width = |parts: &[usize], field: &'static str| {
+            parts
+                .iter()
+                .try_fold(0usize, |total, part| total.checked_add(*part))
+                .ok_or(ConfigError::DimensionOverflow { field })
+        };
+        let gru_input = width(&[latent, config.n_actions], "GRU input width")?;
+        let posterior_input = width(&[h, config.feature], "posterior input width")?;
+        let decoder_input = width(&[h, latent], "decoder input width")?;
+        let head_input = width(&[h, latent, config.n_actions], "head input width")?;
+        match config.pixel {
+            Some((channels, height, width)) => {
+                ConvEncoder::check(channels, height, width, config.feature)?;
+                if channels
+                    .checked_mul(height)
+                    .and_then(|pixels| pixels.checked_mul(width))
+                    != Some(config.obs_dim)
+                {
+                    return Err(ConfigError::Invalid {
+                        field: "pixel",
+                        reason: "channels * height * width must equal obs_dim",
+                    });
+                }
+            }
+            None => Mlp::check(config.obs_dim, config.feature, config.feature)?,
+        }
+        GruCell::check(gru_input, h)?;
+        Mlp::check(h, h, latent)?;
+        Mlp::check(posterior_input, h, latent)?;
+        Mlp::check(decoder_input, h, config.obs_dim)?;
+        Mlp::check(head_input, h, config.reward_out_dim())?;
+        Mlp::check(head_input, h, 1)?;
+        config.reward_twohot().map_err(|error| match error {
+            TwohotError::InvalidBins => ConfigError::Invalid {
+                field: "reward_bins",
+                reason: "two-hot bin count must be between 2 and 2^24",
+            },
+            _ => ConfigError::Invalid {
+                field: "reward_symlog_range",
+                reason: "reward two-hot grid must be representable",
+            },
+        })?;
+        Ok(latent)
     }
 
     /// Construct every parameter from host-generated path-indexed keyed values.
@@ -173,11 +258,11 @@ impl Dynamics {
         device: &Device,
         key: super::noise::NoiseKey,
         stream: super::noise::StreamId,
-    ) -> Self {
+    ) -> Result<Self, ConfigError> {
         validate_keyed_parameter_paths(config.pixel.is_some());
-        let latent = config.latent_dim();
+        let latent = Self::check(config)?;
         let h = config.hidden;
-        Self {
+        Ok(Self {
             encoder: match config.pixel {
                 Some((channels, height, width)) => LatentEncoder::Pixel(ConvEncoder::new_keyed(
                     channels,
@@ -237,7 +322,7 @@ impl Dynamics {
                 stream,
                 "continue_head",
             ),
-        }
+        })
     }
 
     /// Predict the reward and continuation logit for the current replay/imagination tuple.
@@ -361,23 +446,37 @@ mod keyed_path_tests {
     }
 }
 
-/// Shared weighted mean-field scorer step used by the fitting binary and parity tests.
+/// Shared weighted mean-field scorer step used by the fitting binary and parity tests: the
+/// prior's expected latent at `hidden` (`[batch, config.hidden]`), flattened per group, and its
+/// decoded observation. `config` must be the configuration `model` was built from.
+///
+/// # Errors
+///
+/// Returns [`ModelError::Shape`] when `hidden` is not `config.hidden` wide, checked from metadata
+/// before any arithmetic.
 pub fn mean_field_score_step(
     model: &Dynamics,
     config: &DynamicsConfig,
     hidden: Tensor<2>,
-) -> (Tensor<2>, Tensor<2>) {
-    let batch = hidden.dims()[0];
+) -> Result<(Tensor<2>, Tensor<2>), ModelError> {
+    let [batch, width] = hidden.dims();
+    if width != config.hidden {
+        return Err(ModelError::Shape {
+            field: "hidden",
+            expected: vec![batch, config.hidden],
+            actual: vec![batch, width],
+        });
+    }
     let logits =
         model
             .prior
             .forward(hidden.clone())
             .reshape([batch, config.groups, config.classes]);
-    let latent = burn::tensor::activation::softmax(logits, 2).reshape([batch, config.latent_dim()]);
+    let latent = flatten_latent(burn::tensor::activation::softmax(logits, 2));
     let observation = model
         .decoder
         .forward(Tensor::cat(vec![hidden, latent.clone()], 1));
-    (latent, observation)
+    Ok((latent, observation))
 }
 
 /// Per-step prediction losses, accumulated over a (masked) sequence.
@@ -409,6 +508,11 @@ pub(crate) fn reconstruction_kl(
     valid_rows: usize,
     device: &Device,
 ) -> Result<(Tensor<1>, Tensor<1>), crate::error::ModelError> {
+    if valid_rows == 0 {
+        return Err(ModelError::InvalidInput(
+            "batch has no valid observation rows",
+        ));
+    }
     let [batch, steps, _] = observations.dims();
     let draw_count = batch
         .checked_mul(config.groups)
@@ -454,9 +558,10 @@ pub(crate) fn reconstruction_kl(
             super::noise::NoisePurpose::Observe,
             device,
         );
-        let z = (super::model::sample_categorical(probs.clone(), draws)
-            + (probs.clone() - probs.detach()))
-        .reshape([batch, config.latent_dim()]);
+        let z = flatten_latent(
+            crate::distributions::sample_categorical(probs.clone(), draws)
+                + (probs.clone() - probs.detach()),
+        );
         let reconstruction_hat = model
             .decoder
             .forward(Tensor::cat(vec![h.clone(), z.clone()], 1));
@@ -485,6 +590,13 @@ pub(crate) fn reconstruction_kl(
         reconstruction.mul_scalar(1.0 / valid_count),
         kl.mul_scalar(1.0 / valid_count),
     ))
+}
+
+/// Flatten `[batch, groups, classes]` latents to `[batch, groups * classes]`; the product cannot
+/// overflow because the tensor already holds that many elements per row.
+fn flatten_latent(latent: Tensor<3>) -> Tensor<2> {
+    let [batch, groups, classes] = latent.dims();
+    latent.reshape([batch, groups * classes])
 }
 
 /// Mean-squared error over all elements (used for the scalar eval metrics).
@@ -518,25 +630,34 @@ fn reward_loss_per_lane(
     target: Tensor<2>,     // [batch, 1] raw reward
     codec: Option<&Twohot>,
     device: &Device,
-) -> Tensor<1> {
+) -> Result<Tensor<1>, ModelError> {
     match codec {
-        None => per_lane_mse(prediction, target),
+        None => Ok(per_lane_mse(prediction, target)),
         Some(codec) => {
             let [batch, _] = prediction.dims();
             let bins = codec.bins();
             let targets = target
                 .into_data()
                 .try_to_vec::<f32>()
-                .expect("reward target export");
+                .map_err(|_| ModelError::TensorReadback("reward target"))?;
             let mut two_hot = vec![0.0f32; batch * bins];
-            for b in 0..batch {
-                codec.encode_into(targets[b], &mut two_hot[b * bins..b * bins + bins]);
+            for (target, out) in targets.iter().zip(two_hot.chunks_exact_mut(bins)) {
+                codec
+                    .encode_into(*target, out)
+                    .map_err(|error| match error {
+                        TwohotError::NonFiniteTarget => {
+                            ModelError::InvalidInput("legacy reward target must be finite")
+                        }
+                        _ => {
+                            ModelError::InvalidInput("legacy reward target does not fit the codec")
+                        }
+                    })?;
             }
             let two_hot = Tensor::<2>::from_data(TensorData::new(two_hot, [batch, bins]), device);
-            (log_softmax(prediction, 1) * two_hot)
+            Ok((log_softmax(prediction, 1) * two_hot)
                 .sum_dim(1)
                 .neg()
-                .reshape([batch])
+                .reshape([batch]))
         }
     }
 }
@@ -546,12 +667,66 @@ fn mask_col(mask: &Tensor<2>, t: usize) -> Tensor<1> {
     mask.clone().slice([0..batch, t..t + 1]).reshape([batch])
 }
 
-fn mask_sum(mask: Tensor<2>) -> f32 {
-    mask.sum()
+fn mask_sum(mask: Tensor<2>) -> Result<f32, ModelError> {
+    Ok(scalar(mask.sum(), "sequence mask sum")?.max(1.0))
+}
+
+/// Reject sequence tensors whose shapes disagree with `config` or with each other.
+///
+/// Reads tensor metadata only, so it runs before any arithmetic, readback or random draw; the
+/// observations fix the batch and step counts every other tensor must match.
+fn check_sequence_shapes(
+    config: &DynamicsConfig,
+    observations: &Tensor<3>,
+    actions: &Tensor<3>,
+    targets: Option<(&Tensor<3>, &Tensor<3>, &Tensor<2>)>,
+    features: Option<&Tensor<3>>,
+) -> Result<[usize; 2], ModelError> {
+    let [batch, steps, _] = observations.dims();
+    let expect = |field: &'static str, actual: &[usize], expected: Vec<usize>| {
+        if actual == expected.as_slice() {
+            Ok(())
+        } else {
+            Err(ModelError::Shape {
+                field,
+                expected,
+                actual: actual.to_vec(),
+            })
+        }
+    };
+    expect(
+        "observations",
+        &observations.dims(),
+        vec![batch, steps, config.obs_dim],
+    )?;
+    expect(
+        "actions",
+        &actions.dims(),
+        vec![batch, steps, config.n_actions],
+    )?;
+    if let Some((rewards, continues, mask)) = targets {
+        expect("rewards", &rewards.dims(), vec![batch, steps, 1])?;
+        expect("continues", &continues.dims(), vec![batch, steps, 1])?;
+        expect("mask", &mask.dims(), vec![batch, steps])?;
+    }
+    if let Some(features) = features {
+        expect(
+            "features",
+            &features.dims(),
+            vec![batch, steps, config.feature],
+        )?;
+    }
+    Ok([batch, steps])
+}
+
+/// Read a one-element tensor back to the host.
+fn scalar(tensor: Tensor<1>, what: &'static str) -> Result<f32, ModelError> {
+    tensor
         .into_data()
         .try_to_vec::<f32>()
-        .expect("mask sum export")[0]
-        .max(1.0)
+        .ok()
+        .and_then(|values| values.first().copied())
+        .ok_or(ModelError::TensorReadback(what))
 }
 
 /// Run the dynamics model over one batch of (padded) sequences and accumulate the masked,
@@ -565,8 +740,21 @@ fn mask_sum(mask: Tensor<2>) -> f32 {
 /// Both passes follow the module's `h_0 = 0` start-state convention (see the module docs): the
 /// first posterior is read at `h = 0` and the GRU advance that produces `h_{t+1}` sits at the END
 /// of each loop body.
+///
+/// `uniform` supplies the posterior samples' uniform draws in `[0, 1)`: one call per batch row
+/// and latent group at each teacher-forced step, in the row order of
+/// [`straight_through_unimix`](crate::unstable::straight_through_unimix); the overshoot pass
+/// draws nothing. A caller holding a `rand` generator passes `|| rng.random::<f32>()`, so this
+/// API does not depend on the caller's `rand` version.
+///
+/// # Errors
+///
+/// Returns [`ModelError::Shape`] when a tensor disagrees with `config` or with the
+/// observations' batch and step counts, checked from metadata before any draw;
+/// [`ModelError::InvalidInput`] for a non-finite legacy reward target; and
+/// [`ModelError::TensorReadback`] when a host readback fails.
 #[allow(clippy::too_many_arguments)]
-pub fn run_sequence<R: RngCore + ?Sized>(
+pub fn run_sequence(
     model: &Dynamics,
     config: &DynamicsConfig,
     observations: &Tensor<3>, // [batch, seq, OBS_DIM]
@@ -575,9 +763,9 @@ pub fn run_sequence<R: RngCore + ?Sized>(
     continues: &Tensor<3>,    // [batch, seq, 1] {0 = fall at this step, 1 = survive}
     mask: &Tensor<2>,         // [batch, seq] {0,1}
     overshoot_warmup: usize,
-    rng: &mut R,
+    uniform: impl FnMut() -> f32,
     device: &Device,
-) -> SeqLosses {
+) -> Result<SeqLosses, ModelError> {
     run_sequence_inner(
         model,
         config,
@@ -588,64 +776,7 @@ pub fn run_sequence<R: RngCore + ?Sized>(
         mask,
         None,
         overshoot_warmup,
-        || rng.random::<f32>(),
-        device,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_sequence_with_source(
-    model: &Dynamics,
-    config: &DynamicsConfig,
-    observations: &Tensor<3>,
-    actions: &Tensor<3>,
-    rewards: &Tensor<3>,
-    continues: &Tensor<3>,
-    mask: &Tensor<2>,
-    overshoot_warmup: usize,
-    source: &mut impl super::noise::UniformSource,
-    device: &Device,
-) -> SeqLosses {
-    run_sequence_with_features_source(
-        model,
-        config,
-        observations,
-        actions,
-        rewards,
-        continues,
-        mask,
-        None,
-        overshoot_warmup,
-        source,
-        device,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_sequence_with_features_source(
-    model: &Dynamics,
-    config: &DynamicsConfig,
-    observations: &Tensor<3>,
-    actions: &Tensor<3>,
-    rewards: &Tensor<3>,
-    continues: &Tensor<3>,
-    mask: &Tensor<2>,
-    features: Option<&Tensor<3>>,
-    overshoot_warmup: usize,
-    source: &mut impl super::noise::UniformSource,
-    device: &Device,
-) -> SeqLosses {
-    run_sequence_inner(
-        model,
-        config,
-        observations,
-        actions,
-        rewards,
-        continues,
-        mask,
-        features,
-        overshoot_warmup,
-        || source.uniform_f32(),
+        uniform,
         device,
     )
 }
@@ -661,90 +792,47 @@ fn run_sequence_inner(
     mask: &Tensor<2>,
     features: Option<&Tensor<3>>,
     overshoot_warmup: usize,
-    mut uniform: impl FnMut() -> f32,
+    uniform: impl FnMut() -> f32,
     device: &Device,
-) -> SeqLosses {
-    let [batch, seq_len, _] = observations.dims();
-    let latent = config.latent_dim();
-
-    // `h_0 = 0`: the first posterior is read at the ZERO recurrent state, matching every acting /
-    // imagination recursion in the crate (see the module's start-state convention).
-    let mut h = Tensor::<2>::zeros([batch, config.hidden], device);
-
-    let mut recon = Tensor::<1>::zeros([1], device);
-    let mut reward = Tensor::<1>::zeros([1], device);
-    let mut kl = Tensor::<1>::zeros([1], device);
-    let mut continue_acc = Tensor::<1>::zeros([1], device);
+) -> Result<SeqLosses, ModelError> {
+    let [batch, seq_len] = check_sequence_shapes(
+        config,
+        observations,
+        actions,
+        Some((rewards, continues, mask)),
+        features,
+    )?;
+    let latent = latent_width(config)?;
+    let reward_codec = config
+        .reward_twohot()
+        .map_err(|_| ModelError::InvalidInput("reward two-hot grid is not representable"))?;
 
     // --- pass 1: teacher-forced (posterior) ---
-    for t in 0..seq_len {
-        let obs_t = slice_step(observations, t, config.obs_dim);
-        let feature = features.map_or_else(
-            || model.encoder.forward(obs_t.clone()),
-            |features| slice_step(features, t, features.dims()[2]),
-        );
+    let mut heads = HeadLosses {
+        rewards,
+        continues,
+        codec: reward_codec.as_ref(),
+        reward: Tensor::<1>::zeros([1], device),
+        continue_loss: Tensor::<1>::zeros([1], device),
+    };
+    let (recon, kl) = teacher_forced(
+        model,
+        config,
+        observations,
+        actions,
+        mask,
+        features,
+        latent,
+        Some(&mut heads),
+        uniform,
+        device,
+    )?;
 
-        let prior_logits =
-            model
-                .prior
-                .forward(h.clone())
-                .reshape([batch, config.groups, config.classes]);
-        let post_logits = model
-            .posterior
-            .forward(Tensor::cat(vec![h.clone(), feature], 1))
-            .reshape([batch, config.groups, config.classes]);
-
-        let z = straight_through_unimix_with_uniform(
-            post_logits.clone(),
-            device,
-            config.unimix,
-            &mut uniform,
-        )
-        .reshape([batch, latent]);
-        let state = Tensor::cat(vec![h.clone(), z.clone()], 1);
-        let action_t = slice_step(actions, t, config.n_actions);
-
-        let obs_hat = model.decoder.forward(state.clone());
-        let (reward_hat, continue_logit) = model.reward_continue(state, action_t.clone());
-        let reward_t = slice_step(rewards, t, 1);
-        let continue_t = slice_step(continues, t, 1);
-
-        let mask_t = mask_col(mask, t);
-        recon = recon + (per_lane_mse(obs_hat, obs_t) * mask_t.clone()).sum();
-        reward = reward
-            + (reward_loss_per_lane(
-                reward_hat,
-                reward_t,
-                config.reward_twohot().as_ref(),
-                device,
-            ) * mask_t.clone())
-            .sum();
-        continue_acc = continue_acc
-            + (continue_bce(continue_logit, continue_t, CONTINUE_POS_WEIGHT) * mask_t.clone())
-                .sum();
-        kl = kl
-            + (kl_balanced_unimix(
-                post_logits,
-                prior_logits,
-                config.free_bits,
-                config.kl_balance,
-                config.unimix,
-            ) * mask_t)
-                .sum();
-
-        // Advance to `h_{t+1} = GRU(z_t, a_t; h_t)` for the NEXT step's posterior. Skipped on the
-        // final step, which has no reader — the pass applies the GRU exactly `seq_len - 1` times.
-        if t + 1 < seq_len {
-            let gru_in = Tensor::cat(vec![z, action_t], 1);
-            h = model.gru.step(gru_in, h);
-        }
-    }
-
-    let valid = mask_sum(mask.clone());
+    let valid = mask_sum(mask.clone())?;
     let recon = recon.mul_scalar(1.0 / valid);
-    let reward = reward.mul_scalar(1.0 / valid);
+    let reward = heads.reward.mul_scalar(1.0 / valid);
     let kl = kl.mul_scalar(1.0 / valid);
-    let continue_loss = continue_acc.mul_scalar(1.0 / valid);
+    let continue_loss = heads.continue_loss.mul_scalar(1.0 / valid);
 
     // --- pass 2: free-running overshoot (prior rollout) ---
     // Same `h_0 = 0` start state and same end-of-body GRU advance as pass 1.
@@ -790,19 +878,165 @@ fn run_sequence_inner(
 
     // normalise the overshoot by the number of valid PREDICTED steps.
     let predicted_valid = if overshoot_warmup < seq_len {
-        mask_sum(mask.clone().slice([0..batch, overshoot_warmup..seq_len]))
+        mask_sum(mask.clone().slice([0..batch, overshoot_warmup..seq_len]))?
     } else {
         1.0
     };
     let open_loop = open_loop.mul_scalar(1.0 / predicted_valid);
 
-    SeqLosses {
+    Ok(SeqLosses {
         recon,
         reward,
         kl,
         open_loop,
         continue_loss,
+    })
+}
+
+/// Reconstruction and KL of the legacy sequence objective, valid-step normalised: the
+/// teacher-forced pass of [`run_sequence`] without the reward and continuation heads, and
+/// without the overshoot pass, which predicts nothing when its warmup covers every step.
+///
+/// Draws exactly as [`run_sequence`]: one `uniform` call per batch row and latent group at
+/// every step, masked rows included, so the caller's random stream is unchanged. `valid` is the
+/// mask's sum, at least 1, held by the caller on the host; a binary mask sums exactly in any
+/// order, so it equals the device sum `run_sequence` reads back.
+///
+/// # Errors
+///
+/// Returns [`ModelError::Shape`] when a tensor disagrees with `config` or with the
+/// observations' batch and step counts, checked from metadata before any draw.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sequence_reconstruction_kl(
+    model: &Dynamics,
+    config: &DynamicsConfig,
+    observations: &Tensor<3>,
+    actions: &Tensor<3>,
+    mask: &Tensor<2>,
+    features: &Tensor<3>,
+    valid: f32,
+    uniform: impl FnMut() -> f32,
+    device: &Device,
+) -> Result<(Tensor<1>, Tensor<1>), ModelError> {
+    let [batch, steps] =
+        check_sequence_shapes(config, observations, actions, None, Some(features))?;
+    if mask.dims() != [batch, steps] {
+        return Err(ModelError::Shape {
+            field: "mask",
+            expected: vec![batch, steps],
+            actual: mask.dims().to_vec(),
+        });
     }
+    let latent = latent_width(config)?;
+    let (recon, kl) = teacher_forced(
+        model,
+        config,
+        observations,
+        actions,
+        mask,
+        Some(features),
+        latent,
+        None,
+        uniform,
+        device,
+    )?;
+    Ok((recon.mul_scalar(1.0 / valid), kl.mul_scalar(1.0 / valid)))
+}
+
+fn latent_width(config: &DynamicsConfig) -> Result<usize, ModelError> {
+    config
+        .latent_dim()
+        .map_err(|_| ModelError::InvalidInput("latent width overflows"))
+}
+
+/// Reward and continuation targets of the teacher-forced pass, and their masked sums.
+struct HeadLosses<'a> {
+    rewards: &'a Tensor<3>,
+    continues: &'a Tensor<3>,
+    codec: Option<&'a Twohot>,
+    reward: Tensor<1>,
+    continue_loss: Tensor<1>,
+}
+
+/// The teacher-forced pass shared by [`run_sequence`] and [`sequence_reconstruction_kl`]:
+/// posterior every step from `h_0 = 0`, one straight-through sample per step, and the GRU
+/// advanced `steps - 1` times. Returns the masked reconstruction and KL sums; with `heads` it
+/// also accumulates the reward and continuation losses there. Shapes are the caller's to check.
+#[allow(clippy::too_many_arguments)]
+fn teacher_forced(
+    model: &Dynamics,
+    config: &DynamicsConfig,
+    observations: &Tensor<3>,
+    actions: &Tensor<3>,
+    mask: &Tensor<2>,
+    features: Option<&Tensor<3>>,
+    latent: usize,
+    mut heads: Option<&mut HeadLosses<'_>>,
+    mut uniform: impl FnMut() -> f32,
+    device: &Device,
+) -> Result<(Tensor<1>, Tensor<1>), ModelError> {
+    let [batch, seq_len, _] = observations.dims();
+    // `h_0 = 0`: the first posterior is read at the ZERO recurrent state, matching every acting /
+    // imagination recursion in the crate (see the module's start-state convention).
+    let mut h = Tensor::<2>::zeros([batch, config.hidden], device);
+    let mut recon = Tensor::<1>::zeros([1], device);
+    let mut kl = Tensor::<1>::zeros([1], device);
+
+    for t in 0..seq_len {
+        let obs_t = slice_step(observations, t, config.obs_dim);
+        let feature = features.map_or_else(
+            || model.encoder.forward(obs_t.clone()),
+            |features| slice_step(features, t, features.dims()[2]),
+        );
+
+        let prior_logits =
+            model
+                .prior
+                .forward(h.clone())
+                .reshape([batch, config.groups, config.classes]);
+        let post_logits = model
+            .posterior
+            .forward(Tensor::cat(vec![h.clone(), feature], 1))
+            .reshape([batch, config.groups, config.classes]);
+
+        let z = straight_through_unimix(post_logits.clone(), &mut uniform, device, config.unimix)?
+            .reshape([batch, latent]);
+        let state = Tensor::cat(vec![h.clone(), z.clone()], 1);
+        let action_t = slice_step(actions, t, config.n_actions);
+
+        let obs_hat = model.decoder.forward(state.clone());
+        let mask_t = mask_col(mask, t);
+        recon = recon + (per_lane_mse(obs_hat, obs_t) * mask_t.clone()).sum();
+        if let Some(heads) = heads.as_deref_mut() {
+            let (reward_hat, continue_logit) = model.reward_continue(state, action_t.clone());
+            let reward_t = slice_step(heads.rewards, t, 1);
+            let continue_t = slice_step(heads.continues, t, 1);
+            heads.reward = heads.reward.clone()
+                + (reward_loss_per_lane(reward_hat, reward_t, heads.codec, device)?
+                    * mask_t.clone())
+                .sum();
+            heads.continue_loss = heads.continue_loss.clone()
+                + (continue_bce(continue_logit, continue_t, CONTINUE_POS_WEIGHT) * mask_t.clone())
+                    .sum();
+        }
+        kl = kl
+            + (kl_balanced_unimix(
+                post_logits,
+                prior_logits,
+                config.free_bits,
+                config.kl_balance,
+                config.unimix,
+            ) * mask_t)
+                .sum();
+
+        // Advance to `h_{t+1} = GRU(z_t, a_t; h_t)` for the NEXT step's posterior. Skipped on the
+        // final step, which has no reader — the pass applies the GRU exactly `seq_len - 1` times.
+        if t + 1 < seq_len {
+            let gru_in = Tensor::cat(vec![z, action_t], 1);
+            h = model.gru.step(gru_in, h);
+        }
+    }
+    Ok((recon, kl))
 }
 
 /// Open-loop dynamics evaluation. `warmup` posterior steps (observing), then for
@@ -816,9 +1050,14 @@ fn run_sequence_inner(
 /// the autoencoding floor that a raw-obs baseline (velocity/persistence) dodges.
 /// Returns `(rolled, frozen)` mean-MSE curves.
 ///
-/// `warmup >= 1` is REQUIRED: the frozen ablation is the decode of the LAST OBSERVED
-/// step, and it is captured only inside the `t < warmup` branch — with `warmup == 0`
-/// the predict branch runs at `t == 0` with nothing captured.
+/// # Errors
+///
+/// Returns [`ModelError::InvalidInput`] for `warmup == 0`: the frozen ablation is the decode of
+/// the LAST OBSERVED step, captured only inside the `t < warmup` branch, so with no warmup step
+/// there is nothing to hold (`[world_model] warmup` is schema-declared `0..=100`). Returns
+/// [`ModelError::Shape`] when `observations` or `actions` disagree with `config` or with each
+/// other, or `warmup + horizon` exceeds the sequence length, and
+/// [`ModelError::TensorReadback`] when a curve value cannot be read back.
 ///
 /// Uses the module's `h_0 = 0` start-state convention, i.e. the SAME recursion
 /// [`run_sequence`] trains: the diagnostic must measure the model at the states the loss
@@ -831,15 +1070,22 @@ pub fn model_horizon_error(
     warmup: usize,
     horizon: usize,
     device: &Device,
-) -> (Vec<f32>, Vec<f32>) {
-    // Enforced, not assumed: with `warmup == 0` the capture below never runs and the first predict
-    // step would die on `frozen_pred`'s `expect` — a confusing failure for a legal-looking config
-    // (`[world_model] warmup` is schema-declared `0..=100`).
-    assert!(
-        warmup >= 1,
-        "model_horizon_error needs warmup >= 1 (the frozen ablation holds the last OBSERVED step)"
-    );
-    let [batch, _, _] = observations.dims();
+) -> Result<(Vec<f32>, Vec<f32>), ModelError> {
+    if warmup == 0 {
+        return Err(ModelError::InvalidInput(
+            "model horizon warmup must be nonzero",
+        ));
+    }
+    let [batch, seq_len] = check_sequence_shapes(config, observations, actions, None, None)?;
+    let dims = observations.dims();
+    let steps = warmup
+        .checked_add(horizon)
+        .filter(|steps| *steps <= seq_len)
+        .ok_or_else(|| ModelError::Shape {
+            field: "observations",
+            expected: vec![batch, warmup.saturating_add(horizon), dims[2]],
+            actual: dims.to_vec(),
+        })?;
 
     let mut h = Tensor::<2>::zeros([batch, config.hidden], device);
 
@@ -848,7 +1094,6 @@ pub fn model_horizon_error(
     // The model's reconstruction of the last observed state, held constant.
     let mut frozen_pred: Option<Tensor<2>> = None;
 
-    let steps = warmup + horizon;
     for t in 0..steps {
         let z = if t < warmup {
             // observe: posterior latent (soft/expected)
@@ -880,17 +1125,12 @@ pub fn model_horizon_error(
                 .decoder
                 .forward(Tensor::cat(vec![h.clone(), z.clone()], 1));
             let obs_t = slice_step(observations, t, config.obs_dim);
-            rolled[t - warmup] = mse(obs_hat, obs_t.clone())
-                .into_data()
-                .try_to_vec::<f32>()
-                .expect("mse export")[0];
+            rolled[t - warmup] = scalar(mse(obs_hat, obs_t.clone()), "model horizon error")?;
+            // `warmup >= 1` is checked above, so step `warmup - 1` captured the prediction.
             let frozen_hat = frozen_pred
                 .clone()
                 .expect("frozen prediction captured during warmup");
-            frozen[t - warmup] = mse(frozen_hat, obs_t)
-                .into_data()
-                .try_to_vec::<f32>()
-                .expect("mse export")[0];
+            frozen[t - warmup] = scalar(mse(frozen_hat, obs_t), "model horizon error")?;
             z
         };
 
@@ -903,13 +1143,47 @@ pub fn model_horizon_error(
             h = model.gru.step(gru_in, h);
         }
     }
-    (rolled, frozen)
+    Ok((rolled, frozen))
 }
 
 #[cfg(all(test, feature = "flex"))]
 mod mean_field_score_tests {
     use super::*;
     use burn::tensor::{TensorData, activation::softmax};
+
+    #[test]
+    fn reconstruction_kl_rejects_zero_valid_rows_before_dividing() {
+        let device = Device::flex();
+        let config = DynamicsConfig {
+            hidden: 4,
+            groups: 1,
+            classes: 2,
+            feature: 4,
+            ..Default::default()
+        };
+        let model = Dynamics::new(&config, &device).unwrap();
+        let observations = Tensor::<3>::zeros([1, 2, config.obs_dim], &device);
+        let actions = Tensor::<3>::zeros([1, 2, config.n_actions], &device);
+        let mask = Tensor::<2>::zeros([1, 2], &device);
+        let result = reconstruction_kl(
+            &model,
+            &config,
+            &observations,
+            &actions,
+            &mask,
+            &mask,
+            None,
+            super::super::noise::Noise::Compat,
+            0,
+            &device,
+        );
+        assert_eq!(
+            result.err(),
+            Some(ModelError::InvalidInput(
+                "batch has no valid observation rows"
+            ))
+        );
+    }
 
     fn bits<const D: usize>(tensor: Tensor<D>) -> Vec<u32> {
         tensor
@@ -933,17 +1207,18 @@ mod mean_field_score_tests {
             ..Default::default()
         };
         device.seed(0xfeed_0123);
-        let model = Dynamics::new(&config, &device);
+        let model = Dynamics::new(&config, &device).unwrap();
         let mut hidden = Tensor::<2>::zeros([2, config.hidden], &device);
         for step in 0..3 {
             // This is the exact helper used by meanfield_fit's weighted scorer.
-            let (latent, observation) = mean_field_score_step(&model, &config, hidden.clone());
+            let (latent, observation) =
+                mean_field_score_step(&model, &config, hidden.clone()).unwrap();
             let logits =
                 model
                     .prior
                     .forward(hidden.clone())
                     .reshape([2, config.groups, config.classes]);
-            let reference_latent = softmax(logits, 2).reshape([2, config.latent_dim()]);
+            let reference_latent = softmax(logits, 2).reshape([2, config.latent_dim().unwrap()]);
             let reference_observation = model.decoder.forward(Tensor::cat(
                 vec![hidden.clone(), reference_latent.clone()],
                 1,
@@ -957,4 +1232,344 @@ mod mean_field_score_tests {
             }
         }
     }
+}
+
+/// Fixed-input regression oracle for the legacy sequence losses. Each case feeds seeded `StdRng`
+/// draws through the injected uniform closure and pins the exact draws consumed, the loss bits and,
+/// with `training`, a digest of every parameter and input gradient. The expected reports were
+/// recorded from the host-sampling, two-pass implementation before the device-sampling and
+/// trimmed-core changes; a changed report is a behaviour change, never a tolerance question.
+#[cfg(all(test, feature = "flex"))]
+mod legacy_sampling_oracle {
+    use super::*;
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
+    use std::fmt::Write as _;
+
+    pub(super) fn fnv(hash: &mut u64, word: u32) {
+        for byte in word.to_le_bytes() {
+            *hash ^= u64::from(byte);
+            *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+
+    pub(super) fn bits<const D: usize>(tensor: Tensor<D>) -> Vec<u32> {
+        tensor
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect()
+    }
+
+    /// Recording uniform source over a seeded `StdRng`, so the oracle sees every draw.
+    pub(super) struct Recorder {
+        rng: StdRng,
+        pub(super) draws: Vec<u32>,
+    }
+
+    impl Recorder {
+        pub(super) fn new(seed: u64) -> Self {
+            Self {
+                rng: StdRng::seed_from_u64(seed),
+                draws: Vec::new(),
+            }
+        }
+
+        pub(super) fn uniform(&mut self) -> f32 {
+            let value = self.rng.random::<f32>();
+            self.draws.push(value.to_bits());
+            value
+        }
+
+        pub(super) fn summary(&self) -> String {
+            let mut hash = 0xcbf2_9ce4_8422_2325;
+            for &draw in &self.draws {
+                fnv(&mut hash, draw);
+            }
+            format!("draws={} digest={hash:016x}", self.draws.len())
+        }
+    }
+
+    pub(super) struct Case {
+        pub(super) name: &'static str,
+        pub(super) config: DynamicsConfig,
+        pub(super) batch: usize,
+        pub(super) steps: usize,
+        pub(super) mask: Vec<f32>,
+        pub(super) features: bool,
+        pub(super) warmup: usize,
+        pub(super) seed: u64,
+    }
+
+    fn config(groups: usize, classes: usize, unimix: f32, reward_bins: usize) -> DynamicsConfig {
+        DynamicsConfig {
+            hidden: 6,
+            groups,
+            classes,
+            feature: 5,
+            obs_dim: 4,
+            n_actions: 2,
+            unimix,
+            reward_bins,
+            reward_symlog_range: 3.0,
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn cases() -> Vec<Case> {
+        vec![
+            Case {
+                name: "t1",
+                config: config(2, 3, 0.0, 0),
+                batch: 2,
+                steps: 1,
+                mask: vec![1.0, 1.0],
+                features: false,
+                warmup: 1,
+                seed: 11,
+            },
+            Case {
+                name: "t2-overshoot",
+                // Zero free bits keep the KL term sensitive to the drawn latents.
+                config: DynamicsConfig {
+                    free_bits: 0.0,
+                    ..config(2, 3, 0.0, 0)
+                },
+                batch: 2,
+                steps: 2,
+                mask: vec![1.0; 4],
+                features: false,
+                warmup: 1,
+                seed: 12,
+            },
+            Case {
+                name: "t2-masked-tail-unimix",
+                config: config(2, 3, 0.1, 0),
+                batch: 2,
+                steps: 2,
+                mask: vec![1.0, 1.0, 1.0, 0.0],
+                features: false,
+                warmup: 2,
+                seed: 13,
+            },
+            Case {
+                name: "t2-features-twohot",
+                // Zero free bits keep the KL term sensitive to the drawn latents.
+                config: DynamicsConfig {
+                    free_bits: 0.0,
+                    ..config(3, 4, 0.25, 5)
+                },
+                batch: 2,
+                steps: 2,
+                mask: vec![1.0, 1.0, 1.0, 0.0],
+                features: true,
+                warmup: 2,
+                seed: 14,
+            },
+            Case {
+                name: "t3-singleton-classes",
+                config: config(2, 1, 0.0, 0),
+                batch: 1,
+                steps: 3,
+                mask: vec![1.0; 3],
+                features: false,
+                warmup: 1,
+                seed: 15,
+            },
+        ]
+    }
+
+    /// Deterministic, distinct input values in roughly `[-1, 1]`.
+    pub(super) fn ramp(len: usize, offset: f32) -> Vec<f32> {
+        (0..len)
+            .map(|index| (index as f32 * 0.37 + offset).sin() * 0.9)
+            .collect()
+    }
+
+    pub(super) struct Inputs {
+        pub(super) observations: Tensor<3>,
+        pub(super) actions: Tensor<3>,
+        pub(super) rewards: Tensor<3>,
+        pub(super) continues: Tensor<3>,
+        pub(super) mask: Tensor<2>,
+        pub(super) features: Option<Tensor<3>>,
+    }
+
+    pub(super) fn inputs(case: &Case, device: &Device, track: bool) -> Inputs {
+        let (b, t, c) = (case.batch, case.steps, &case.config);
+        let tensor = |values: Vec<f32>, shape: [usize; 3]| {
+            Tensor::<3>::from_data(TensorData::new(values, shape), device)
+        };
+        let mut actions = vec![0.0; b * t * c.n_actions];
+        for row in 0..b * t {
+            actions[row * c.n_actions + row % c.n_actions] = 1.0;
+        }
+        let continues = (0..b * t)
+            .map(|row| if row == b * t - 1 { 0.0 } else { 1.0 })
+            .collect();
+        let observations = tensor(ramp(b * t * c.obs_dim, 0.1), [b, t, c.obs_dim]);
+        let features = case
+            .features
+            .then(|| tensor(ramp(b * t * c.feature, 0.7), [b, t, c.feature]));
+        Inputs {
+            observations: if track {
+                observations.require_grad()
+            } else {
+                observations
+            },
+            actions: tensor(actions, [b, t, c.n_actions]),
+            rewards: tensor(ramp(b * t, 1.3), [b, t, 1]),
+            continues: tensor(continues, [b, t, 1]),
+            mask: Tensor::from_data(TensorData::new(case.mask.clone(), [b, t]), device),
+            features: if track {
+                features.map(Tensor::require_grad)
+            } else {
+                features
+            },
+        }
+    }
+
+    pub(super) fn model(case: &Case, device: &Device) -> Dynamics {
+        Dynamics::new_keyed(
+            &case.config,
+            device,
+            super::super::noise::NoiseKey::new(0x5eed_0000 + case.seed),
+            super::super::noise::StreamId::new(3),
+        )
+        .unwrap()
+    }
+
+    fn run(case: &Case, model: &Dynamics, inputs: &Inputs, recorder: &mut Recorder) -> SeqLosses {
+        run_sequence_inner(
+            model,
+            &case.config,
+            &inputs.observations,
+            &inputs.actions,
+            &inputs.rewards,
+            &inputs.continues,
+            &inputs.mask,
+            inputs.features.as_ref(),
+            case.warmup,
+            || recorder.uniform(),
+            &model.devices()[0],
+        )
+        .unwrap()
+    }
+
+    pub(super) fn loss_line(losses: &SeqLosses) -> String {
+        let words = [
+            ("recon", &losses.recon),
+            ("reward", &losses.reward),
+            ("kl", &losses.kl),
+            ("open_loop", &losses.open_loop),
+            ("continue", &losses.continue_loss),
+        ];
+        let mut line = String::new();
+        for (name, value) in words {
+            write!(line, " {name}={:08x}", bits(value.clone())[0]).unwrap();
+        }
+        line
+    }
+
+    #[test]
+    fn legacy_sequence_losses_and_draws_match_the_recorded_oracle() {
+        let device = Device::flex();
+        let mut report = String::new();
+        for case in cases() {
+            let model = model(&case, &device);
+            let inputs = inputs(&case, &device, false);
+            let mut recorder = Recorder::new(case.seed);
+            let losses = run(&case, &model, &inputs, &mut recorder);
+            assert_eq!(
+                recorder.draws.len(),
+                case.steps * case.batch * case.config.groups,
+                "{}: one draw per batch row and group at every teacher-forced step",
+                case.name
+            );
+            writeln!(
+                report,
+                "{} {}{}",
+                case.name,
+                recorder.summary(),
+                loss_line(&losses)
+            )
+            .unwrap();
+        }
+        println!("{report}");
+        assert_eq!(report, EXPECTED_SEQUENCE);
+    }
+
+    #[cfg(feature = "training")]
+    #[test]
+    fn legacy_sequence_gradients_match_the_recorded_oracle() {
+        use burn::module::{ModuleVisitor, Param};
+
+        struct Digest<'a> {
+            grads: &'a burn::tensor::Gradients,
+            hash: u64,
+            params: usize,
+        }
+        impl ModuleVisitor for Digest<'_> {
+            fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+                self.params += 1;
+                match param.val().grad(self.grads) {
+                    Some(grad) => bits(grad)
+                        .into_iter()
+                        .for_each(|word| fnv(&mut self.hash, word)),
+                    None => fnv(&mut self.hash, u32::MAX),
+                }
+            }
+        }
+
+        let device = Device::flex().autodiff();
+        let mut report = String::new();
+        for case in cases() {
+            let model = model(&case, &device);
+            let inputs = inputs(&case, &device, true);
+            let mut recorder = Recorder::new(case.seed);
+            let losses = run(&case, &model, &inputs, &mut recorder);
+            let line = loss_line(&losses);
+            let total =
+                losses.recon + losses.reward + losses.kl + losses.open_loop + losses.continue_loss;
+            let grads = total.backward();
+            let mut digest = Digest {
+                grads: &grads,
+                hash: 0xcbf2_9ce4_8422_2325,
+                params: 0,
+            };
+            model.visit(&mut digest);
+            for input in std::iter::once(&inputs.observations).chain(inputs.features.as_ref()) {
+                let grad = input.grad(&grads).expect("input gradient");
+                bits(grad)
+                    .into_iter()
+                    .for_each(|word| fnv(&mut digest.hash, word));
+            }
+            writeln!(
+                report,
+                "{} {}{line} params={} grads={:016x}",
+                case.name,
+                recorder.summary(),
+                digest.params,
+                digest.hash
+            )
+            .unwrap();
+        }
+        println!("{report}");
+        assert_eq!(report, EXPECTED_GRADIENTS);
+    }
+
+    const EXPECTED_SEQUENCE: &str = "\
+t1 draws=4 digest=c246717a46338d66 recon=3e3010f2 reward=3e80b47a kl=3dccccce open_loop=00000000 continue=40daacc8\n\
+t2-overshoot draws=8 digest=cbae49a6c5b0132c recon=3ef22db1 reward=3f9a1150 kl=3d815d02 open_loop=3f1aa48e continue=404ba266\n\
+t2-masked-tail-unimix draws=8 digest=e7a8921ff7d5918e recon=3ef274bb reward=3f18ec51 kl=3dccccce open_loop=00000000 continue=3f6075f8\n\
+t2-features-twohot draws=12 digest=3ce86855cb9d76e5 recon=3eff57f8 reward=3fd90d1f kl=3d5cafea open_loop=00000000 continue=3f4e87bb\n\
+t3-singleton-classes draws=6 digest=72fe2ac00b4d3f5a recon=3eef5466 reward=3eb7ea77 kl=3dccccce open_loop=3f032522 continue=40400f70\n";
+    #[cfg(feature = "training")]
+    const EXPECTED_GRADIENTS: &str = "\
+t1 draws=4 digest=c246717a46338d66 recon=3e3010f2 reward=3e80b47a kl=3dccccce open_loop=00000000 continue=40daacc8 params=30 grads=32bfcaa13f9e1212\n\
+t2-overshoot draws=8 digest=cbae49a6c5b0132c recon=3ef22db1 reward=3f9a1150 kl=3d815d02 open_loop=3f1aa48e continue=404ba266 params=30 grads=75739b096397b3da\n\
+t2-masked-tail-unimix draws=8 digest=e7a8921ff7d5918e recon=3ef274bb reward=3f18ec51 kl=3dccccce open_loop=00000000 continue=3f6075f8 params=30 grads=92d67278b61f96ef\n\
+t2-features-twohot draws=12 digest=3ce86855cb9d76e5 recon=3eff57f8 reward=3fd90d1f kl=3d5cafe8 open_loop=00000000 continue=3f4e87bb params=30 grads=681781f1a428e48e\n\
+t3-singleton-classes draws=6 digest=72fe2ac00b4d3f5a recon=3eef5466 reward=3eb7ea77 kl=3dccccce open_loop=3f032522 continue=40400f70 params=30 grads=8d6478b5e5f0bf08\n";
 }

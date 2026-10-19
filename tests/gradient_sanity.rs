@@ -63,8 +63,12 @@ fn dynamics_mean_field_forecast_gradients_match_central_differences() {
         ..Default::default()
     }])
     .unwrap();
-    let model = config.build_model_with_init(&device, DynamicsInit::Keyed(NoiseKey::new(19)));
-    let carry = model.initial_carry(std::num::NonZeroUsize::new(1).unwrap());
+    let model = config
+        .build_model_with_init(&device, DynamicsInit::Keyed(NoiseKey::new(19)))
+        .unwrap();
+    let carry = model
+        .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+        .unwrap();
     // Larger coordinates keep several keyed encoder ReLUs away from their kink.
     let observation_values = [1.7, -3.1, 4.3];
     let action_values = [0.28, -0.36];

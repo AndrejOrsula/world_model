@@ -132,6 +132,8 @@ pub enum SnapshotError {
     BurnRecord(#[source] burn::store::RecordError),
     #[error("checkpoint store operation failed")]
     Store(#[source] burn_store::SafetensorsStoreError),
+    #[error(transparent)]
+    Config(#[from] ConfigError),
     #[error("backend device query failed: {reason}")]
     Backend { reason: String },
 }
@@ -140,6 +142,8 @@ pub enum SnapshotError {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum FitError {
+    #[error(transparent)]
+    Config(#[from] ConfigError),
     #[error(transparent)]
     Model(#[from] ModelError),
     #[error(transparent)]

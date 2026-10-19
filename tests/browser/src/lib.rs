@@ -67,7 +67,8 @@ async fn qualify_attached_gradients(device: &Device) -> (usize, usize) {
     }])
     .expect("small bounded dynamics model gradient config");
     let trainable_dynamics = dynamics_config
-        .build_model_with_init(&autodiff_device, DynamicsInit::Keyed(NoiseKey::new(11)));
+        .build_model_with_init(&autodiff_device, DynamicsInit::Keyed(NoiseKey::new(11)))
+        .expect("model construction");
     let dynamics_observation =
         tensor(vec![0.2, -0.1, 0.4, 0.3], [1, 4], &autodiff_device).require_grad();
     let dynamics_actions = tensor(
@@ -78,7 +79,9 @@ async fn qualify_attached_gradients(device: &Device) -> (usize, usize) {
     .require_grad();
     let posterior = trainable_dynamics
         .observe_mean_field(
-            &trainable_dynamics.initial_carry(NonZeroUsize::new(1).expect("one sample")),
+            &trainable_dynamics
+                .initial_carry(NonZeroUsize::new(1).expect("one sample"))
+                .expect("one-lane carry"),
             dynamics_observation.clone(),
         )
         .expect("dynamics model mean-field observation for gradient qualification");
@@ -133,12 +136,15 @@ async fn qualify_models(device: Device, backend: &str, adapter: Option<String>) 
         ..Default::default()
     }])
     .expect("small bounded dynamics model config");
-    let dynamics =
-        dynamics_config.build_model_with_init(&device, DynamicsInit::Keyed(NoiseKey::new(11)));
+    let dynamics = dynamics_config
+        .build_model_with_init(&device, DynamicsInit::Keyed(NoiseKey::new(11)))
+        .expect("model construction");
     let observations = vec![0.2, -0.1, 0.4, 0.3];
     let posterior = dynamics
         .observe(
-            &dynamics.initial_carry(NonZeroUsize::new(1).expect("one sample")),
+            &dynamics
+                .initial_carry(NonZeroUsize::new(1).expect("one sample"))
+                .expect("one-lane carry"),
             tensor(observations.clone(), [1, 4], &device),
             Noise::Keyed {
                 key: NoiseKey::new(17),
@@ -166,7 +172,9 @@ async fn qualify_models(device: Device, backend: &str, adapter: Option<String>) 
                 .expect("restore dynamics model checkpoint");
         let restored_posterior = restored
             .observe(
-                &restored.initial_carry(NonZeroUsize::new(1).expect("one sample")),
+                &restored
+                    .initial_carry(NonZeroUsize::new(1).expect("one sample"))
+                    .expect("one-lane carry"),
                 tensor(observations, [1, 4], &device),
                 Noise::Keyed {
                     key: NoiseKey::new(17),

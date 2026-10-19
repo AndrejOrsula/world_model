@@ -1,5 +1,12 @@
 //! Stable snapshot descriptors, payload containers, limits, and RNG cursor domains.
 
+/// Burn release this crate links, recorded as producer provenance in every snapshot.
+///
+/// Inference manifests record it as `producer.burn_version` and trainer manifests as
+/// `optimizer.burn_version`; the version 1 parsers accept no other value. Older producers are
+/// accepted only when a committed fixture reproduces their recorded single-threaded Flex outputs.
+pub const BURN_VERSION: &str = "0.22.0";
+
 const DEFAULT_MAX_WEIGHTS_BYTES: usize = 1024 * 1024 * 1024;
 const DEFAULT_MAX_OPTIMIZER_BYTES: usize = 3 * 1024 * 1024 * 1024;
 

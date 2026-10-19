@@ -421,60 +421,86 @@ impl ResolvedConfig {
         &self.action_schema
     }
 
-    /// Canonical JSON of the model-semantic fields only (topology, schemas, sampling
-    /// semantics and output meaning), excluding training-recipe coefficients.
-    pub(crate) fn semantic_identity_json(&self) -> String {
+    /// The model-semantic fields (topology, schemas, sampling semantics and output meaning) that
+    /// the carry and manifest identities encode.
+    pub(crate) fn semantic_fields(&self) -> super::identity::SemanticFields<'_> {
         let c = &self.raw;
-        let pixel = match c.pixel {
-            Some((channels, height, width)) => {
-                format!("[{channels},{height},{width}]")
-            }
-            None => "null".to_owned(),
-        };
-        let reward = if c.reward_bins >= 2 {
-            format!(
-                "categorical:{}:{:08x}",
-                c.reward_bins,
-                c.reward_symlog_range.to_bits()
-            )
-        } else {
-            "scalar".to_owned()
-        };
-        format!(
-            "{{\"hidden\":{},\"groups\":{},\"classes\":{},\"feature\":{},\"obs_dim\":{},\"n_actions\":{},\"action_schema\":\"{}\",\"pixel\":{},\"unimix\":{},\"reward\":\"{}\"}}",
-            c.hidden,
-            c.groups,
-            c.classes,
-            c.feature,
-            c.obs_dim,
-            c.n_actions,
-            self.action_schema.semantic_identity_material(),
-            pixel,
-            c.unimix,
-            reward,
-        )
-    }
-
-    pub(crate) fn semantic_digest(&self) -> u128 {
-        // Stable non-cryptographic fingerprint over the resolved model-semantic fields.
-        // Training-recipe coefficients (free bits, KL balance and scale) are excluded:
-        // they change the objective, not what the weights mean.
-        // Two independent FNV-1a lanes make accidental collisions unlikely while
-        // keeping the default inference build free of checkpoint dependencies.
-        let identity = self.semantic_identity_json();
-        let mut a = 0xcbf2_9ce4_8422_2325u64;
-        let mut b = 0x8422_2325_cbf2_9ce4u64;
-        for byte in identity.bytes() {
-            a = (a ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
-            b = (b ^ u64::from(byte.rotate_left(1))).wrapping_mul(0x0000_0100_0000_01b3);
+        super::identity::SemanticFields {
+            hidden: c.hidden,
+            groups: c.groups,
+            classes: c.classes,
+            feature: c.feature,
+            obs_dim: c.obs_dim,
+            n_actions: c.n_actions,
+            action_schema: &self.action_schema,
+            pixel: c.pixel,
+            unimix: c.unimix,
+            reward_bins: c.reward_bins,
+            reward_symlog_range: c.reward_symlog_range,
         }
-        (u128::from(a) << 64) | u128::from(b)
     }
+}
+
+/// Configurations whose v1 carry and manifest identities are pinned as goldens: the defaults, and
+/// one that sets every model-semantic field away from them.
+#[cfg(test)]
+pub(crate) fn identity_fixtures() -> Vec<(&'static str, ResolvedConfig)> {
+    use crate::config::Field::Set;
+    vec![
+        ("defaults", ConfigInput::resolve_layers(&[]).unwrap()),
+        (
+            "pixel-continuous-twohot",
+            ConfigInput::resolve_layers(&[ConfigInput {
+                hidden: Set(6),
+                groups: Set(3),
+                classes: Set(4),
+                feature: Set(5),
+                obs_dim: Set(4),
+                n_actions: Set(2),
+                pixel: Set(Some((1, 2, 2))),
+                unimix: Set(0.05),
+                reward_bins: Set(5),
+                reward_symlog_range: Set(3.0),
+                action_schema: Set(ActionSchema::Continuous {
+                    lower_bounds: vec![-1.0, 0.5],
+                    upper_bounds: vec![1.0, 2.0],
+                    units: vec!["m/s".into(), "\u{3bc}s".into()],
+                    preprocessing: "scale:2".into(),
+                }),
+            }])
+            .unwrap(),
+        ),
+    ]
 }
 
 #[cfg(test)]
 mod clear_tests {
     use super::*;
+
+    #[test]
+    fn carry_identity_v1_matches_the_recorded_goldens() {
+        let report = identity_fixtures()
+            .into_iter()
+            .map(|(name, config)| {
+                let fields = config.semantic_fields();
+                format!(
+                    "{name} {} {:032x}\n",
+                    fields.carry_json_v1(),
+                    fields.carry_digest_v1()
+                )
+            })
+            .collect::<String>();
+        println!("{report}");
+        assert_eq!(
+            report,
+            concat!(
+                r#"defaults {"hidden":128,"groups":8,"classes":8,"feature":128,"obs_dim":4,"n_actions":2,"action_schema":"continuous:v1:2:ff7fffff:7f7fffff:ff7fffff:7f7fffff:756e69746c657373:756e69746c657373:6964656e74697479","pixel":null,"unimix":0,"reward":"scalar"} 3e5b6d925d68a70415a8063b3b5b7bce"#,
+                "\n",
+                r#"pixel-continuous-twohot {"hidden":6,"groups":3,"classes":4,"feature":5,"obs_dim":4,"n_actions":2,"action_schema":"continuous:v1:2:bf800000:3f800000:3f000000:40000000:6d2f73:cebc73:7363616c653a32","pixel":[1,2,2],"unimix":0.05,"reward":"categorical:5:40400000"} c386e9c04db7571a48b599875f0c48a2"#,
+                "\n",
+            )
+        );
+    }
 
     #[test]
     fn config_rejects_derived_width_and_parameter_size_overflow_before_build() {

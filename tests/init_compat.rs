@@ -37,9 +37,9 @@ fn compat_init_is_bit_identical_to_the_existing_build_model_path() {
     .unwrap();
 
     device.seed(0x91);
-    let compat = config.build_model_with_init(&device, Init::Compat);
+    let compat = config.build_model_with_init(&device, Init::Compat).unwrap();
     let compat_values = values(&compat);
     device.seed(0x91);
-    let previous = config.build_model(&device);
+    let previous = config.build_model(&device).unwrap();
     assert_eq!(compat_values, values(&previous));
 }

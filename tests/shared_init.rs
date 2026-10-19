@@ -14,5 +14,7 @@ fn one_shared_init_value_builds_a_model() {
     let device = Device::flex();
 
     let dynamics_config = dynamics::ConfigInput::resolve_layers(&[]).unwrap();
-    let _model = dynamics_config.build_model_with_init(&device, init);
+    let _model = dynamics_config
+        .build_model_with_init(&device, init)
+        .unwrap();
 }

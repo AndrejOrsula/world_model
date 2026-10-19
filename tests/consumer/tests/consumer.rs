@@ -86,7 +86,7 @@ fn external_dynamics_custom_encoder_and_model_share_one_update() {
     let resolved = DynamicsConfigInput::resolve_layers(&[config]).unwrap();
     let composition = DynamicsComposition {
         encoder: CustomEncoder::new(&device),
-        model: resolved.build_model(&device),
+        model: resolved.build_model(&device).unwrap(),
     };
     let mut ids = ParamIds(BTreeSet::new(), true);
     composition.visit(&mut ids);
@@ -156,7 +156,8 @@ fn external_dynamics_fitter_uses_validated_batch_and_rejects_stale_state() {
     let batch = transition_batch();
     let carry = fitter
         .model()
-        .initial_carry(std::num::NonZeroUsize::new(1).unwrap());
+        .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+        .unwrap();
     let outcome = fitter
         .step(
             &batch,

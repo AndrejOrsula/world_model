@@ -14,7 +14,7 @@ use crate::{
     data::{ValidatedBatch, ValidatedTransitionBatch},
     dynamics::config::ResolvedConfig,
     dynamics::{
-        compat::Dynamics,
+        compat::{Dynamics, DynamicsConfig},
         losses::{DynamicsLosses, Objective},
         noise::Noise,
     },
@@ -77,12 +77,20 @@ pub(super) struct ModelShape {
 }
 
 impl Model {
-    pub(crate) fn build(config: &ResolvedConfig, device: &Device) -> Self {
-        assert_f32_device(device);
+    pub(crate) fn build(
+        config: &ResolvedConfig,
+        device: &Device,
+    ) -> Result<Self, crate::error::ConfigError> {
+        check_f32_device(device)?;
         let raw = config.model_config();
-        let legacy = Dynamics::new(&raw, device);
+        let legacy = Dynamics::new(&raw, device)?;
+        Ok(Self::from_resolved(legacy, config, &raw))
+    }
+
+    fn from_resolved(inner: Dynamics, config: &ResolvedConfig, raw: &DynamicsConfig) -> Self {
+        let identity = config.semantic_fields();
         Self::from_inner(
-            legacy,
+            inner,
             ModelShape {
                 hidden: raw.hidden,
                 obs: raw.obs_dim,
@@ -91,8 +99,8 @@ impl Model {
                 classes: raw.classes,
                 unimix: raw.unimix,
                 resolved: config.clone(),
-                _config_identity: config.semantic_identity_json(),
-                config_digest: config.semantic_digest(),
+                _config_identity: identity.carry_json_v1(),
+                config_digest: identity.carry_digest_v1(),
             },
         )
     }
@@ -127,7 +135,7 @@ impl Model {
             &weights,
             crate::dynamics::snapshot::ProducerInput {
                 package_version: env!("CARGO_PKG_VERSION").into(),
-                burn_version: "0.22.0".into(),
+                burn_version: crate::snapshot::BURN_VERSION.into(),
                 features: [
                     (true, "burn/std"),
                     (cfg!(feature = "flex"), "flex"),
@@ -210,11 +218,11 @@ impl Model {
             checkpoint.weights(),
             limits,
         )?;
-        let mut model = Self::build(config, device);
+        let mut model = Self::build(config, device)?;
         if crate::dynamics::snapshot::config_v1(config) != dto.architecture.resolved_config
             || crate::dynamics::snapshot::semantic_identity(&crate::dynamics::snapshot::config_v1(
                 config,
-            ))? != dto.architecture.semantic_identity
+            )) != dto.architecture.semantic_identity
             || dto.observation.dim != config.obs_dim()
             || dto.action.dim != config.action_dim()
         {
@@ -238,18 +246,22 @@ impl Model {
         }
         Ok(model)
     }
-    pub fn initial_carry(&self, batch: std::num::NonZeroUsize) -> Carry {
-        let bytes = batch
-            .get()
-            .checked_mul(self.shape.hidden)
-            .and_then(|elements| elements.checked_mul(std::mem::size_of::<f32>()))
-            .filter(|bytes| *bytes <= isize::MAX as usize)
-            .expect("carry state size exceeds addressable memory");
-        self.initial_carry_with_limit(batch, bytes)
-            .expect("the addressability-sized carry limit must admit its state")
+    /// Allocate an initial carry for `batch` lanes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError::InvalidInput`] when the state tensor size is not addressable.
+    pub fn initial_carry(&self, batch: std::num::NonZeroUsize) -> Result<Carry, ModelError> {
+        self.initial_carry_with_limit(batch, isize::MAX as usize)
     }
 
     /// Allocate an initial carry only when its state tensor fits the caller's byte budget.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError::InvalidInput`] when `max_state_bytes` is zero or the state tensor
+    /// size is not addressable, and [`ModelError::Limit`] when the state needs more than
+    /// `max_state_bytes`; nothing is allocated then.
     pub fn initial_carry_with_limit(
         &self,
         batch: std::num::NonZeroUsize,
@@ -354,7 +366,7 @@ impl Model {
             super::noise::NoisePurpose::Observe,
             &device,
         );
-        let z = sample_categorical(probs, draws)
+        let z = crate::distributions::sample_categorical(probs, draws)
             .reshape([batch, self.shape.groups * self.shape.classes]);
         Ok(Posterior::new(
             carry.h.clone(),
@@ -529,6 +541,7 @@ impl Model {
         objective: &Objective,
         noise: Noise,
     ) -> Result<DynamicsLosses, ModelError> {
+        use super::noise::UniformSource as _;
         let n = batch.batch_size();
         let t = batch.steps();
         self.check_batch_dimensions(batch)?;
@@ -543,38 +556,28 @@ impl Model {
             burn::tensor::TensorData::new(batch.actions().to_vec(), [n, t, self.shape.actions]),
             &device,
         );
-        let rewards = Tensor::from_data(
-            burn::tensor::TensorData::new(batch.rewards().to_vec(), [n, t, 1]),
-            &device,
-        );
-        let continues = Tensor::from_data(
-            burn::tensor::TensorData::new(batch.continues().to_vec(), [n, t, 1]),
-            &device,
-        );
         let mask = Tensor::from_data(
             burn::tensor::TensorData::new(batch.mask().to_vec(), [n, t]),
             &device,
         );
+        // The validated mask is binary, so this count is exact; it equals the device sum the
+        // two-pass route read back for up to 2^24 valid rows, where both are exact.
+        let valid = (batch.mask().iter().filter(|value| **value == 1.0).count() as f32).max(1.0);
         // Compat keeps Oniro's Rand conversion; Keyed uses the crate's 23-bit transform.
         let mut source = super::noise::sequence_rng(noise);
         let config = self.shape.resolved.legacy(objective);
-        let sequence = super::compat::run_sequence_with_features_source(
+        let (reconstruction, kl) = super::compat::sequence_reconstruction_kl(
             self.inner(),
             &config,
             &observations,
             &actions,
-            &rewards,
-            &continues,
             &mask,
-            Some(&features),
-            t,
-            &mut source,
+            &features,
+            valid,
+            || source.uniform_f32(),
             &device,
-        );
-        Ok(DynamicsLosses {
-            reconstruction: sequence.recon,
-            kl: sequence.kl,
-        })
+        )?;
+        Ok(DynamicsLosses { reconstruction, kl })
     }
 
     /// Compute the v1 reconstruction+KL objective over successor-aligned data.
@@ -860,63 +863,47 @@ impl Model {
     }
 }
 
-pub(super) fn sample_categorical(probs: Tensor<3>, draws: Tensor<1>) -> Tensor<3> {
-    let [batch, groups, classes] = probs.dims();
-    if classes == 1 {
-        // Burn's one_hot requires at least two classes. A singleton categorical
-        // is deterministic; keep the zero-gradient hard value here so callers
-        // can add their own straight-through surrogate when appropriate.
-        return probs.mul_scalar(0.0).add_scalar(1.0);
-    }
-    probs
-        .cumsum(2)
-        .lower_equal(draws.reshape([batch, groups, 1]))
-        .int()
-        .sum_dim(2)
-        .clamp_max((classes - 1) as i32)
-        .reshape([batch * groups])
-        .one_hot::<2>(classes)
-        .float()
-        .reshape([batch, groups, classes])
-}
-
 impl ResolvedConfig {
-    pub fn build_model(&self, device: &Device) -> Model {
+    /// Build a model with the backend's seeded compatibility initializers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::Invalid`](crate::error::ConfigError::Invalid) when `device` is not
+    /// configured for `f32` floats, the only precision dynamics model v1 supports.
+    pub fn build_model(&self, device: &Device) -> Result<Model, crate::error::ConfigError> {
         Model::build(self, device)
     }
 
-    pub fn build_model_with_init(&self, device: &Device, init: Init) -> Model {
-        assert_f32_device(device);
+    /// Build a model with the selected initializer.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::build_model`].
+    pub fn build_model_with_init(
+        &self,
+        device: &Device,
+        init: Init,
+    ) -> Result<Model, crate::error::ConfigError> {
         let Init::Keyed(key) = init else {
             return self.build_model(device);
         };
+        check_f32_device(device)?;
         let raw = self.model_config();
         let inner =
-            Dynamics::new_keyed(&raw, device, key, super::noise::StreamId::new(0x494e_4954));
-        Model::from_inner(
-            inner,
-            ModelShape {
-                hidden: raw.hidden,
-                obs: raw.obs_dim,
-                actions: raw.n_actions,
-                groups: raw.groups,
-                classes: raw.classes,
-                unimix: raw.unimix,
-                resolved: self.clone(),
-                _config_identity: self.semantic_identity_json(),
-                config_digest: self.semantic_digest(),
-            },
-        )
+            Dynamics::new_keyed(&raw, device, key, super::noise::StreamId::new(0x494e_4954))?;
+        Ok(Model::from_resolved(inner, self, &raw))
     }
 }
 
-fn assert_f32_device(device: &Device) {
+fn check_f32_device(device: &Device) -> Result<(), crate::error::ConfigError> {
     let dtype: burn::tensor::DType = device.settings().float_dtype.into();
-    assert_eq!(
-        dtype,
-        burn::tensor::DType::F32,
-        "dynamics model v1 requires an f32 device configuration"
-    );
+    if dtype != burn::tensor::DType::F32 {
+        return Err(crate::error::ConfigError::Invalid {
+            field: "device float dtype",
+            reason: "must be f32",
+        });
+    }
+    Ok(())
 }
 
 fn zero_invalid_rows(values: &[f32], valid: &[bool], width: usize) -> Vec<f32> {
@@ -961,8 +948,10 @@ mod tests {
         let device = Device::flex();
         let config = ConfigInput::resolve_layers(&[]).unwrap();
         device.seed(0x53);
-        let model = config.build_model(&device);
-        let carry = model.initial_carry(std::num::NonZeroUsize::new(1).unwrap());
+        let model = config.build_model(&device).unwrap();
+        let carry = model
+            .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+            .unwrap();
         let obs = Tensor::from_data(TensorData::new(vec![0.1, -0.2, 0.3, 0.4], [1, 4]), &device);
         let encoded = model.encode(obs.clone()).unwrap();
         let a = model
@@ -1015,8 +1004,10 @@ mod tests {
     fn feature_seams_return_typed_shape_and_device_errors() {
         let device = Device::flex();
         let config = ConfigInput::resolve_layers(&[]).unwrap();
-        let model = config.build_model(&device);
-        let carry = model.initial_carry(std::num::NonZeroUsize::new(1).unwrap());
+        let model = config.build_model(&device).unwrap();
+        let carry = model
+            .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+            .unwrap();
         let wrong_width = Tensor::zeros([1, config.feature_dim() - 1], &device);
         assert!(matches!(
             model.observe_features(&carry, wrong_width, Noise::Compat),
@@ -1041,7 +1032,7 @@ mod tests {
         use crate::data::{TransitionBatchInput, ValidatedBatch};
         let device = Device::flex();
         let config = ConfigInput::resolve_layers(&[]).unwrap();
-        let model = config.build_model(&device);
+        let model = config.build_model(&device).unwrap();
         assert!(matches!(
             model.encode(Tensor::zeros([1, config.obs_dim() - 1], &device)),
             Err(ModelError::Shape {
@@ -1097,7 +1088,7 @@ mod tests {
             ..Default::default()
         }])
         .unwrap();
-        let model = config.build_model(&device);
+        let model = config.build_model(&device).unwrap();
         let batch = ValidatedBatch::try_from(TransitionBatchInput::new(
             BatchShape::new(3, 4, 4, 2),
             (0..48).map(|i| i as f32 / 20.0).collect(),
@@ -1126,7 +1117,7 @@ mod tests {
 
         let device = Device::flex();
         let config = ConfigInput::resolve_layers(&[]).unwrap();
-        let model = config.build_model(&device);
+        let model = config.build_model(&device).unwrap();
         let batch = ValidatedBatch::try_from(TransitionBatchInput::new(
             BatchShape::new(2, 3, config.obs_dim(), config.action_dim()),
             vec![0.0; 2 * 3 * config.obs_dim()],
@@ -1222,8 +1213,10 @@ mod tests {
     fn every_public_action_and_observation_family_checks_context() {
         let device = Device::flex();
         let config = ConfigInput::resolve_layers(&[]).unwrap();
-        let model = config.build_model(&device);
-        let carry = model.initial_carry(std::num::NonZeroUsize::new(1).unwrap());
+        let model = config.build_model(&device).unwrap();
+        let carry = model
+            .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+            .unwrap();
         let posterior = model
             .observe(
                 &carry,
@@ -1271,8 +1264,10 @@ mod tests {
             ..Default::default()
         }])
         .unwrap();
-        let model = config.build_model(&device);
-        let carry = model.initial_carry(std::num::NonZeroUsize::new(2).unwrap());
+        let model = config.build_model(&device).unwrap();
+        let carry = model
+            .initial_carry(std::num::NonZeroUsize::new(2).unwrap())
+            .unwrap();
         let posterior = model
             .observe(
                 &carry,
@@ -1344,13 +1339,19 @@ mod tests {
         }])
         .unwrap();
         let key = super::super::noise::NoiseKey::new(101);
-        let first = config.build_model_with_init(&device, Init::Keyed(key));
+        let first = config
+            .build_model_with_init(&device, Init::Keyed(key))
+            .unwrap();
         let _unrelated = Tensor::<1>::random([37], burn::tensor::Distribution::Default, &device);
-        let same = config.build_model_with_init(&device, Init::Keyed(key));
-        let other = config.build_model_with_init(
-            &device,
-            Init::Keyed(super::super::noise::NoiseKey::new(102)),
-        );
+        let same = config
+            .build_model_with_init(&device, Init::Keyed(key))
+            .unwrap();
+        let other = config
+            .build_model_with_init(
+                &device,
+                Init::Keyed(super::super::noise::NoiseKey::new(102)),
+            )
+            .unwrap();
         let first_values = values(&first);
         assert_eq!(first_values.tensors, values(&same).tensors);
         assert_ne!(first_values.tensors, values(&other).tensors);
@@ -1369,7 +1370,9 @@ mod tests {
             ..Default::default()
         }])
         .unwrap();
-        let pixel_model = pixel_config.build_model_with_init(&device, Init::Keyed(key));
+        let pixel_model = pixel_config
+            .build_model_with_init(&device, Init::Keyed(key))
+            .unwrap();
         let pixel_values = values(&pixel_model);
         assert!(!pixel_values.tensors.is_empty());
         for (parameter, bound) in pixel_values.tensors.iter().zip(&pixel_values.bounds) {
@@ -1386,10 +1389,12 @@ mod tests {
             ..Default::default()
         }])
         .unwrap();
-        let first = Model::build(&first_config, &device);
-        let mut second = Model::build(&second_config, &device);
+        let first = Model::build(&first_config, &device).unwrap();
+        let mut second = Model::build(&second_config, &device).unwrap();
         second.revision = first.revision;
-        let carry = first.initial_carry(std::num::NonZeroUsize::new(1).unwrap());
+        let carry = first
+            .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+            .unwrap();
         let observation = Tensor::from_data(TensorData::new(vec![0.0; 4], [1, 4]), &device);
         assert!(matches!(
             second.observe(
@@ -1434,8 +1439,10 @@ mod tests {
     fn posterior_checks_autodiff_context_separately_from_device_equality() {
         let device = Device::flex().autodiff();
         let config = ConfigInput::resolve_layers(&[]).unwrap();
-        let model = Model::build(&config, &device);
-        let carry = model.initial_carry(std::num::NonZeroUsize::new(1).unwrap());
+        let model = Model::build(&config, &device).unwrap();
+        let carry = model
+            .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+            .unwrap();
         let observation = Tensor::from_data(TensorData::new(vec![0.0; 4], [1, 4]), &device);
         let mut posterior = model
             .observe(&carry, observation, super::super::noise::Noise::Compat)
@@ -1452,8 +1459,10 @@ mod tests {
     fn keyed_sampling_tracks_recurrent_time() {
         let device = Device::flex();
         let config = ConfigInput::resolve_layers(&[]).unwrap();
-        let model = Model::build(&config, &device);
-        let carry = model.initial_carry(std::num::NonZeroUsize::new(1).unwrap());
+        let model = Model::build(&config, &device).unwrap();
+        let carry = model
+            .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+            .unwrap();
         let noise = super::super::noise::Noise::Keyed {
             key: super::super::noise::NoiseKey::new(9),
             stream: super::super::noise::StreamId::new(2),
@@ -1473,9 +1482,11 @@ mod tests {
         let device = Device::flex();
         let config = ConfigInput::resolve_layers(&[]).unwrap();
         device.seed(411);
-        let mut model = Model::build(&config, &device);
+        let mut model = Model::build(&config, &device).unwrap();
         let twin = model.clone();
-        let carry = model.initial_carry(std::num::NonZeroUsize::new(1).unwrap());
+        let carry = model
+            .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+            .unwrap();
         let observation =
             || Tensor::from_data(TensorData::new(vec![0.2, -0.1, 0.3, 0.7], [1, 4]), &device);
         let noise = Noise::Keyed {
@@ -1499,8 +1510,10 @@ mod tests {
     fn compatibility_observe_and_sampled_forecast_remain_callable() {
         let device = Device::flex();
         let config = ConfigInput::resolve_layers(&[]).unwrap();
-        let model = Model::build(&config, &device);
-        let carry = model.initial_carry(std::num::NonZeroUsize::new(1).unwrap());
+        let model = Model::build(&config, &device).unwrap();
+        let carry = model
+            .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+            .unwrap();
         let posterior = model
             .observe(
                 &carry,
@@ -1521,6 +1534,7 @@ mod tests {
 
     #[test]
     fn public_losses_match_compat_sequence_with_resolved_objective_bits() {
+        use super::super::noise::UniformSource;
         use crate::data::TransitionBatchInput;
         use burn::tensor::TensorData;
 
@@ -1533,7 +1547,7 @@ mod tests {
             ..Default::default()
         }])
         .unwrap();
-        let model = Model::build(&config, &device);
+        let model = Model::build(&config, &device).unwrap();
         let batch = config
             .validate_batch(TransitionBatchInput::new(
                 BatchShape::new(1, 2, 4, 2),
@@ -1571,7 +1585,7 @@ mod tests {
         let mask = Tensor::from_data(TensorData::new(batch.mask().to_vec(), [n, t]), &device);
         let legacy_config = config.legacy(&objective);
         let mut source = super::super::noise::sequence_rng(noise);
-        let expected = super::super::compat::run_sequence_with_source(
+        let expected = super::super::compat::run_sequence(
             model.inner(),
             &legacy_config,
             &observations,
@@ -1580,9 +1594,10 @@ mod tests {
             &continues,
             &mask,
             t,
-            &mut source,
+            || source.uniform_f32(),
             &device,
-        );
+        )
+        .unwrap();
         assert_eq!(
             tensor_bits(actual.reconstruction.clone()),
             tensor_bits(expected.recon)
@@ -1608,11 +1623,15 @@ mod tests {
             ..Default::default()
         }])
         .unwrap();
-        let model = config.build_model_with_init(
-            &device,
-            Init::Keyed(super::super::noise::NoiseKey::new(121)),
-        );
-        let initial = model.initial_carry(std::num::NonZeroUsize::new(1).unwrap());
+        let model = config
+            .build_model_with_init(
+                &device,
+                Init::Keyed(super::super::noise::NoiseKey::new(121)),
+            )
+            .unwrap();
+        let initial = model
+            .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+            .unwrap();
         let features = Tensor::from_data(TensorData::new(vec![0.2; 8], [1, 8]), &device);
         let direct_logits = model
             .inner
@@ -1660,7 +1679,7 @@ mod tests {
             ..Default::default()
         }])
         .unwrap();
-        let model = Model::build(&config, &device);
+        let model = Model::build(&config, &device).unwrap();
         let batch = config
             .validate_batch(TransitionBatchInput::new(
                 BatchShape::new(1, 2, 4, 2),
@@ -1750,9 +1769,10 @@ mod tests {
             &continues,
             &mask,
             t,
-            &mut keyed_rng,
+            || keyed_rng.random::<f32>(),
             &device,
-        );
+        )
+        .unwrap();
 
         assert!(
             tensor_bits(actual.reconstruction) != tensor_bits(rand_converted.recon)
@@ -1775,8 +1795,10 @@ mod tests {
             ..Default::default()
         }])
         .unwrap();
-        let model = Model::build(&config, &device);
-        let carry = model.initial_carry(std::num::NonZeroUsize::new(1).unwrap());
+        let model = Model::build(&config, &device).unwrap();
+        let carry = model
+            .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+            .unwrap();
         let batch = config
             .validate_batch(TransitionBatchInput::new(
                 BatchShape::new(1, 1, 4, 2),
@@ -1813,6 +1835,213 @@ mod tests {
         assert_eq!(next.revision(), model.revision());
     }
 
+    /// Fixed-input oracle for the public legacy-batch losses: `losses` and `losses_with_features`
+    /// on a keyed model under `Noise::Keyed`, at `T = 1` and at `T = 2` with a masked tail, pinning
+    /// the reconstruction and KL bits and, with `training`, every parameter and input gradient.
+    /// Recorded before the trimmed teacher-forced core replaced the two-pass legacy route.
+    fn legacy_batch_oracle(device: &Device) -> String {
+        use crate::data::TransitionBatchInput;
+        #[cfg(feature = "training")]
+        fn fnv(hash: &mut u64, words: Vec<u32>) {
+            for word in words {
+                for byte in word.to_le_bytes() {
+                    *hash ^= u64::from(byte);
+                    *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+        }
+        let config = ConfigInput::resolve_layers(&[ConfigInput {
+            hidden: crate::config::Field::Set(6),
+            groups: crate::config::Field::Set(3),
+            classes: crate::config::Field::Set(4),
+            feature: crate::config::Field::Set(5),
+            unimix: crate::config::Field::Set(0.1),
+            ..Default::default()
+        }])
+        .unwrap();
+        let model = config
+            .build_model_with_init(device, Init::Keyed(super::super::noise::NoiseKey::new(311)))
+            .unwrap();
+        let objective = Objective::default();
+        let mut report = String::new();
+        for (steps, mask) in [(1, vec![1.0, 1.0]), (2, vec![1.0, 1.0, 1.0, 0.0])] {
+            let rows = 2 * steps;
+            let ramp = |len: usize, offset: f32| {
+                (0..len)
+                    .map(|index| (index as f32 * 0.37 + offset).sin() * 0.9)
+                    .collect::<Vec<f32>>()
+            };
+            let mut actions = vec![0.0; rows * 2];
+            for row in 0..rows {
+                actions[row * 2 + row % 2] = 1.0;
+            }
+            let batch = config
+                .validate_batch(TransitionBatchInput::new(
+                    BatchShape::new(2, steps, 4, 2),
+                    ramp(rows * 4, 0.1),
+                    actions,
+                    ramp(rows, 1.3),
+                    vec![1.0; rows],
+                    mask,
+                ))
+                .unwrap();
+            let noise = Noise::Keyed {
+                key: super::super::noise::NoiseKey::new(29),
+                stream: super::super::noise::StreamId::new(steps as u64),
+            };
+            let features = Tensor::<3>::from_data(
+                TensorData::new(
+                    ramp(rows * config.feature_dim(), 0.7),
+                    [2, steps, config.feature_dim()],
+                ),
+                device,
+            );
+            let features = if device.is_autodiff() {
+                features.require_grad()
+            } else {
+                features
+            };
+            for (name, losses) in [
+                ("losses", model.losses(&batch, &objective, noise).unwrap()),
+                (
+                    "losses_with_features",
+                    model
+                        .losses_with_features(&batch, features.clone(), &objective, noise)
+                        .unwrap(),
+                ),
+            ] {
+                report.push_str(&format!(
+                    "T={steps} {name} recon={:08x} kl={:08x}",
+                    tensor_bits(losses.reconstruction.clone())[0],
+                    tensor_bits(losses.kl.clone())[0]
+                ));
+                #[cfg(feature = "training")]
+                if device.is_autodiff() {
+                    use burn::module::{Module, ModuleVisitor, Param};
+                    struct Digest<'a> {
+                        grads: &'a burn::tensor::Gradients,
+                        hash: u64,
+                    }
+                    impl ModuleVisitor for Digest<'_> {
+                        fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+                            match param.val().grad(self.grads) {
+                                Some(grad) => fnv(&mut self.hash, tensor_bits(grad)),
+                                None => fnv(&mut self.hash, vec![u32::MAX]),
+                            }
+                        }
+                    }
+                    let grads = (losses.reconstruction + losses.kl).backward();
+                    let mut digest = Digest {
+                        grads: &grads,
+                        hash: 0xcbf2_9ce4_8422_2325,
+                    };
+                    model.inner().visit(&mut digest);
+                    if name == "losses_with_features" {
+                        fnv(
+                            &mut digest.hash,
+                            tensor_bits(features.grad(&grads).unwrap()),
+                        );
+                    }
+                    report.push_str(&format!(" grads={:016x}", digest.hash));
+                }
+                report.push('\n');
+            }
+        }
+        report
+    }
+
+    /// Legacy masks only weight the loss terms: unlike transition batches, which must be right
+    /// padded and zero their invalid inputs, a legacy batch may mask a middle step, and that
+    /// step still draws its latent and advances the recurrence into the next valid step.
+    #[test]
+    fn legacy_masked_middle_step_still_feeds_the_recurrence() {
+        use crate::data::TransitionBatchInput;
+        let device = Device::flex();
+        let config = ConfigInput::resolve_layers(&[ConfigInput {
+            hidden: crate::config::Field::Set(6),
+            groups: crate::config::Field::Set(2),
+            classes: crate::config::Field::Set(3),
+            feature: crate::config::Field::Set(5),
+            ..Default::default()
+        }])
+        .unwrap();
+        let model = config
+            .build_model_with_init(&device, Init::Keyed(super::super::noise::NoiseKey::new(41)))
+            .unwrap();
+        let noise = Noise::Keyed {
+            key: super::super::noise::NoiseKey::new(42),
+            stream: super::super::noise::StreamId::new(1),
+        };
+        let losses = |delta: &[f32], mask: [f32; 3]| {
+            let batch = config
+                .validate_batch(TransitionBatchInput::new(
+                    BatchShape::new(1, 3, 4, 2),
+                    (0..12).map(|index| (index as f32 * 0.37).sin()).collect(),
+                    vec![1.0, 0.0, 0.0, 1.0, 1.0, 0.0],
+                    vec![0.0; 3],
+                    vec![1.0; 3],
+                    mask.to_vec(),
+                ))
+                .unwrap();
+            // The middle step's features move by `delta`; the others stay fixed.
+            let features = (0..15)
+                .map(|index| {
+                    (index as f32 * 0.29).cos()
+                        + if index / 5 == 1 {
+                            delta[index % 5]
+                        } else {
+                            0.0
+                        }
+                })
+                .collect::<Vec<f32>>();
+            let features = Tensor::from_data(TensorData::new(features, [1, 3, 5]), &device);
+            let losses = model
+                .losses_with_features(&batch, features, &Objective::default(), noise)
+                .unwrap();
+            (
+                tensor_bits(losses.reconstruction)[0],
+                tensor_bits(losses.kl)[0],
+            )
+        };
+        // Opposite moves of the masked middle step's features select different latents there,
+        // which reach the last step only through the recurrence and change its terms.
+        let (up, down) = ([30.0; 5], [-30.0; 5]);
+        assert_ne!(losses(&up, [1.0, 0.0, 1.0]), losses(&down, [1.0, 0.0, 1.0]));
+        // With the last step masked too, nothing downstream is scored and the moves change nothing.
+        let first_only = losses(&[0.0; 5], [1.0, 0.0, 0.0]);
+        assert_eq!(losses(&up, [1.0, 0.0, 0.0]), first_only);
+        assert_eq!(losses(&down, [1.0, 0.0, 0.0]), first_only);
+    }
+
+    #[test]
+    fn legacy_batch_losses_match_the_recorded_oracle() {
+        let report = legacy_batch_oracle(&Device::flex());
+        println!("{report}");
+        assert_eq!(
+            report,
+            "\
+             T=1 losses recon=3ea51b03 kl=3dccccce\n\
+             T=1 losses_with_features recon=3ea13c83 kl=3dccccce\n\
+             T=2 losses recon=3ea8fc1a kl=3dd630f3\n\
+             T=2 losses_with_features recon=3ea8fc1a kl=3dce64a7\n"
+        );
+    }
+
+    #[cfg(feature = "training")]
+    #[test]
+    fn legacy_batch_gradients_match_the_recorded_oracle() {
+        let report = legacy_batch_oracle(&Device::flex().autodiff());
+        println!("{report}");
+        assert_eq!(
+            report,
+            "\
+             T=1 losses recon=3ea51b03 kl=3dccccce grads=9a4de38622b0a58d\n\
+             T=1 losses_with_features recon=3ea13c83 kl=3dccccce grads=beb96e01d2c07a54\n\
+             T=2 losses recon=3ea8fc1a kl=3dd630f2 grads=8998e042a1583935\n\
+             T=2 losses_with_features recon=3ea8fc1a kl=3dce64a8 grads=a3128b8131332696\n"
+        );
+    }
+
     fn tensor_bits<const D: usize>(tensor: Tensor<D>) -> Vec<u32> {
         tensor
             .into_data()
@@ -1821,46 +2050,5 @@ mod tests {
             .into_iter()
             .map(f32::to_bits)
             .collect()
-    }
-}
-
-#[cfg(all(test, feature = "flex"))]
-mod categorical_boundary_tests {
-    use super::*;
-    use burn::tensor::{Device, TensorData};
-
-    #[test]
-    fn inverse_cdf_class_boundaries_select_the_following_class() {
-        let device = Device::flex();
-        let probabilities = Tensor::from_data(
-            TensorData::new([0.25f32, 0.5, 0.25].repeat(5), [1, 5, 3]),
-            &device,
-        );
-        let draws = Tensor::from_data(
-            TensorData::new(vec![0.249, 0.25, 0.749, 0.75, 0.999], [5]),
-            &device,
-        );
-        let result = sample_categorical(probabilities, draws)
-            .into_data()
-            .try_to_vec::<f32>()
-            .unwrap();
-        assert_eq!(
-            result,
-            vec![
-                1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0,
-            ]
-        );
-    }
-
-    #[test]
-    fn singleton_categorical_is_the_deterministic_one_class_value() {
-        let device = Device::flex();
-        let probabilities = Tensor::from_data(TensorData::new(vec![1.0; 6], [2, 3, 1]), &device);
-        let draws = Tensor::from_data(TensorData::new(vec![0.0; 6], [6]), &device);
-        let result = sample_categorical(probabilities, draws)
-            .into_data()
-            .try_to_vec::<f32>()
-            .unwrap();
-        assert_eq!(result, vec![1.0; 6]);
     }
 }

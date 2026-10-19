@@ -73,8 +73,10 @@ fn sparse_configuration_resolves_layers_and_checks_dimensions() {
 fn model_forecast_carries_revision_and_stales_after_update() {
     let device = Device::flex();
     let config = ConfigInput::resolve_layers(&[]).unwrap();
-    let mut model = config.build_model(&device);
-    let carry = model.initial_carry(std::num::NonZeroUsize::new(2).unwrap());
+    let mut model = config.build_model(&device).unwrap();
+    let carry = model
+        .initial_carry(std::num::NonZeroUsize::new(2).unwrap())
+        .unwrap();
     let obs = Tensor::from_data(
         TensorData::new(vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8], [2, 4]),
         &device,
@@ -170,11 +172,15 @@ fn mean_field_observe_is_deterministic_rng_free_and_history_conditioned() {
         ..Default::default()
     }])
     .unwrap();
-    let model = config.build_model_with_init(
-        &device,
-        world_model::dynamics::Init::Keyed(NoiseKey::new(131)),
-    );
-    let carry = model.initial_carry(std::num::NonZeroUsize::new(1).unwrap());
+    let model = config
+        .build_model_with_init(
+            &device,
+            world_model::dynamics::Init::Keyed(NoiseKey::new(131)),
+        )
+        .unwrap();
+    let carry = model
+        .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+        .unwrap();
     let observation =
         Tensor::from_data(TensorData::new(vec![0.1, -0.3, 0.2, 0.4], [1, 4]), &device);
     let features = model.encode(observation.clone()).unwrap();
@@ -393,7 +399,8 @@ fn fitter_update_invalidates_existing_carries() {
     let mut fitter = Fitter::new(config, recipe, &device).unwrap();
     let carry = fitter
         .model()
-        .initial_carry(std::num::NonZeroUsize::new(1).unwrap());
+        .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+        .unwrap();
     let observation = Tensor::from_data(TensorData::new(vec![0.1, 0.2, 0.3, 0.4], [1, 4]), &device);
     assert!(
         fitter
@@ -423,7 +430,8 @@ fn fitter_update_invalidates_existing_carries() {
     ));
     let fresh = fitter
         .model()
-        .initial_carry(std::num::NonZeroUsize::new(1).unwrap());
+        .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+        .unwrap();
     let posterior = fitter
         .model()
         .observe(
@@ -442,10 +450,12 @@ fn fitter_update_invalidates_existing_carries() {
 fn strict_dynamics_losses_use_validated_transition_rows() {
     let device = Device::flex();
     let config = ConfigInput::resolve_layers(&[]).unwrap();
-    let model = config.build_model_with_init(
-        &device,
-        world_model::dynamics::Init::Keyed(NoiseKey::new(91)),
-    );
+    let model = config
+        .build_model_with_init(
+            &device,
+            world_model::dynamics::Init::Keyed(NoiseKey::new(91)),
+        )
+        .unwrap();
     let batch = ValidatedTransitionBatch::try_from(TransitionDataInput::new(
         BatchShape::new(1, 2, config.obs_dim(), config.action_dim()),
         vec![0.1, 0.2, 0.3, 0.4, 0.2, 0.3, 0.4, 0.5],
@@ -485,14 +495,46 @@ fn strict_dynamics_losses_use_validated_transition_rows() {
         TransitionMetadata::default(),
     ))
     .unwrap();
-    assert!(matches!(
-        model.losses_transitions(
-            &empty,
-            &world_model::dynamics::Objective::default(),
-            Noise::Compat
-        ),
-        Err(world_model::error::ModelError::InvalidInput(_))
+    let no_valid_rows = Some(world_model::error::ModelError::InvalidInput(
+        "transition batch contains no valid rows",
     ));
+    assert_eq!(
+        model
+            .losses_transitions(
+                &empty,
+                &world_model::dynamics::Objective::default(),
+                Noise::Compat
+            )
+            .err(),
+        no_valid_rows
+    );
+    assert_eq!(
+        model
+            .losses_transitions_with_features(
+                &empty,
+                Tensor::zeros([1, 2, config.feature_dim()], &device),
+                &world_model::dynamics::Objective::default(),
+                Noise::Compat
+            )
+            .err(),
+        no_valid_rows
+    );
+}
+
+#[test]
+fn initial_carry_rejects_an_unaddressable_state() {
+    let device = Device::flex();
+    let model = ConfigInput::resolve_layers(&[])
+        .unwrap()
+        .build_model(&device)
+        .unwrap();
+    let batch = std::num::NonZeroUsize::new(usize::MAX).unwrap();
+    assert_eq!(
+        model.initial_carry(batch).err(),
+        Some(world_model::error::ModelError::InvalidInput(
+            "carry state size overflow"
+        ))
+    );
 }
 
 #[test]
@@ -506,10 +548,12 @@ fn strict_dynamics_masks_extreme_padding_and_honors_reset_boundaries() {
         ..Default::default()
     }])
     .unwrap();
-    let model = config.build_model_with_init(
-        &device,
-        world_model::dynamics::Init::Keyed(NoiseKey::new(113)),
-    );
+    let model = config
+        .build_model_with_init(
+            &device,
+            world_model::dynamics::Init::Keyed(NoiseKey::new(113)),
+        )
+        .unwrap();
     let noise = Noise::Keyed {
         key: NoiseKey::new(114),
         stream: StreamId::new(1),
@@ -680,10 +724,12 @@ fn transition_feature_losses_ignore_nonfinite_padding_and_preserve_valid_gradien
         ..Default::default()
     }])
     .unwrap();
-    let model = config.build_model_with_init(
-        &device,
-        world_model::dynamics::Init::Keyed(NoiseKey::new(115)),
-    );
+    let model = config
+        .build_model_with_init(
+            &device,
+            world_model::dynamics::Init::Keyed(NoiseKey::new(115)),
+        )
+        .unwrap();
     let batch = ValidatedTransitionBatch::try_from(TransitionDataInput::new(
         BatchShape::new(1, 2, config.obs_dim(), config.action_dim()),
         vec![0.1, -0.2, 0.3, -0.4, 0.0, 0.0, 0.0, 0.0],
@@ -739,10 +785,12 @@ fn transition_feature_losses_ignore_nonfinite_padding_and_preserve_valid_gradien
     #[cfg(feature = "training")]
     {
         let autodiff_device = Device::flex().autodiff();
-        let autodiff_model = config.build_model_with_init(
-            &autodiff_device,
-            world_model::dynamics::Init::Keyed(NoiseKey::new(115)),
-        );
+        let autodiff_model = config
+            .build_model_with_init(
+                &autodiff_device,
+                world_model::dynamics::Init::Keyed(NoiseKey::new(115)),
+            )
+            .unwrap();
         let feature_gradients = |padding: Vec<f32>| {
             let features = Tensor::from_data(
                 TensorData::new(
@@ -792,17 +840,21 @@ fn transition_feature_losses_ignore_nonfinite_padding_and_preserve_valid_gradien
 fn forecast_limits_reject_horizon_before_rollout() {
     let device = Device::flex();
     let config = ConfigInput::resolve_layers(&[]).unwrap();
-    let model = config.build_model_with_init(
-        &device,
-        world_model::dynamics::Init::Keyed(NoiseKey::new(101)),
-    );
+    let model = config
+        .build_model_with_init(
+            &device,
+            world_model::dynamics::Init::Keyed(NoiseKey::new(101)),
+        )
+        .unwrap();
     assert!(matches!(
         model.initial_carry_with_limit(std::num::NonZeroUsize::new(1).unwrap(), 1),
         Err(world_model::error::ModelError::Limit {
             what: "carry state bytes"
         })
     ));
-    let carry = model.initial_carry(std::num::NonZeroUsize::new(1).unwrap());
+    let carry = model
+        .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+        .unwrap();
     let observation = Tensor::zeros([1, config.obs_dim()], &device);
     let posterior = model.observe(&carry, observation, Noise::Compat).unwrap();
     let actions = Tensor::zeros([1, 2, config.action_dim()], &device);
@@ -821,8 +873,10 @@ fn module_device_moves_are_derived_from_parameters_and_check_autodiff() {
     use burn::module::Module;
     let auto = Device::flex().autodiff();
     let config = ConfigInput::resolve_layers(&[]).unwrap();
-    let model = config.build_model(&auto);
-    let auto_carry = model.initial_carry(std::num::NonZeroUsize::new(1).unwrap());
+    let model = config.build_model(&auto).unwrap();
+    let auto_carry = model
+        .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+        .unwrap();
     assert!(auto_carry.is_autodiff());
     let inference = model.clone().to_device(&Device::flex());
     let observation = Tensor::from_data(TensorData::new(vec![0.1, 0.2, 0.3, 0.4], [1, 4]), &auto);
@@ -834,6 +888,7 @@ fn module_device_moves_are_derived_from_parameters_and_check_autodiff() {
     assert_eq!(
         inference
             .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+            .unwrap()
             .revision(),
         model.revision()
     );

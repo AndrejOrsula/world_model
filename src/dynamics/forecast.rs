@@ -185,7 +185,7 @@ pub(super) fn forecast_sampled(
                 super::noise::NoisePurpose::Forecast,
                 &device,
             );
-            let z = super::model::sample_categorical(probs, draws)
+            let z = crate::distributions::sample_categorical(probs, draws)
                 .reshape([batch, shape.groups * shape.classes]);
             particle_outputs.push(
                 model
@@ -306,11 +306,13 @@ mod tests {
         let device = Device::flex();
         let config = ConfigInput::resolve_layers(&[]).unwrap();
         device.seed(0xfeed_0123);
-        let model = Model::build(&config, &device);
+        let model = Model::build(&config, &device).unwrap();
         let obs = Tensor::from_data(TensorData::new(vec![0.1, -0.2, 0.3, 0.4], [1, 4]), &device);
         let posterior = model
             .observe(
-                &model.initial_carry(std::num::NonZeroUsize::new(1).unwrap()),
+                &model
+                    .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+                    .unwrap(),
                 obs,
                 Noise::Keyed {
                     key: super::super::noise::NoiseKey::new(0xfeed),
@@ -386,12 +388,14 @@ mod tests {
         }])
         .unwrap();
         device.seed(0x25);
-        let model = Model::build(&config, &device);
+        let model = Model::build(&config, &device).unwrap();
         let noise = Noise::Keyed {
             key: super::super::noise::NoiseKey::new(77),
             stream: super::super::noise::StreamId::new(3),
         };
-        let carry = model.initial_carry(std::num::NonZeroUsize::new(1).unwrap());
+        let carry = model
+            .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+            .unwrap();
         let observation =
             Tensor::from_data(TensorData::new(vec![0.1, -0.2, 0.3, 0.4], [1, 4]), &device);
         let feature = model.inner().encoder.forward(observation.clone());
@@ -476,8 +480,10 @@ mod tests {
     fn zero_horizon_has_explicit_shape_error_for_both_forecasts() {
         let device = Device::flex();
         let config = ConfigInput::resolve_layers(&[]).unwrap();
-        let model = Model::build(&config, &device);
-        let carry = model.initial_carry(std::num::NonZeroUsize::new(1).unwrap());
+        let model = Model::build(&config, &device).unwrap();
+        let carry = model
+            .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+            .unwrap();
         let posterior = model
             .observe(
                 &carry,

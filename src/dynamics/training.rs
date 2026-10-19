@@ -211,7 +211,7 @@ impl Fitter {
                 crate::error::ModelError::InvalidInput("recipe has no enabled loss terms").into(),
             );
         }
-        let model = config.build_model_with_init(device, init);
+        let model = config.build_model_with_init(device, init)?;
         Ok(Self {
             model,
             recipe,
@@ -490,7 +490,7 @@ mod optimizer_record_tests {
     fn optimizer_restore_rejects_bad_ids_and_inactive_head_paths() {
         let device = Device::flex();
         let config = crate::dynamics::config::ConfigInput::resolve_layers(&[]).unwrap();
-        let model = config.build_model(&device);
+        let model = config.build_model(&device).unwrap();
         let active_path = first_parameter_path(&model, &Recipe::default()).unwrap();
 
         let bad_id = burn_pack::Writer::new(Vec::new())

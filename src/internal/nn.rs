@@ -25,11 +25,16 @@ impl Mlp {
         d_out: usize,
         device: &Device,
     ) -> Result<Self, ConfigError> {
+        Self::check(d_in, hidden, d_out)?;
+        Ok(Self::new(d_in, hidden, d_out, device))
+    }
+
+    /// The validation of [`Self::try_new_compat`], without creating parameters.
+    pub(crate) fn check(d_in: usize, hidden: usize, d_out: usize) -> Result<(), ConfigError> {
         require_positive("mlp dimensions", &[d_in, hidden, d_out])?;
         let first = linear_parameters(d_in, hidden, "mlp parameter count")?;
         let second = linear_parameters(hidden, d_out, "mlp parameter count")?;
-        checked_parameter_bytes(&[first, second], "mlp parameter bytes")?;
-        Ok(Self::new(d_in, hidden, d_out, device))
+        checked_parameter_bytes(&[first, second], "mlp parameter bytes")
     }
 
     pub(crate) fn new(d_in: usize, hidden: usize, d_out: usize, device: &Device) -> Self {
@@ -84,6 +89,17 @@ impl ConvEncoder {
         latent: usize,
         device: &Device,
     ) -> Result<Self, ConfigError> {
+        Self::check(channels, height, width, latent)?;
+        Ok(Self::new(channels, height, width, latent, device))
+    }
+
+    /// The validation of [`Self::try_new_compat`], without creating parameters.
+    pub(crate) fn check(
+        channels: usize,
+        height: usize,
+        width: usize,
+        latent: usize,
+    ) -> Result<(), ConfigError> {
         require_positive(
             "convolutional encoder dimensions",
             &[channels, height, width, latent],
@@ -111,8 +127,7 @@ impl ConvEncoder {
         checked_parameter_bytes(
             &[conv1, conv2, head],
             "convolutional encoder parameter bytes",
-        )?;
-        Ok(Self::new(channels, height, width, latent, device))
+        )
     }
 
     pub(crate) fn new(
@@ -412,6 +427,12 @@ impl GruCell {
         d_hidden: usize,
         device: &Device,
     ) -> Result<Self, ConfigError> {
+        Self::check(d_in, d_hidden)?;
+        Ok(Self::new(d_in, d_hidden, device))
+    }
+
+    /// The validation of [`Self::try_new_compat`], without creating parameters.
+    pub(crate) fn check(d_in: usize, d_hidden: usize) -> Result<(), ConfigError> {
         require_positive("GRU dimensions", &[d_in, d_hidden])?;
         let width = d_in
             .checked_add(d_hidden)
@@ -422,8 +443,7 @@ impl GruCell {
         let total = one.checked_mul(3).ok_or(ConfigError::DimensionOverflow {
             field: "GRU parameter count",
         })?;
-        checked_parameter_bytes(&[total], "GRU parameter bytes")?;
-        Ok(Self::new(d_in, d_hidden, device))
+        checked_parameter_bytes(&[total], "GRU parameter bytes")
     }
 
     pub(crate) fn new(d_in: usize, d_hidden: usize, device: &Device) -> Self {

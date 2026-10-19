@@ -200,8 +200,9 @@ fn flex_mixed_lane_reset_controls_match_per_lane_gradients() {
         ..Default::default()
     }])
     .expect("valid small dynamics model config");
-    let dynamics =
-        dynamics_config.build_model_with_init(&device, DynamicsInit::Keyed(NoiseKey::new(11)));
+    let dynamics = dynamics_config
+        .build_model_with_init(&device, DynamicsInit::Keyed(NoiseKey::new(11)))
+        .unwrap();
     mixed_lane_reset_controls(&dynamics_config, &dynamics, &device);
 }
 
@@ -224,13 +225,16 @@ fn discrete_wgpu_predictor_checkpoint_and_gradient_smoke() {
         ..Default::default()
     }])
     .expect("valid small dynamics model config");
-    let dynamics =
-        dynamics_config.build_model_with_init(&device, DynamicsInit::Keyed(NoiseKey::new(11)));
+    let dynamics = dynamics_config
+        .build_model_with_init(&device, DynamicsInit::Keyed(NoiseKey::new(11)))
+        .unwrap();
     let observation = tensor(vec![0.2, -0.1, 0.4, 0.3], [1, 4], &device);
     assert_eq!(observation.dtype(), DType::F32);
     let posterior = dynamics
         .observe_mean_field(
-            &dynamics.initial_carry(std::num::NonZeroUsize::new(1).unwrap()),
+            &dynamics
+                .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+                .unwrap(),
             observation,
         )
         .expect("dynamics model observation on WGPU");
@@ -257,7 +261,9 @@ fn discrete_wgpu_predictor_checkpoint_and_gradient_smoke() {
             .expect("restore dynamics model checkpoint onto the same WGPU device");
     let restored_posterior = restored
         .observe_mean_field(
-            &restored.initial_carry(std::num::NonZeroUsize::new(1).unwrap()),
+            &restored
+                .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+                .unwrap(),
             tensor(vec![0.2, -0.1, 0.4, 0.3], [1, 4], &device),
         )
         .expect("observe with restored dynamics model on WGPU");
@@ -280,7 +286,8 @@ fn discrete_wgpu_predictor_checkpoint_and_gradient_smoke() {
 
     let autodiff_device = device.clone().autodiff();
     let trainable_dynamics = dynamics_config
-        .build_model_with_init(&autodiff_device, DynamicsInit::Keyed(NoiseKey::new(11)));
+        .build_model_with_init(&autodiff_device, DynamicsInit::Keyed(NoiseKey::new(11)))
+        .unwrap();
     mixed_lane_reset_controls(&dynamics_config, &trainable_dynamics, &autodiff_device);
     let observation = tensor(vec![0.2, -0.1, 0.4, 0.3], [1, 4], &autodiff_device).require_grad();
     let actions = tensor(
@@ -291,7 +298,9 @@ fn discrete_wgpu_predictor_checkpoint_and_gradient_smoke() {
     .require_grad();
     let posterior = trainable_dynamics
         .observe_mean_field(
-            &trainable_dynamics.initial_carry(std::num::NonZeroUsize::new(1).unwrap()),
+            &trainable_dynamics
+                .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+                .unwrap(),
             observation.clone(),
         )
         .expect("dynamics model observation for gradient smoke");

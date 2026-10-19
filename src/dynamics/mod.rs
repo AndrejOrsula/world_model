@@ -2,6 +2,7 @@ pub mod carry;
 pub(crate) mod compat;
 pub mod config;
 pub mod forecast;
+mod identity;
 pub mod losses;
 pub mod model;
 pub mod noise;

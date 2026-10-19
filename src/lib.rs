@@ -16,8 +16,9 @@ pub mod snapshot;
 /// These exports are unstable composition API. The `try_new_compat` constructors
 /// validate positive dimensions, derived widths, and representable F32 parameter
 /// bytes before allocation; they do not impose a resource-admission budget. Callers
-/// remain responsible for tensor shapes and matching devices. Synchronous helpers
-/// do not read tensor values back to validate them.
+/// remain responsible for tensor shapes and matching devices, except that `run_sequence`
+/// and `model_horizon_error` check their tensors' shapes from metadata. Synchronous
+/// helpers do not read tensor values back to validate them.
 pub mod unstable {
     pub use crate::distributions::{
         continue_bce, soft_latent_unimix, straight_through_unimix, straight_through_unimix_async,

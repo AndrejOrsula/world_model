@@ -1,9 +1,12 @@
 #![cfg(feature = "flex")]
 
 use burn::tensor::{Device, Tensor, TensorData};
+use rand::{Rng, RngExt, SeedableRng, rngs::StdRng};
+use world_model::error::{ConfigError, ModelError};
 use world_model::unstable::{
-    ConvEncoder, GruCell, LatentEncoder, MixedComponentDescriptor, MixedEncoder, Mlp, Twohot,
-    continue_bce, soft_latent_unimix, straight_through_unimix, symexp, symlog,
+    ConvEncoder, Dynamics, DynamicsConfig, GruCell, LatentEncoder, MixedComponentDescriptor,
+    MixedEncoder, Mlp, Twohot, TwohotError, continue_bce, mean_field_score_step,
+    model_horizon_error, run_sequence, soft_latent_unimix, straight_through_unimix, symexp, symlog,
 };
 
 #[test]
@@ -12,7 +15,7 @@ fn shared_primitives_are_reachable_through_unstable() {
 
     let codec = Twohot::new(3, 2.0);
     let mut encoded = vec![0.0; codec.bins()];
-    codec.encode_into(0.0, &mut encoded);
+    codec.encode_into(0.0, &mut encoded).unwrap();
     assert_eq!(encoded, [0.0, 1.0, 0.0]);
     assert_eq!(codec.decode(&encoded), 0.0);
 
@@ -22,7 +25,8 @@ fn shared_primitives_are_reachable_through_unstable() {
     assert_eq!(soft.dims(), [1, 2]);
 
     let mut rng = rand::rng();
-    let sampled = straight_through_unimix(logits.clone(), &mut rng, &device, 0.1);
+    let sampled =
+        straight_through_unimix(logits.clone(), || rng.random::<f32>(), &device, 0.1).unwrap();
     assert_eq!(sampled.dims(), [1, 1, 2]);
 
     let continuation = continue_bce(
@@ -190,4 +194,389 @@ fn assert_gradient<const D: usize>(gradient: Tensor<D>) {
     let values = values(gradient);
     assert!(values.iter().all(|value| value.is_finite()));
     assert!(values.iter().any(|value| value.abs() > 1.0e-8));
+}
+
+#[test]
+fn unstable_entry_points_return_errors_for_inputs_their_types_allow() {
+    let device = Device::flex();
+
+    let empty = Tensor::<3>::from_data(TensorData::new(Vec::<f32>::new(), [1, 2, 0]), &device);
+    let mut rng = StdRng::seed_from_u64(5);
+    assert_eq!(
+        straight_through_unimix(empty, || rng.random::<f32>(), &device, 0.0).err(),
+        Some(ModelError::InvalidInput(
+            "categorical logits must have at least one class"
+        ))
+    );
+
+    let codec = Twohot::try_new(3, 2.0).unwrap();
+    let mut encoded = [0.0; 3];
+    assert_eq!(
+        codec.encode_into(f32::NAN, &mut encoded),
+        Err(TwohotError::NonFiniteTarget)
+    );
+    assert_eq!(encoded, [0.0; 3]);
+
+    let overflowing = DynamicsConfig {
+        groups: usize::MAX,
+        classes: 2,
+        ..DynamicsConfig::default()
+    };
+    assert_eq!(
+        overflowing.latent_dim(),
+        Err(ConfigError::DimensionOverflow {
+            field: "latent width"
+        })
+    );
+    assert_eq!(
+        Dynamics::new(&overflowing, &device).err(),
+        Some(ConfigError::DimensionOverflow {
+            field: "latent width"
+        })
+    );
+    let no_classes = DynamicsConfig {
+        classes: 0,
+        ..DynamicsConfig::default()
+    };
+    assert_eq!(
+        Dynamics::new(&no_classes, &device).err(),
+        Some(ConfigError::Invalid {
+            field: "classes",
+            reason: "must be nonzero"
+        })
+    );
+    let mismatched_pixels = DynamicsConfig {
+        pixel: Some((1, 2, 2)),
+        obs_dim: 5,
+        ..DynamicsConfig::default()
+    };
+    assert_eq!(
+        Dynamics::new(&mismatched_pixels, &device).err(),
+        Some(ConfigError::Invalid {
+            field: "pixel",
+            reason: "channels * height * width must equal obs_dim"
+        })
+    );
+    let flat_grid = DynamicsConfig {
+        reward_bins: 2,
+        reward_symlog_range: 0.0,
+        ..DynamicsConfig::default()
+    };
+    assert!(matches!(
+        Dynamics::new(&flat_grid, &device),
+        Err(ConfigError::Invalid {
+            field: "reward_symlog_range",
+            ..
+        })
+    ));
+    let wide_head = DynamicsConfig {
+        n_actions: usize::MAX,
+        ..DynamicsConfig::default()
+    };
+    assert!(matches!(
+        Dynamics::new(&wide_head, &device),
+        Err(ConfigError::DimensionOverflow { .. })
+    ));
+
+    let config = DynamicsConfig {
+        reward_bins: 5,
+        ..DynamicsConfig::default()
+    };
+    let model = Dynamics::new(&config, &device).unwrap();
+    let steps = 3;
+    let observations = Tensor::<3>::zeros([1, steps, config.obs_dim], &device);
+    let actions = Tensor::<3>::zeros([1, steps, config.n_actions], &device);
+    assert_eq!(
+        model_horizon_error(&model, &config, &observations, &actions, 0, 2, &device).err(),
+        Some(ModelError::InvalidInput(
+            "model horizon warmup must be nonzero"
+        ))
+    );
+    assert!(matches!(
+        model_horizon_error(&model, &config, &observations, &actions, 2, 2, &device),
+        Err(ModelError::Shape {
+            field: "observations",
+            ..
+        })
+    ));
+    let (rolled, frozen) =
+        model_horizon_error(&model, &config, &observations, &actions, 1, 2, &device).unwrap();
+    assert_eq!((rolled.len(), frozen.len()), (2, 2));
+
+    let rewards = Tensor::<3>::from_data(
+        TensorData::new(vec![0.5, f32::NAN, 0.25], [1, 3, 1]),
+        &device,
+    );
+    let continues = Tensor::<3>::ones([1, steps, 1], &device);
+    let mask = Tensor::<2>::ones([1, steps], &device);
+    let mut rng = StdRng::seed_from_u64(9);
+    assert_eq!(
+        run_sequence(
+            &model,
+            &config,
+            &observations,
+            &actions,
+            &rewards,
+            &continues,
+            &mask,
+            1,
+            || rng.random::<f32>(),
+            &device,
+        )
+        .err(),
+        Some(ModelError::InvalidInput(
+            "legacy reward target must be finite"
+        ))
+    );
+
+    let narrow_actions = Tensor::<3>::zeros([1, steps, config.n_actions + 1], &device);
+    assert_eq!(
+        model_horizon_error(
+            &model,
+            &config,
+            &observations,
+            &narrow_actions,
+            1,
+            2,
+            &device
+        )
+        .err(),
+        Some(ModelError::Shape {
+            field: "actions",
+            expected: vec![1, steps, config.n_actions],
+            actual: vec![1, steps, config.n_actions + 1],
+        })
+    );
+    let short_mask = Tensor::<2>::ones([1, steps - 1], &device);
+    let mut rng = StdRng::seed_from_u64(9);
+    let mut untouched = StdRng::seed_from_u64(9);
+    assert_eq!(
+        run_sequence(
+            &model,
+            &config,
+            &observations,
+            &actions,
+            &Tensor::<3>::zeros([1, steps, 1], &device),
+            &continues,
+            &short_mask,
+            1,
+            || rng.random::<f32>(),
+            &device,
+        )
+        .err(),
+        Some(ModelError::Shape {
+            field: "mask",
+            expected: vec![1, steps],
+            actual: vec![1, steps - 1],
+        })
+    );
+    assert_eq!(rng.next_u64(), untouched.next_u64());
+}
+
+fn bits<const D: usize>(tensor: Tensor<D>) -> Vec<u32> {
+    values(tensor).into_iter().map(f32::to_bits).collect()
+}
+
+/// Deterministic, distinct values in roughly `[-0.9, 0.9]`.
+fn ramp(len: usize, offset: f32) -> Vec<f32> {
+    (0..len)
+        .map(|index| (index as f32 * 0.37 + offset).sin() * 0.9)
+        .collect()
+}
+
+#[test]
+fn mean_field_score_step_decodes_the_prior_mean() {
+    let device = Device::flex();
+    let config = DynamicsConfig {
+        hidden: 8,
+        groups: 2,
+        classes: 3,
+        feature: 8,
+        ..DynamicsConfig::default()
+    };
+    let model = Dynamics::new(&config, &device).unwrap();
+    let hidden = Tensor::<2>::from_data(TensorData::new(ramp(16, 0.2), [2, 8]), &device);
+
+    let (latent, observation) = mean_field_score_step(&model, &config, hidden.clone()).unwrap();
+    let mean = burn::tensor::activation::softmax(
+        model.prior.forward(hidden.clone()).reshape([2, 2, 3]),
+        2,
+    )
+    .reshape([2, 6]);
+    assert_eq!(bits(latent.clone()), bits(mean.clone()));
+    assert_eq!(
+        bits(observation.clone()),
+        bits(model.decoder.forward(Tensor::cat(vec![hidden, mean], 1)))
+    );
+    assert_eq!(observation.dims(), [2, config.obs_dim]);
+    for group in values(latent).chunks(config.classes) {
+        assert!((group.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+    }
+
+    assert_eq!(
+        mean_field_score_step(&model, &config, Tensor::<2>::zeros([2, 7], &device)).err(),
+        Some(ModelError::Shape {
+            field: "hidden",
+            expected: vec![2, 8],
+            actual: vec![2, 7],
+        })
+    );
+}
+
+#[test]
+fn run_sequence_draws_once_per_row_and_group_and_overshoot_draws_nothing() {
+    let device = Device::flex();
+    let config = DynamicsConfig {
+        hidden: 6,
+        groups: 3,
+        classes: 4,
+        feature: 5,
+        unimix: 0.1,
+        reward_bins: 5,
+        ..DynamicsConfig::default()
+    };
+    let model = Dynamics::new(&config, &device).unwrap();
+    let (batch, steps) = (2, 3);
+    let observations = Tensor::<3>::from_data(
+        TensorData::new(
+            ramp(batch * steps * config.obs_dim, 0.1),
+            [batch, steps, config.obs_dim],
+        ),
+        &device,
+    );
+    let actions = Tensor::<3>::from_data(
+        TensorData::new(
+            (0..batch * steps)
+                .flat_map(|row| {
+                    let mut one_hot = vec![0.0; config.n_actions];
+                    one_hot[row % config.n_actions] = 1.0;
+                    one_hot
+                })
+                .collect::<Vec<f32>>(),
+            [batch, steps, config.n_actions],
+        ),
+        &device,
+    );
+    let rewards = Tensor::<3>::from_data(
+        TensorData::new(ramp(batch * steps, 0.7), [batch, steps, 1]),
+        &device,
+    );
+    let continues = Tensor::<3>::from_data(
+        TensorData::new(vec![1.0, 1.0, 0.0, 1.0, 1.0, 1.0], [batch, steps, 1]),
+        &device,
+    );
+    let mask = Tensor::<2>::from_data(
+        TensorData::new(vec![1.0, 1.0, 1.0, 1.0, 1.0, 0.0], [batch, steps]),
+        &device,
+    );
+    let run = |seed: u64, warmup: usize| {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut draws = 0usize;
+        let losses = run_sequence(
+            &model,
+            &config,
+            &observations,
+            &actions,
+            &rewards,
+            &continues,
+            &mask,
+            warmup,
+            || {
+                draws += 1;
+                rng.random::<f32>()
+            },
+            &device,
+        )
+        .unwrap();
+        let terms = [
+            losses.recon,
+            losses.reward,
+            losses.kl,
+            losses.open_loop,
+            losses.continue_loss,
+        ]
+        .map(|term| {
+            let value = values(term)[0];
+            assert!(value.is_finite());
+            value.to_bits()
+        });
+        (draws, terms)
+    };
+
+    // One draw per batch row and latent group at every teacher-forced step, masked rows included.
+    let (draws, overshoot) = run(3, 1);
+    assert_eq!(draws, batch * steps * config.groups);
+    assert_eq!(run(3, 1), (draws, overshoot));
+    // The overshoot pass draws nothing and leaves the teacher-forced terms alone; with warmup
+    // covering every step it predicts nothing.
+    let (draws_without, without) = run(3, steps);
+    assert_eq!(draws_without, draws);
+    assert_eq!(
+        [without[0], without[1], without[2], without[4]],
+        [overshoot[0], overshoot[1], overshoot[2], overshoot[4]]
+    );
+    assert_eq!(without[3], 0.0f32.to_bits());
+    assert_ne!(overshoot[3], 0.0f32.to_bits());
+    // The draws choose the posterior samples the decoder reconstructs from.
+    assert_ne!(run(4, 1).1[0], overshoot[0]);
+}
+
+#[test]
+fn model_horizon_error_scores_each_horizon_against_its_own_step() {
+    let device = Device::flex();
+    let config = DynamicsConfig {
+        hidden: 6,
+        groups: 2,
+        classes: 3,
+        feature: 5,
+        ..DynamicsConfig::default()
+    };
+    let model = Dynamics::new(&config, &device).unwrap();
+    let (warmup, horizon, steps) = (2, 2, 4);
+    let observed = ramp(steps * config.obs_dim, 0.3);
+    let observations = |values: Vec<f32>| {
+        Tensor::<3>::from_data(TensorData::new(values, [1, steps, config.obs_dim]), &device)
+    };
+    let actions = Tensor::<3>::from_data(
+        TensorData::new(
+            vec![1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0],
+            [1, steps, config.n_actions],
+        ),
+        &device,
+    );
+    let curves = |values: Vec<f32>| {
+        model_horizon_error(
+            &model,
+            &config,
+            &observations(values),
+            &actions,
+            warmup,
+            horizon,
+            &device,
+        )
+        .unwrap()
+    };
+
+    let (rolled, frozen) = curves(observed.clone());
+    assert_eq!((rolled.len(), frozen.len()), (horizon, horizon));
+    assert!(
+        rolled
+            .iter()
+            .chain(&frozen)
+            .all(|error| error.is_finite() && *error >= 0.0)
+    );
+    assert_eq!(curves(observed.clone()), (rolled.clone(), frozen.clone()));
+
+    // Horizon k scores step warmup + k and never feeds it back: moving the last step's
+    // observation changes only the last horizon of both curves.
+    let mut moved = observed;
+    let last = (steps - 1) * config.obs_dim;
+    moved[last..].iter_mut().for_each(|value| *value += 0.5);
+    let (moved_rolled, moved_frozen) = curves(moved);
+    assert_eq!(
+        (moved_rolled[0].to_bits(), moved_frozen[0].to_bits()),
+        (rolled[0].to_bits(), frozen[0].to_bits())
+    );
+    assert_ne!(moved_rolled[1].to_bits(), rolled[1].to_bits());
+    assert_ne!(moved_frozen[1].to_bits(), frozen[1].to_bits());
 }

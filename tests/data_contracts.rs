@@ -422,3 +422,40 @@ fn block_on<F: std::future::Future>(future: F) -> F::Output {
         }
     }
 }
+
+#[test]
+fn action_schema_semantic_identity_material_is_versioned_and_stable() {
+    // Carry checks and saved inference manifests hash this material, so version 1 never changes:
+    // bounds by their exact f32 bits, units and preprocessing as UTF-8 hex.
+    assert_eq!(
+        ActionSchema::DiscreteOneHot { cardinality: 3 }.semantic_identity_material(),
+        "discrete_one_hot:v1:3"
+    );
+    let continuous = ActionSchema::Continuous {
+        lower_bounds: vec![-1.0, 0.5],
+        upper_bounds: vec![1.0, 2.0],
+        units: vec!["m/s".into(), "\u{3bc}s".into()],
+        preprocessing: "scale:2".into(),
+    };
+    assert_eq!(
+        continuous.semantic_identity_material(),
+        "continuous:v1:2:bf800000:3f800000:3f000000:40000000:6d2f73:cebc73:7363616c653a32"
+    );
+    // A separator inside a unit stays inside its hex field instead of splitting it.
+    let split = ActionSchema::Continuous {
+        lower_bounds: vec![0.0, 0.0],
+        upper_bounds: vec![1.0, 1.0],
+        units: vec!["a".into(), "b".into()],
+        preprocessing: "identity".into(),
+    };
+    let joined = ActionSchema::Continuous {
+        lower_bounds: vec![0.0, 0.0],
+        upper_bounds: vec![1.0, 1.0],
+        units: vec!["a:b".into(), "".into()],
+        preprocessing: "identity".into(),
+    };
+    assert_ne!(
+        split.semantic_identity_material(),
+        joined.semantic_identity_material()
+    );
+}
