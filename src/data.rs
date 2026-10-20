@@ -2,6 +2,7 @@ use crate::{error::DataError, internal::validate};
 use burn::tensor::Tensor;
 
 /// A transition batch whose columns remain on their backend until validation awaits readback.
+#[derive(Debug)]
 pub struct DeviceTransitionBatchInput {
     observations: Tensor<3>,
     actions: Tensor<3>,
@@ -592,7 +593,7 @@ impl ValidatedTransitionBatch {
         self.0
             .action_schema
             .as_ref()
-            .expect("validated action schema")
+            .expect("validated transition batch always has an action schema")
     }
     pub fn successors(&self) -> Option<&PackedTargetBlock> {
         self.0.successors.as_ref()
@@ -612,12 +613,20 @@ impl ValidatedTransitionBatch {
 
     /// Read arbitrary device tensors asynchronously, then apply the exact host
     /// validation path. No executor or runtime is created or hidden here.
+    #[allow(
+        clippy::large_futures,
+        reason = "device readbacks are awaited sequentially"
+    )]
     pub async fn try_from_device(input: DeviceTransitionDataInput) -> Result<Self, DataError> {
         Self::try_from_device_with_limits(input, DataLimits::default()).await
     }
 
     /// Device ingress with caller-selected limits. Shape and payload limits are
     /// checked before starting asynchronous readback.
+    #[allow(
+        clippy::large_futures,
+        reason = "device readbacks are awaited sequentially"
+    )]
     pub async fn try_from_device_with_limits(
         input: DeviceTransitionDataInput,
         limits: DataLimits,
@@ -708,6 +717,7 @@ impl ValidatedTransitionBatch {
 
 /// Device-resident inputs for explicit asynchronous ingress. Sparse indices and
 /// metadata remain host-owned, while their dense value tensors are read back.
+#[derive(Debug)]
 pub struct DeviceTransitionDataInput {
     observations: Tensor<3>,
     actions: Tensor<3>,
@@ -747,6 +757,7 @@ impl DeviceTransitionDataInput {
     }
 }
 
+#[derive(Debug)]
 pub struct DevicePackedTargetBlock {
     indices: Vec<usize>,
     width: usize,
@@ -925,11 +936,11 @@ impl PayloadFootprint {
         }
         let bytes = self
             .floats
-            .checked_mul(std::mem::size_of::<f32>())
+            .checked_mul(size_of::<f32>())
             .and_then(|count| count.checked_add(self.booleans))
             .and_then(|count| {
                 self.indices
-                    .checked_mul(std::mem::size_of::<usize>())
+                    .checked_mul(size_of::<usize>())
                     .and_then(|indices| count.checked_add(indices))
             })
             .and_then(|count| count.checked_add(self.string_bytes))

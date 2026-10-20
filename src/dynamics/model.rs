@@ -15,6 +15,7 @@ use crate::{
     dynamics::config::ResolvedConfig,
     dynamics::{
         core::{Dynamics, DynamicsConfig, StepInputs},
+        forecast::ForecastLimits,
         losses::{DynamicsLosses, Objective},
         noise::Noise,
     },
@@ -28,7 +29,7 @@ fn next_revision() -> WeightRevision {
     let prefix = *REVISION_PREFIX.get_or_init(|| rand::rng().random::<u64>());
     let revision =
         checked_next_counter(&NEXT_REVISION).expect("model weight revision counter exhausted");
-    WeightRevision(((prefix as u128) << 64) | u128::from(revision))
+    WeightRevision((u128::from(prefix) << 64) | u128::from(revision))
 }
 
 fn checked_next_counter(counter: &AtomicU64) -> Option<u64> {
@@ -56,6 +57,7 @@ pub struct Model {
 /// batch axis: reward is `[B, reward_head_width]`, continuation logit is `[B, 1]`.
 #[must_use]
 #[non_exhaustive]
+#[derive(Debug)]
 pub struct TransitionOutputs {
     pub reward: Tensor<2>,
     pub continuation_logit: Tensor<2>,
@@ -104,7 +106,7 @@ pub(super) struct ModelShape {
     pub(super) groups: usize,
     pub(super) classes: usize,
     pub(super) unimix: f32,
-    pub(super) _config_identity: String,
+    pub(super) config_identity: String,
     pub(super) config_digest: u128,
     pub(super) resolved: ResolvedConfig,
 }
@@ -132,7 +134,7 @@ impl Model {
                 classes: raw.classes,
                 unimix: raw.unimix,
                 resolved: config.clone(),
-                _config_identity: identity.carry_json_v1(),
+                config_identity: identity.carry_json_v1(),
                 config_digest: identity.carry_digest_v1(),
             },
         )
@@ -302,8 +304,8 @@ impl Model {
         let batch = batch.get();
         let state_bytes = batch
             .checked_mul(self.shape.hidden)
-            .and_then(|elements| elements.checked_mul(std::mem::size_of::<f32>()))
-            .filter(|bytes| *bytes <= isize::MAX as usize)
+            .and_then(|elements| elements.checked_mul(size_of::<f32>()))
+            .filter(|bytes| *bytes <= isize::MAX.cast_unsigned())
             .ok_or(ModelError::InvalidInput("carry state size overflow"))?;
         if state_bytes > max_state_bytes {
             return Err(ModelError::Limit {
@@ -317,7 +319,7 @@ impl Model {
                 (&device, burn::tensor::DType::F32),
             ),
             self.revision,
-            self.shape._config_identity.clone(),
+            self.shape.config_identity.clone(),
             self.shape.config_digest,
             device.clone(),
             device.is_autodiff(),
@@ -328,7 +330,7 @@ impl Model {
         &self,
         carry: &Carry,
         observations: Tensor<2>,
-        noise: super::noise::Noise,
+        noise: Noise,
     ) -> Result<Posterior, ModelError> {
         self.check_carry(carry)?;
         let batch = carry.h.dims()[0];
@@ -397,7 +399,7 @@ impl Model {
             carry.h.clone(),
             z,
             self.revision,
-            self.shape._config_identity.clone(),
+            self.shape.config_identity.clone(),
             self.shape.config_digest,
             device.clone(),
             device.is_autodiff(),
@@ -430,7 +432,7 @@ impl Model {
             carry.h.clone(),
             z,
             self.revision,
-            self.shape._config_identity.clone(),
+            self.shape.config_identity.clone(),
             self.shape.config_digest,
             device.clone(),
             device.is_autodiff(),
@@ -456,7 +458,7 @@ impl Model {
         Ok(Carry::new(
             h,
             self.revision,
-            self.shape._config_identity.clone(),
+            self.shape.config_identity.clone(),
             self.shape.config_digest,
             device.clone(),
             device.is_autodiff(),
@@ -483,18 +485,14 @@ impl Model {
         posterior: &Posterior,
         actions: Tensor<3>,
     ) -> Result<super::forecast::Forecast, ModelError> {
-        self.forecast_mean_field_with_limits(
-            posterior,
-            actions,
-            super::forecast::ForecastLimits::addressable(),
-        )
+        self.forecast_mean_field_with_limits(posterior, actions, ForecastLimits::addressable())
     }
 
     pub fn forecast_mean_field_with_limits(
         &self,
         posterior: &Posterior,
         actions: Tensor<3>,
-        limits: super::forecast::ForecastLimits,
+        limits: ForecastLimits,
     ) -> Result<super::forecast::Forecast, ModelError> {
         self.check_posterior(posterior)?;
         super::forecast::forecast_mean_field(self, posterior, actions, limits)
@@ -507,14 +505,14 @@ impl Model {
         posterior: &Posterior,
         actions: Tensor<3>,
         particles: std::num::NonZeroUsize,
-        noise: super::noise::Noise,
+        noise: Noise,
     ) -> Result<super::forecast::SampledForecast, ModelError> {
         self.forecast_sampled_with_limits(
             posterior,
             actions,
             particles,
             noise,
-            super::forecast::ForecastLimits::addressable(),
+            ForecastLimits::addressable(),
         )
     }
 
@@ -523,8 +521,8 @@ impl Model {
         posterior: &Posterior,
         actions: Tensor<3>,
         particles: std::num::NonZeroUsize,
-        noise: super::noise::Noise,
-        limits: super::forecast::ForecastLimits,
+        noise: Noise,
+        limits: ForecastLimits,
     ) -> Result<super::forecast::SampledForecast, ModelError> {
         self.check_posterior(posterior)?;
         super::forecast::forecast_sampled(self, posterior, actions, particles, noise, limits)
@@ -888,7 +886,7 @@ impl Model {
         if carry.revision != self.revision {
             return Err(ModelError::StaleCarry);
         }
-        if carry.semantic_identity != self.shape._config_identity {
+        if carry.semantic_identity != self.shape.config_identity {
             return Err(ModelError::SemanticIdentityMismatch);
         }
         if carry.config_digest != self.shape.config_digest {
@@ -907,7 +905,7 @@ impl Model {
         if posterior.revision != self.revision {
             return Err(ModelError::StaleCarry);
         }
-        if posterior.semantic_identity != self.shape._config_identity {
+        if posterior.semantic_identity != self.shape.config_identity {
             return Err(ModelError::SemanticIdentityMismatch);
         }
         if posterior.config_digest != self.shape.config_digest {
@@ -1001,7 +999,7 @@ mod tests {
         tensor
             .into_data()
             .try_to_vec::<f32>()
-            .unwrap()
+            .expect("tensor data contains f32 values")
             .into_iter()
             .map(f32::to_bits)
             .collect()
@@ -1049,7 +1047,7 @@ mod tests {
         assert_eq!(bits(a.z), bits(b.z));
 
         let batch = ValidatedBatch::try_from(TransitionBatchInput::new(
-            crate::data::BatchShape::new(1, 2, 4, 2),
+            BatchShape::new(1, 2, 4, 2),
             vec![0.1, 0.2, 0.3, 0.4, 0.2, 0.3, 0.4, 0.5],
             vec![1.0, 0.0, 0.0, 1.0],
             vec![0.0; 2],
@@ -1122,7 +1120,7 @@ mod tests {
         }
 
         let batch = ValidatedBatch::try_from(TransitionBatchInput::new(
-            crate::data::BatchShape::new(1, 1, config.obs_dim(), config.action_dim()),
+            BatchShape::new(1, 1, config.obs_dim(), config.action_dim()),
             vec![0.0; config.obs_dim()],
             vec![0.0; config.action_dim()],
             vec![0.0],
@@ -1446,7 +1444,7 @@ mod tests {
             .build_model_with_init(&device, Init::Keyed(key))
             .unwrap();
         let pixel_values = values(&pixel_model);
-        assert!(!pixel_values.tensors.is_empty());
+        assert_ne!(pixel_values.tensors.len(), 0);
         for (parameter, bound) in pixel_values.tensors.iter().zip(&pixel_values.bounds) {
             assert!(parameter.iter().all(|value| value.abs() <= *bound));
         }
@@ -1469,16 +1467,10 @@ mod tests {
             .unwrap();
         let observation = Tensor::from_data(TensorData::new(vec![0.0; 4], [1, 4]), &device);
         assert!(matches!(
-            second.observe(
-                &carry,
-                observation.clone(),
-                super::super::noise::Noise::Compat
-            ),
+            second.observe(&carry, observation.clone(), Noise::Compat),
             Err(ModelError::SemanticIdentityMismatch)
         ));
-        let posterior = first
-            .observe(&carry, observation, super::super::noise::Noise::Compat)
-            .unwrap();
+        let posterior = first.observe(&carry, observation, Noise::Compat).unwrap();
         let action = Tensor::from_data(TensorData::new(vec![1.0, 0.0], [1, 2]), &device);
         assert!(matches!(
             second.advance(&posterior, action.clone()),
@@ -1500,7 +1492,7 @@ mod tests {
                 &posterior,
                 Tensor::from_data(TensorData::new(vec![1.0, 0.0], [1, 1, 2]), &device),
                 std::num::NonZeroUsize::new(1).unwrap(),
-                super::super::noise::Noise::Compat
+                Noise::Compat
             ),
             Err(ModelError::SemanticIdentityMismatch)
         ));
@@ -1516,9 +1508,7 @@ mod tests {
             .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
             .unwrap();
         let observation = Tensor::from_data(TensorData::new(vec![0.0; 4], [1, 4]), &device);
-        let mut posterior = model
-            .observe(&carry, observation, super::super::noise::Noise::Compat)
-            .unwrap();
+        let mut posterior = model.observe(&carry, observation, Noise::Compat).unwrap();
         posterior.autodiff = false;
         let actions = Tensor::from_data(TensorData::new(vec![1.0, 0.0], [1, 1, 2]), &device);
         assert!(matches!(
@@ -1535,7 +1525,7 @@ mod tests {
         let carry = model
             .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
             .unwrap();
-        let noise = super::super::noise::Noise::Keyed {
+        let noise = Noise::Keyed {
             key: super::super::noise::NoiseKey::new(9),
             stream: super::super::noise::StreamId::new(2),
         };
@@ -1934,10 +1924,10 @@ mod tests {
             unimix: crate::config::Field::Set(0.1),
             ..Default::default()
         }])
-        .unwrap();
+        .expect("oracle configuration is valid");
         let model = config
             .build_model_with_init(device, Init::Keyed(super::super::noise::NoiseKey::new(311)))
-            .unwrap();
+            .expect("oracle model construction succeeds");
         let objective = Objective::default();
         let mut report = String::new();
         for (steps, mask) in [(1, vec![1.0, 1.0]), (2, vec![1.0, 1.0, 1.0, 0.0])] {
@@ -1960,7 +1950,7 @@ mod tests {
                     vec![1.0; rows],
                     mask,
                 ))
-                .unwrap();
+                .expect("oracle batch is valid");
             let noise = Noise::Keyed {
                 key: super::super::noise::NoiseKey::new(29),
                 stream: super::super::noise::StreamId::new(steps as u64),
@@ -1978,12 +1968,17 @@ mod tests {
                 features
             };
             for (name, losses) in [
-                ("losses", model.losses(&batch, &objective, noise).unwrap()),
+                (
+                    "losses",
+                    model
+                        .losses(&batch, &objective, noise)
+                        .expect("oracle loss succeeds"),
+                ),
                 (
                     "losses_with_features",
                     model
                         .losses_with_features(&batch, features.clone(), &objective, noise)
-                        .unwrap(),
+                        .expect("oracle feature loss succeeds"),
                 ),
             ] {
                 report.push_str(&format!(
@@ -2015,7 +2010,11 @@ mod tests {
                     if name == "losses_with_features" {
                         fnv(
                             &mut digest.hash,
-                            tensor_bits(features.grad(&grads).unwrap()),
+                            tensor_bits(
+                                features
+                                    .grad(&grads)
+                                    .expect("features require gradients on autodiff device"),
+                            ),
                         );
                     }
                     report.push_str(&format!(" grads={:016x}", digest.hash));
@@ -2153,7 +2152,7 @@ mod tests {
         tensor
             .into_data()
             .try_to_vec::<f32>()
-            .unwrap()
+            .expect("tensor data contains f32 values")
             .into_iter()
             .map(f32::to_bits)
             .collect()

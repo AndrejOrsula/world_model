@@ -42,7 +42,7 @@ pub struct DynamicsConfig {
     pub kl_scale: f64,
     /// Observation / action dimensionality. These are ENV-derived runtime shapes
     /// (set from the env spec by the trainer, not hand-tuned); the defaults match
-    /// CartPole (4 / 2) so `..DynamicsConfig::default()` stays convenient.
+    /// `CartPole` (4 / 2) so `..DynamicsConfig::default()` stays convenient.
     pub obs_dim: usize,
     pub n_actions: usize,
     /// `Some((C, H, W))` uses a Conv2d encoder over a flat stacked-image observation
@@ -138,7 +138,7 @@ pub struct Dynamics {
     /// Predicts reward from the current latent state and the action leaving it: `[h, z, a]`.
     pub reward: Mlp,
     /// Predicts P(continue) = sigmoid(logit) from `[h, z, a]` — the
-    /// action-conditioned termination signal that carries CartPole's control reward.
+    /// action-conditioned termination signal that carries `CartPole`'s control reward.
     pub continue_head: Mlp,
 }
 

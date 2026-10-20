@@ -127,12 +127,24 @@ pub struct Fitter {
     fit_steps: u64,
 }
 
+impl std::fmt::Debug for Fitter {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("Fitter").finish_non_exhaustive()
+    }
+}
+
 /// Unweighted losses and the model revision produced by one optimizer step.
 #[must_use]
 #[non_exhaustive]
 pub struct FitOutcome {
     pub losses: DynamicsLosses,
     pub revision: WeightRevision,
+}
+
+impl std::fmt::Debug for FitOutcome {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("FitOutcome").finish_non_exhaustive()
+    }
 }
 
 /// Host-readable scalar losses from one completed fit step.
@@ -187,6 +199,12 @@ impl FitOutcome {
 /// Opaque optimizer state returned when a fitter is dismantled.
 pub struct FitState {
     _optimizer: burn::optim::ModuleOptimizer,
+}
+
+impl std::fmt::Debug for FitState {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("FitState").finish_non_exhaustive()
+    }
 }
 
 impl Fitter {
@@ -272,7 +290,7 @@ impl Fitter {
     fn check_step_counter(&self) -> Result<u64, FitError> {
         self.fit_steps
             .checked_add(1)
-            .ok_or(crate::error::FitError::StepCounterOverflow)
+            .ok_or(FitError::StepCounterOverflow)
     }
     pub fn into_parts(self) -> (Model, FitState) {
         (
@@ -419,7 +437,7 @@ fn first_parameter_path(model: &Model, recipe: &Recipe) -> Option<String> {
     visitor.0
 }
 
-/// SafeTensors intentionally has no Burn `ParamId`. Collect only recipe-active parameters here;
+/// `SafeTensors` intentionally has no Burn `ParamId`. Collect only recipe-active parameters here;
 /// the shared record helper performs the family-neutral Burnpack ID and tensor conversion.
 #[cfg(feature = "checkpoint")]
 fn remap_optimizer_param_ids(

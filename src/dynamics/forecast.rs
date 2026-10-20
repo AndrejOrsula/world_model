@@ -1,10 +1,15 @@
 use super::{carry::Posterior, model::Model, noise::Noise};
 use crate::error::ModelError;
 use burn::tensor::Tensor;
+use std::mem::size_of;
 
 /// Caller-supplied admission limits for forecast outputs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
+#[allow(
+    clippy::struct_field_names,
+    reason = "Keep max_* names aligned with the forecast limits API."
+)]
 pub struct ForecastLimits {
     max_steps: usize,
     max_particles: usize,
@@ -43,6 +48,7 @@ impl ForecastLimits {
 
 #[must_use]
 #[non_exhaustive]
+#[derive(Debug)]
 pub struct Forecast {
     pub future_observations: Tensor<3>,
     pub future_latents: Tensor<3>,
@@ -50,6 +56,7 @@ pub struct Forecast {
 
 #[must_use]
 #[non_exhaustive]
+#[derive(Debug)]
 pub struct SampledForecast {
     pub future_observations: Tensor<4>,
     pub future_latents: Tensor<4>,
@@ -298,8 +305,7 @@ fn check_forecast_capacity(shape: &[usize]) -> Result<usize, ModelError> {
     let elements = shape
         .iter()
         .try_fold(1usize, |size, dimension| size.checked_mul(*dimension));
-    let Some(bytes) = elements.and_then(|count| count.checked_mul(std::mem::size_of::<f32>()))
-    else {
+    let Some(bytes) = elements.and_then(|count| count.checked_mul(size_of::<f32>())) else {
         return Err(ModelError::InvalidInput("forecast output size overflow"));
     };
     if bytes > isize::MAX as usize {
@@ -347,7 +353,7 @@ mod tests {
         tensor
             .into_data()
             .try_to_vec::<f32>()
-            .unwrap()
+            .expect("test tensors contain f32 data")
             .into_iter()
             .map(f32::to_bits)
             .collect()

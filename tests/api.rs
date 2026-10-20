@@ -5,7 +5,7 @@ mod common;
 use burn::tensor::{Device, Tensor, TensorData};
 use common::block_on;
 use world_model::{
-    config::Field,
+    config::{Field, ResolutionEntry},
     data::{
         BatchShape, DeviceTransitionBatchInput, TransitionBatchInput, TransitionDataInput,
         TransitionMetadata, ValidatedBatch, ValidatedTransitionBatch,
@@ -166,6 +166,7 @@ fn model_forecast_carries_revision_and_stales_after_update() {
 
 #[test]
 fn mean_field_observe_is_deterministic_rng_free_and_history_conditioned() {
+    const RNG_SEED: u64 = 0x91a7;
     let device = Device::flex();
     let config = ConfigInput::resolve_layers(&[ConfigInput {
         hidden: Field::Set(8),
@@ -196,7 +197,6 @@ fn mean_field_observe_is_deterministic_rng_free_and_history_conditioned() {
         bits(model.reconstruct(&attached).unwrap())
     );
 
-    const RNG_SEED: u64 = 0x91a7;
     device.seed(RNG_SEED);
     let _ = model
         .observe_mean_field(&carry, observation.clone())
@@ -226,7 +226,7 @@ fn bits<const D: usize>(tensor: Tensor<D>) -> Vec<u32> {
     tensor
         .into_data()
         .try_to_vec::<f32>()
-        .unwrap()
+        .expect("tensor data should convert to f32")
         .into_iter()
         .map(f32::to_bits)
         .collect()
@@ -387,8 +387,8 @@ fn fitter_update_invalidates_existing_carries() {
         .step(
             &batch,
             Noise::Keyed {
-                key: world_model::dynamics::NoiseKey::new(7),
-                stream: world_model::dynamics::StreamId::new(1),
+                key: NoiseKey::new(7),
+                stream: StreamId::new(1),
             },
         )
         .unwrap();
@@ -882,7 +882,7 @@ fn dynamics_layered_resolution_rules_and_provenance_are_the_shared_ones() {
         report
             .fields()
             .iter()
-            .map(|entry| entry.field())
+            .map(ResolutionEntry::field)
             .collect::<Vec<_>>(),
         [
             "hidden",
@@ -976,5 +976,8 @@ fn dynamics_layered_resolution_rules_and_provenance_are_the_shared_ones() {
 }
 
 fn tensor_values(tensor: Tensor<1>) -> Vec<f32> {
-    tensor.into_data().try_to_vec::<f32>().unwrap()
+    tensor
+        .into_data()
+        .try_to_vec::<f32>()
+        .expect("tensor data should convert to f32")
 }

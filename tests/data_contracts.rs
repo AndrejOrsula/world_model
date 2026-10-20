@@ -509,7 +509,7 @@ fn action_schema_semantic_identity_material_is_versioned_and_stable() {
     let joined = ActionSchema::Continuous {
         lower_bounds: vec![0.0, 0.0],
         upper_bounds: vec![1.0, 1.0],
-        units: vec!["a:b".into(), "".into()],
+        units: vec!["a:b".into(), String::new()],
         preprocessing: "identity".into(),
     };
     assert_ne!(

@@ -34,7 +34,7 @@ use world_model::{
 
 const SEED: u64 = 0x0054_5eed;
 
-/// SplitMix64: a few lines, no dependency, and the same sequence on every target.
+/// `SplitMix64`: a few lines, no dependency, and the same sequence on every target.
 struct SplitMix64(u64);
 
 impl SplitMix64 {
@@ -148,7 +148,7 @@ struct LegacyCase {
 
 fn legacy_cases(rng: &mut SplitMix64) -> Vec<LegacyCase> {
     let base = [2, 3, 4, 2];
-    let base_lengths = legacy_lengths(base).unwrap();
+    let base_lengths = legacy_lengths(base).expect("base legacy shape fits limits");
     let mut cases = Vec::new();
     for dim in 0..4 {
         for size in HOSTILE_DIMS {
@@ -712,7 +712,7 @@ fn transition_batch_ingress_yields_a_value_or_typed_error() {
     for index in 0..720 {
         let mut case = TransitionCase::valid();
         let mut kinds = Vec::new();
-        for _ in 0..1 + rng.below(3) {
+        for _ in 0..=rng.below(3) {
             kinds.push(case.corrupt(&mut rng));
         }
         let kind = kinds.join("+");
@@ -765,7 +765,7 @@ fn small_config(hidden: usize) -> ResolvedConfig {
         feature: Field::Set(8),
         ..Default::default()
     }])
-    .unwrap()
+    .expect("small config resolves")
 }
 
 #[cfg(all(feature = "checkpoint", feature = "flex"))]
@@ -782,9 +782,9 @@ fn digest(bytes: &[u8]) -> String {
 
 #[cfg(all(feature = "checkpoint", feature = "flex"))]
 fn pin_revision(manifest: &str) -> String {
-    let mut value: Value = serde_json::from_str(manifest).unwrap();
+    let mut value: Value = serde_json::from_str(manifest).expect("fixture manifest is valid JSON");
     value["model_revision"] = REVISION.into();
-    serde_json::to_string(&value).unwrap()
+    serde_json::to_string(&value).expect("manifest serializes")
 }
 
 /// A checkpoint whose weights and revision are the same on every run.
@@ -792,14 +792,14 @@ fn pin_revision(manifest: &str) -> String {
 fn pinned_checkpoint(config: &ResolvedConfig, device: &Device) -> Checkpoint {
     let checkpoint = config
         .build_model_with_init(device, Init::Keyed(NoiseKey::new(SEED)))
-        .unwrap()
+        .expect("fixture model builds")
         .save_checkpoint()
-        .unwrap();
+        .expect("fixture checkpoint saves");
     Checkpoint::from_parts(
         pin_revision(checkpoint.manifest_json()),
         checkpoint.weights().to_vec(),
     )
-    .unwrap()
+    .expect("pinned checkpoint parts are valid")
 }
 
 #[cfg(all(feature = "checkpoint", feature = "flex"))]
@@ -838,13 +838,15 @@ fn splice_node(
     text: &str,
     raw: impl FnOnce(&mut SplitMix64, usize) -> String,
 ) -> String {
-    let mut value: Value = serde_json::from_str(text).unwrap();
+    let mut value: Value = serde_json::from_str(text).expect("fixture JSON is valid");
     let mut nodes = Vec::new();
     pointers(&value, "", &mut nodes);
     let node = &nodes[rng.below(nodes.len())];
-    *value.pointer_mut(node).unwrap() = HOLE.into();
+    *value
+        .pointer_mut(node)
+        .expect("selected JSON pointer exists") = HOLE.into();
     let hole = format!("\"{HOLE}\"");
-    let text = serde_json::to_string(&value).unwrap();
+    let text = serde_json::to_string(&value).expect("JSON serialization succeeds");
     let room = MAX_MANIFEST_BYTES.saturating_sub(text.len() - hole.len());
     text.replacen(&hole, &raw(rng, room), 1)
 }
@@ -971,16 +973,22 @@ fn write_duplicating(
                 if index > 0 {
                     out.push(',');
                 }
-                out.push_str(&serde_json::to_string(key).unwrap());
+                out.push_str(&serde_json::to_string(key).expect("JSON serialization succeeds"));
                 out.push(':');
                 write_duplicating(child, target, member, replacement, seen, out);
             }
             if this == target && !map.is_empty() {
-                let (key, child) = map.iter().nth(member % map.len()).unwrap();
+                let (key, child) = map
+                    .iter()
+                    .nth(member % map.len())
+                    .expect("selected object member exists");
                 out.push(',');
-                out.push_str(&serde_json::to_string(key).unwrap());
+                out.push_str(&serde_json::to_string(key).expect("JSON serialization succeeds"));
                 out.push(':');
-                out.push_str(&serde_json::to_string(replacement.unwrap_or(child)).unwrap());
+                out.push_str(
+                    &serde_json::to_string(replacement.unwrap_or(child))
+                        .expect("JSON serialization succeeds"),
+                );
             }
             out.push('}');
         }
@@ -994,7 +1002,7 @@ fn write_duplicating(
             }
             out.push(']');
         }
-        leaf => out.push_str(&serde_json::to_string(leaf).unwrap()),
+        leaf => out.push_str(&serde_json::to_string(leaf).expect("JSON serialization succeeds")),
     }
 }
 
@@ -1023,23 +1031,25 @@ fn mutate_json(kind: &str, rng: &mut SplitMix64, text: &str) -> String {
             lossy(bytes)
         }
         "value_swap" => {
-            let mut value: Value = serde_json::from_str(text).unwrap();
+            let mut value: Value = serde_json::from_str(text).expect("fixture JSON is valid");
             let mut nodes = Vec::new();
             pointers(&value, "", &mut nodes);
             let target = &nodes[rng.below(nodes.len())];
             let replacement = if rng.below(2) == 0 {
                 value
                     .pointer(&nodes[rng.below(nodes.len())])
-                    .unwrap()
+                    .expect("selected JSON pointer exists")
                     .clone()
             } else {
                 hostile_value(rng)
             };
-            *value.pointer_mut(target).unwrap() = replacement;
-            serde_json::to_string(&value).unwrap()
+            *value
+                .pointer_mut(target)
+                .expect("selected JSON pointer exists") = replacement;
+            serde_json::to_string(&value).expect("JSON serialization succeeds")
         }
         "typed_edit" => {
-            let mut value: Value = serde_json::from_str(text).unwrap();
+            let mut value: Value = serde_json::from_str(text).expect("fixture JSON is valid");
             let mut nodes = Vec::new();
             pointers(&value, "", &mut nodes);
             let leaves = nodes
@@ -1055,12 +1065,14 @@ fn mutate_json(kind: &str, rng: &mut SplitMix64, text: &str) -> String {
                 .iter()
                 .filter_map(|leaf| value.pointer(leaf).filter(|leaf| leaf.is_string()).cloned())
                 .collect::<Vec<_>>();
-            let target = value.pointer_mut(&leaves[rng.below(leaves.len())]).unwrap();
+            let target = value
+                .pointer_mut(&leaves[rng.below(leaves.len())])
+                .expect("selected JSON pointer exists");
             *target = typed_replacement(rng, target, &strings);
-            serde_json::to_string(&value).unwrap()
+            serde_json::to_string(&value).expect("JSON serialization succeeds")
         }
         "duplicate_key" => {
-            let value: Value = serde_json::from_str(text).unwrap();
+            let value: Value = serde_json::from_str(text).expect("fixture JSON is valid");
             let target = rng.below(count_objects(&value));
             let member = rng.below(64);
             let replacement = (rng.below(2) == 0).then(|| hostile_value(rng));
@@ -1166,7 +1178,8 @@ fn inference_manifest_mutations_yield_a_value_or_typed_error() {
     let device = Device::flex();
     let config = small_config(8);
     let checkpoint = pinned_checkpoint(&config, &device);
-    let original: Value = serde_json::from_str(checkpoint.manifest_json()).unwrap();
+    let original: Value =
+        serde_json::from_str(checkpoint.manifest_json()).expect("fixture JSON is valid");
     let mut rng = SplitMix64(SEED ^ 0x30);
     let mut tally = Tally::default();
     for index in 0..360 {
@@ -1209,8 +1222,8 @@ const WEIGHT_KINDS: [&str; 7] = [
     "splice",
 ];
 
-/// Hand-written SafeTensors header edits that keep the header parseable, so each reaches the
-/// checks behind the SafeTensors parser.
+/// Hand-written `SafeTensors` header edits that keep the header parseable, so each reaches the
+/// checks behind the `SafeTensors` parser.
 #[cfg(all(feature = "checkpoint", feature = "flex"))]
 const HEADER_EDITS: [&str; 11] = [
     "transpose_shape",
@@ -1226,12 +1239,17 @@ const HEADER_EDITS: [&str; 11] = [
     "reversed_offsets",
 ];
 
-/// The SafeTensors header JSON and the data section of `weights`.
+/// The `SafeTensors` header JSON and the data section of `weights`.
 #[cfg(all(feature = "checkpoint", feature = "flex"))]
 fn split_weights(weights: &[u8]) -> (Value, &[u8]) {
-    let len = usize::try_from(u64::from_le_bytes(weights[..8].try_into().unwrap())).unwrap();
+    let len = usize::try_from(u64::from_le_bytes(
+        weights[..8]
+            .try_into()
+            .expect("header slice has expected width"),
+    ))
+    .expect("header slice has expected width");
     (
-        serde_json::from_slice(&weights[8..8 + len]).unwrap(),
+        serde_json::from_slice(&weights[8..8 + len]).expect("fixture JSON is valid"),
         &weights[8 + len..],
     )
 }
@@ -1254,8 +1272,16 @@ fn flip_bits(rng: &mut SplitMix64, bytes: &mut [u8], range: std::ops::Range<usiz
 
 #[cfg(all(feature = "checkpoint", feature = "flex"))]
 fn mutate_weights(kind: &str, rng: &mut SplitMix64, weights: &[u8], other: &[u8]) -> Vec<u8> {
-    let header_end = 8 + u64::from_le_bytes(weights[..8].try_into().unwrap()) as usize;
-    let other_end = 8 + u64::from_le_bytes(other[..8].try_into().unwrap()) as usize;
+    let header_end = 8 + u64::from_le_bytes(
+        weights[..8]
+            .try_into()
+            .expect("header slice has expected width"),
+    ) as usize;
+    let other_end = 8 + u64::from_le_bytes(
+        other[..8]
+            .try_into()
+            .expect("header slice has expected width"),
+    ) as usize;
     let mut out = weights.to_vec();
     match kind {
         "header_bit_flip" => flip_bits(rng, &mut out, 8..header_end),
@@ -1295,7 +1321,7 @@ fn mutate_weights(kind: &str, rng: &mut SplitMix64, weights: &[u8], other: &[u8]
         }
         "header_json" => {
             let text = std::str::from_utf8(&weights[8..header_end])
-                .unwrap()
+                .expect("fixture header is UTF-8")
                 .trim_end();
             let edit = rng.pick(&[
                 "byte_flip",
@@ -1326,7 +1352,7 @@ fn mutate_weights(kind: &str, rng: &mut SplitMix64, weights: &[u8], other: &[u8]
 fn edit_header(edit: &str, weights: &[u8]) -> Vec<u8> {
     let (mut header, data) = split_weights(weights);
     let end = data.len();
-    let tensors = header.as_object_mut().unwrap();
+    let tensors = header.as_object_mut().expect("header is an object");
     let matrix = tensors
         .iter()
         .find(|(_, tensor)| {
@@ -1335,15 +1361,17 @@ fn edit_header(edit: &str, weights: &[u8]) -> Vec<u8> {
                 .is_some_and(|shape| shape.len() == 2 && shape[0] != shape[1])
         })
         .map(|(name, _)| name.clone())
-        .unwrap();
+        .expect("fixture matrix tensor exists");
     let empty = |shape: Value| json!({"dtype": "F32", "shape": shape, "data_offsets": [end, end]});
     match edit {
         "transpose_shape" => {
-            let shape = tensors[&matrix]["shape"].as_array_mut().unwrap();
+            let shape = tensors[&matrix]["shape"]
+                .as_array_mut()
+                .expect("header field is an array");
             shape.reverse();
         }
         "rename_tensor" | "empty_name" => {
-            let tensor = tensors.remove(&matrix).unwrap();
+            let tensor = tensors.remove(&matrix).expect("selected tensor exists");
             let name = if edit == "empty_name" {
                 ""
             } else {
@@ -1363,7 +1391,9 @@ fn edit_header(edit: &str, weights: &[u8]) -> Vec<u8> {
         "f16_dtype" => {
             let tensor = &mut tensors[&matrix];
             tensor["dtype"] = "F16".into();
-            let columns = tensor["shape"][1].as_u64().unwrap();
+            let columns = tensor["shape"][1]
+                .as_u64()
+                .expect("shape dimension is an integer");
             tensor["shape"][1] = (2 * columns).into();
         }
         "unknown_dtype" => tensors[&matrix]["dtype"] = "F33".into(),
@@ -1377,18 +1407,24 @@ fn edit_header(edit: &str, weights: &[u8]) -> Vec<u8> {
             tensors.insert("hostile.empty".into(), empty(json!([0])));
         }
         "reversed_offsets" => {
-            let offsets = tensors[&matrix]["data_offsets"].as_array_mut().unwrap();
+            let offsets = tensors[&matrix]["data_offsets"]
+                .as_array_mut()
+                .expect("header field is an array");
             offsets.reverse();
         }
         _ => unreachable!("unknown header edit {edit}"),
     }
-    join_weights(&serde_json::to_string(&header).unwrap(), data)
+    join_weights(
+        &serde_json::to_string(&header).expect("JSON serialization succeeds"),
+        data,
+    )
 }
 
-/// The manifest tensor inventory that matches a SafeTensors payload.
+/// The manifest tensor inventory that matches a `SafeTensors` payload.
 #[cfg(all(feature = "checkpoint", feature = "flex"))]
 fn inventory(weights: &[u8]) -> Value {
-    let parsed = safetensors::SafeTensors::deserialize(weights).unwrap();
+    let parsed =
+        safetensors::SafeTensors::deserialize(weights).expect("fixture weights deserialize");
     let mut specs = parsed
         .tensors()
         .into_iter()
@@ -1407,7 +1443,8 @@ fn inference_weights_mutations_yield_a_value_or_typed_error() {
     let config = small_config(8);
     let checkpoint = pinned_checkpoint(&config, &device);
     let other = pinned_checkpoint(&small_config(16), &device);
-    let original: Value = serde_json::from_str(checkpoint.manifest_json()).unwrap();
+    let original: Value =
+        serde_json::from_str(checkpoint.manifest_json()).expect("fixture JSON is valid");
     let weights = checkpoint.weights();
     let mut rng = SplitMix64(SEED ^ 0x40);
     let mut blobs = (0..315)
@@ -1428,9 +1465,9 @@ fn inference_weights_mutations_yield_a_value_or_typed_error() {
         });
         tally.count(stale.is_ok());
         if blob != weights {
-            let declared = blob
-                .get(..8)
-                .map(|prefix| u64::from_le_bytes(prefix.try_into().unwrap()));
+            let declared = blob.get(..8).map(|prefix| {
+                u64::from_le_bytes(prefix.try_into().expect("header slice has expected width"))
+            });
             let expected = match (declared, kind) {
                 (None, _) => Some("truncated header length"),
                 (Some(len), _) if len > MAX_HEADER_BYTES || len > (blob.len() - 8) as u64 => {
@@ -1467,7 +1504,10 @@ fn inference_weights_mutations_yield_a_value_or_typed_error() {
         }
         let inventory_changed = resealed["weights"] != original["weights"];
         let (parsed, loaded) = run_case(index + 1, kind, || {
-            let parsed = Checkpoint::from_parts(serde_json::to_string(&resealed).unwrap(), blob);
+            let parsed = Checkpoint::from_parts(
+                serde_json::to_string(&resealed).expect("JSON serialization succeeds"),
+                blob,
+            );
             let loaded = load(&config, &device, &parsed);
             (parsed.map(|_| ()), loaded)
         });
@@ -1495,7 +1535,7 @@ fn inference_weights_mutations_yield_a_value_or_typed_error() {
     tally.report("inference_weights");
 }
 
-/// SafeTensors 0.8 validates each tensor's offsets with checked arithmetic, then adds the last
+/// `SafeTensors` 0.8 validates each tensor's offsets with checked arithmetic, then adds the last
 /// end offset to the header length unchecked; eight byte tensors chained to `2^64 - 8` reach it
 /// unless the weights check rejects offsets past the payload first.
 #[cfg(all(feature = "checkpoint", feature = "flex"))]
@@ -1542,8 +1582,8 @@ struct TrainerFixture {
 /// record's bytes, and every mutation of them, are the same on every run.
 #[cfg(all(feature = "flex", feature = "training", feature = "checkpoint"))]
 fn canonical_optimizer(bytes: &[u8]) -> Vec<u8> {
-    let reader =
-        burn_pack::Reader::from_bytes(burn_pack::Bytes::from_bytes_vec(bytes.to_vec())).unwrap();
+    let reader = burn_pack::Reader::from_bytes(burn_pack::Bytes::from_bytes_vec(bytes.to_vec()))
+        .expect("fixture Burnpack bytes parse");
     let mut by_path = reader
         .metadata()
         .iter()
@@ -1562,11 +1602,16 @@ fn canonical_optimizer(bytes: &[u8]) -> Vec<u8> {
     let scalars = reader.scalars().clone();
     let mut tensors = reader
         .into_tensors()
-        .unwrap()
+        .expect("fixture tensors decode")
         .into_iter()
         .map(|tensor| {
-            let (name, dtype, shape, id, data) = tensor.into_parts().unwrap();
-            let id = id.map(|id| renumber[&id.to_string()].parse::<u64>().unwrap());
+            let (name, dtype, shape, id, data) =
+                tensor.into_parts().expect("fixture tensor splits");
+            let id = id.map(|id| {
+                renumber[&id.to_string()]
+                    .parse::<u64>()
+                    .expect("canonical parameter ID parses")
+            });
             burn_pack::Tensor::new(rename(&name), dtype, shape, id, data)
         })
         .collect::<Vec<_>>();
@@ -1579,7 +1624,10 @@ fn canonical_optimizer(bytes: &[u8]) -> Vec<u8> {
     for (key, value) in scalars {
         writer = writer.with_scalar(&rename(&key), value);
     }
-    writer.into_bytes().unwrap().to_vec()
+    writer
+        .into_bytes()
+        .expect("Burnpack writer serializes")
+        .to_vec()
 }
 
 #[cfg(all(feature = "flex", feature = "training", feature = "checkpoint"))]
@@ -1587,7 +1635,7 @@ fn reseal_optimizer(manifest: &Value, optimizer: &[u8]) -> String {
     let mut manifest = manifest.clone();
     manifest["optimizer"]["len"] = optimizer.len().into();
     manifest["optimizer"]["sha256"] = digest(optimizer).into();
-    serde_json::to_string(&manifest).unwrap()
+    serde_json::to_string(&manifest).expect("JSON serialization succeeds")
 }
 
 /// A one-step trainer checkpoint whose inference revision and optimizer parameter IDs are
@@ -1603,7 +1651,7 @@ fn trainer_fixture(hidden: usize) -> TrainerFixture {
         &device,
         Init::Keyed(NoiseKey::new(SEED)),
     )
-    .unwrap();
+    .expect("fixture fitter initializes");
     let batch = ValidatedTransitionBatch::try_from(TransitionDataInput::new(
         BatchShape::new(1, 2, 4, 2),
         vec![0.1, 0.2, 0.3, 0.4, 0.2, 0.3, 0.4, 0.5],
@@ -1616,12 +1664,16 @@ fn trainer_fixture(hidden: usize) -> TrainerFixture {
         None,
         TransitionMetadata::default(),
     ))
-    .unwrap();
+    .expect("fixture transition batch validates");
     let noise = Noise::Keyed {
         key: NoiseKey::new(SEED),
         stream: StreamId::new(1),
     };
-    drop(fitter.step(&batch, noise).unwrap());
+    drop(
+        fitter
+            .step(&batch, noise)
+            .expect("fixture training step succeeds"),
+    );
     let rng = RngSnapshot::try_new(
         NoiseKey::new(SEED),
         vec![StreamCursor::new(
@@ -1630,10 +1682,13 @@ fn trainer_fixture(hidden: usize) -> TrainerFixture {
             1,
         )],
     )
-    .unwrap();
-    let (inference, trainer) = fitter.save_trainer(Some(&rng)).unwrap();
+    .expect("fixture RNG snapshot validates");
+    let (inference, trainer) = fitter
+        .save_trainer(Some(&rng))
+        .expect("trainer checkpoint saves");
     let inference_manifest = pin_revision(inference.manifest_json());
-    let mut manifest: Value = serde_json::from_str(trainer.manifest_json()).unwrap();
+    let mut manifest: Value =
+        serde_json::from_str(trainer.manifest_json()).expect("fixture JSON is valid");
     manifest["model_revision"] = REVISION.into();
     manifest["inference_manifest_sha256"] = digest(inference_manifest.as_bytes()).into();
     let optimizer = canonical_optimizer(trainer.optimizer_bytes());
@@ -1642,10 +1697,10 @@ fn trainer_fixture(hidden: usize) -> TrainerFixture {
         optimizer,
         SnapshotLimits::default(),
     )
-    .unwrap();
+    .expect("trainer checkpoint parts are valid");
     let fixture = TrainerFixture {
         inference: Checkpoint::from_parts(inference_manifest, inference.weights().to_vec())
-            .unwrap(),
+            .expect("inference checkpoint parts are valid"),
         trainer,
         config,
         recipe,
@@ -1653,8 +1708,8 @@ fn trainer_fixture(hidden: usize) -> TrainerFixture {
     };
     fixture
         .restore(&Ok(fixture.trainer.clone()))
-        .unwrap()
-        .unwrap();
+        .expect("fixture restore succeeds")
+        .expect("fixture restore returns a trainer");
     fixture
 }
 
@@ -1721,7 +1776,7 @@ fn trainer_manifest_mutations_yield_a_value_or_typed_error() {
     let fixture = trainer_fixture(8);
     let manifest = fixture.trainer.manifest_json();
     let optimizer = fixture.trainer.optimizer_bytes();
-    let original: Value = serde_json::from_str(manifest).unwrap();
+    let original: Value = serde_json::from_str(manifest).expect("fixture JSON is valid");
     let mut rng = SplitMix64(SEED ^ 0x50);
     let mut tally = Tally::default();
     for index in 0..360 {
@@ -1781,7 +1836,11 @@ const OPTIMIZER_KINDS: [&str; 6] = [
 /// End of a Burnpack record's header and metadata: its 256-byte aligned data section start.
 #[cfg(all(feature = "flex", feature = "training", feature = "checkpoint"))]
 fn burnpack_data_start(bytes: &[u8]) -> usize {
-    let metadata = u32::from_le_bytes(bytes[6..10].try_into().unwrap()) as usize;
+    let metadata = u32::from_le_bytes(
+        bytes[6..10]
+            .try_into()
+            .expect("header slice has expected width"),
+    ) as usize;
     (10 + metadata).div_ceil(256) * 256
 }
 
@@ -1805,8 +1864,13 @@ fn mutate_optimizer(kind: &str, rng: &mut SplitMix64, bytes: &[u8], other: &[u8]
             }
         }
         "metadata_size" => {
-            let metadata = u32::from_le_bytes(bytes[6..10].try_into().unwrap());
-            let available = u32::try_from(bytes.len() - 10).unwrap();
+            let metadata = u32::from_le_bytes(
+                bytes[6..10]
+                    .try_into()
+                    .expect("header slice has expected width"),
+            );
+            let available =
+                u32::try_from(bytes.len() - 10).expect("Burnpack payload length fits u32");
             let declared = rng.pick(&[
                 0,
                 1,
@@ -1843,7 +1907,7 @@ fn trainer_optimizer_mutations_yield_a_value_or_typed_error() {
     let other = trainer_fixture(16);
     let manifest = fixture.trainer.manifest_json();
     let optimizer = fixture.trainer.optimizer_bytes();
-    let original: Value = serde_json::from_str(manifest).unwrap();
+    let original: Value = serde_json::from_str(manifest).expect("fixture JSON is valid");
     let mut rng = SplitMix64(SEED ^ 0x60);
     let mut tally = Tally::default();
     for blob_index in 0..240 {
@@ -1880,21 +1944,24 @@ fn trainer_optimizer_mutations_yield_a_value_or_typed_error() {
 fn replace_scalar(optimizer: &[u8], key: &str, value: burn_pack::Scalar) -> Vec<u8> {
     let reader =
         burn_pack::Reader::from_bytes(burn_pack::Bytes::from_bytes_vec(optimizer.to_vec()))
-            .unwrap();
+            .expect("optimizer Burnpack bytes parse");
     let metadata = reader.metadata().clone();
     let mut scalars = reader.scalars().clone();
     assert!(
         scalars.insert(key.to_owned(), value).is_some(),
         "no scalar {key}"
     );
-    let mut writer = burn_pack::Writer::new(reader.into_tensors().unwrap());
+    let mut writer = burn_pack::Writer::new(reader.into_tensors().expect("fixture tensors decode"));
     for (id, path) in &metadata {
         writer = writer.with_metadata(id, path);
     }
     for (key, value) in scalars {
         writer = writer.with_scalar(&key, value);
     }
-    writer.into_bytes().unwrap().to_vec()
+    writer
+        .into_bytes()
+        .expect("Burnpack writer serializes")
+        .to_vec()
 }
 
 /// Burn rebuilds each parameter's Adam state at the rank its `{id}.__rank` scalar declares and
@@ -1904,12 +1971,13 @@ fn replace_scalar(optimizer: &[u8], key: &str, value: burn_pack::Scalar) -> Vec<
 fn trainer_optimizer_with_inconsistent_rank_scalar_yields_a_typed_error() {
     use burn_pack::Scalar;
     let fixture = trainer_fixture(8);
-    let original: Value = serde_json::from_str(fixture.trainer.manifest_json()).unwrap();
+    let original: Value =
+        serde_json::from_str(fixture.trainer.manifest_json()).expect("fixture JSON is valid");
     let mut tally = Tally::default();
     let own = burn_pack::Reader::from_bytes(burn_pack::Bytes::from_bytes_vec(
         fixture.trainer.optimizer_bytes().to_vec(),
     ))
-    .unwrap()
+    .expect("fixture optimizer bytes parse")
     .scalars()["1.__rank"];
     // Every rank a record could name except the parameter's own; rank 9 and above also reaches
     // Burn's unsupported-rank panic.

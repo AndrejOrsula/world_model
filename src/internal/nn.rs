@@ -6,7 +6,7 @@ use burn::nn::{Linear, LinearConfig, PaddingConfig2d};
 use burn::tensor::activation::{relu, sigmoid, tanh};
 use burn::tensor::{Device, Tensor};
 
-/// Two-layer MLP head (ReLU hidden).
+/// Two-layer MLP head (`ReLU` hidden).
 #[derive(Module, Debug)]
 pub struct Mlp {
     fc1: Linear,
@@ -529,7 +529,7 @@ fn linear_parameters(
 fn checked_parameter_bytes(counts: &[usize], field: &'static str) -> Result<(), ConfigError> {
     let elements = checked_sum(counts, field)?;
     let bytes = elements
-        .checked_mul(std::mem::size_of::<f32>())
+        .checked_mul(size_of::<f32>())
         .ok_or(ConfigError::DimensionOverflow { field })?;
     if bytes > isize::MAX as usize {
         return Err(invalid(

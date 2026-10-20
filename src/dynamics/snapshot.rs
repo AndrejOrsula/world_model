@@ -969,12 +969,14 @@ pub(crate) fn validate_weights(bytes: &[u8], limits: SnapshotLimits) -> Result<(
             reason: "truncated header length",
         });
     }
-    let header_len =
-        usize::try_from(u64::from_le_bytes(bytes[..8].try_into().unwrap())).map_err(|_| {
-            SnapshotError::Limit {
-                what: "header bytes",
-            }
-        })?;
+    let header_len = usize::try_from(u64::from_le_bytes(
+        bytes[..8]
+            .try_into()
+            .expect("header length is checked to contain 8 bytes"),
+    ))
+    .map_err(|_| SnapshotError::Limit {
+        what: "header bytes",
+    })?;
     if header_len > MAX_SAFE_TENSORS_HEADER || header_len > bytes.len() - 8 {
         return Err(SnapshotError::Limit {
             what: "header bytes",

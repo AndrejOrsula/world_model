@@ -48,7 +48,7 @@ impl ConfigInput {
     ///
     /// Returns [`ConfigError::ClearRequired`] for a `Clear` of a required field or of
     /// `action_schema`, and the validation errors of the merged configuration.
-    pub fn resolve_layers(layers: &[ConfigInput]) -> Result<ResolvedConfig, ConfigError> {
+    pub fn resolve_layers(layers: &[Self]) -> Result<ResolvedConfig, ConfigError> {
         let defaults = DynamicsConfig::default();
         let mut layered = LayeredResolution::new(layers);
         // Field order is the report's entry order and the error precedence.
@@ -140,8 +140,8 @@ impl RequestedConfig {
             decoder_input,
         )?;
         model_parameter_count
-            .checked_mul(std::mem::size_of::<f32>())
-            .filter(|bytes| *bytes <= isize::MAX as usize)
+            .checked_mul(size_of::<f32>())
+            .filter(|bytes| isize::try_from(*bytes).is_ok())
             .ok_or(ConfigError::DimensionOverflow {
                 field: "model_parameters",
             })?;

@@ -13,7 +13,7 @@ fn bits<const D: usize>(value: Tensor<D>) -> Vec<u32> {
     value
         .into_data()
         .try_to_vec::<f32>()
-        .unwrap()
+        .expect("tensor data should convert to f32")
         .into_iter()
         .map(f32::to_bits)
         .collect()
@@ -424,9 +424,9 @@ fn checkpoint_rejects_configuration_mismatch() {
         .losses(
             &batch,
             &different_objective,
-            world_model::dynamics::Noise::Keyed {
-                key: world_model::dynamics::NoiseKey::new(4),
-                stream: world_model::dynamics::StreamId::new(7),
+            Noise::Keyed {
+                key: NoiseKey::new(4),
+                stream: StreamId::new(7),
             },
         )
         .unwrap();

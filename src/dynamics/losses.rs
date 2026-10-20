@@ -66,6 +66,7 @@ impl Default for Objective {
 
 #[must_use]
 #[non_exhaustive]
+#[derive(Debug)]
 pub struct DynamicsLosses {
     pub reconstruction: Tensor<1>,
     pub kl: Tensor<1>,

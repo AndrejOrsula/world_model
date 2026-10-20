@@ -32,7 +32,7 @@ fn layers() -> ConfigInput {
 }
 
 fn config() -> world_model::dynamics::ResolvedConfig {
-    ConfigInput::resolve_layers(&[layers()]).unwrap()
+    ConfigInput::resolve_layers(&[layers()]).expect("training config should resolve")
 }
 
 fn batch(with_successors: bool) -> ValidatedTransitionBatch {
@@ -61,7 +61,7 @@ fn batch_with_units(with_successors: bool, unit: &str) -> ValidatedTransitionBat
         None,
         TransitionMetadata::default(),
     ))
-    .unwrap()
+    .expect("training batch should validate")
 }
 
 // Only the checkpoint tests restore onto a one-row batch.
@@ -84,7 +84,7 @@ fn one_row_batch() -> ValidatedTransitionBatch {
         None,
         TransitionMetadata::default(),
     ))
-    .unwrap()
+    .expect("one row training batch should validate")
 }
 
 fn noise(stream: u64) -> Noise {
@@ -227,7 +227,7 @@ fn tensor_bits(tensor: burn::tensor::Tensor<1>) -> Vec<u32> {
     tensor
         .into_data()
         .try_to_vec::<f32>()
-        .unwrap()
+        .expect("tensor data should convert to f32")
         .into_iter()
         .map(f32::to_bits)
         .collect()

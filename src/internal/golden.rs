@@ -1,7 +1,7 @@
 //! Exact Flex goldens keyed by floating-point class (test support).
 //!
 //! Flex runs matrix products through `gemm`, which picks its micro-kernel when first called: FMA on
-//! an x86_64 host that has it, NEON on aarch64, scalar code otherwise; the C library picks its
+//! an `x86_64` host that has it, NEON on `aarch64`, scalar code otherwise; the C library picks its
 //! `sin`/`exp` variants the same way. Each kernel rounds differently, so reports compare only
 //! within a floating-point class. A different class needs its own reviewed golden.
 
@@ -41,7 +41,7 @@ pub(crate) fn assert_report(name: &str, report: &str, goldens: &[(&str, &str)]) 
     let Some((_, expected)) = goldens.iter().find(|(recorded, _)| *recorded == class) else {
         let mut known = String::new();
         for (recorded, _) in goldens {
-            write!(known, " {recorded}").unwrap();
+            write!(known, " {recorded}").expect("writing to a String cannot fail");
         }
         panic!(
             "{name}: no golden recorded for the {class} floating-point class (recorded:{known}); \

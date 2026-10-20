@@ -1,7 +1,7 @@
 //! Helpers shared by the integration test targets that declare `mod common;`.
 
 /// Runs `future` to completion on the current thread, parking it while the future is pending.
-pub fn block_on<F: std::future::Future>(future: F) -> F::Output {
+pub fn block_on<F: Future>(future: F) -> F::Output {
     use std::{
         sync::Arc,
         task::{Context, Poll, Wake, Waker},

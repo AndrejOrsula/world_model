@@ -181,7 +181,10 @@ fn checked_compat_constructors_refuse_invalid_or_unrepresentable_shapes() {
 }
 
 fn values<const D: usize>(tensor: Tensor<D>) -> Vec<f32> {
-    tensor.into_data().try_to_vec::<f32>().unwrap()
+    tensor
+        .into_data()
+        .try_to_vec::<f32>()
+        .expect("tensor data should convert to f32")
 }
 
 fn assert_nonzero<const D: usize>(tensor: Tensor<D>) {

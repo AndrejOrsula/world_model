@@ -41,6 +41,7 @@ pub struct SequenceInputs<'a> {
 
 /// Per-step prediction losses, accumulated over a (masked) sequence; each is a one-element tensor
 /// still attached to the model's graph.
+#[derive(Debug)]
 pub struct SeqLosses {
     /// Feature-mean squared reconstruction error, divided by the mask's sum (at least 1).
     pub recon: Tensor<1>,
@@ -132,12 +133,11 @@ fn run_sequence_inner(
 
     // --- pass 1: teacher-forced (posterior), with the reward and continuation heads ---
     let encoded;
-    let teacher_features = match features {
-        Some(features) => features,
-        None => {
-            encoded = encode_steps(model, observations.clone());
-            &encoded
-        }
+    let teacher_features = if let Some(features) = features {
+        features
+    } else {
+        encoded = encode_steps(model, observations.clone());
+        &encoded
     };
     let mut reward = Tensor::<1>::zeros([1], device);
     let mut continue_loss = Tensor::<1>::zeros([1], device);
@@ -348,7 +348,7 @@ pub fn model_horizon_error(
 /// path — byte-identical), or symlog two-hot cross-entropy
 /// `-(twohot(symlog(r)) · log_softmax(logits))` when the categorical head is enabled.
 /// The `Some` branch reads the raw reward targets to host to build the two-hot vectors;
-/// only ever taken on the native CPU continuous path (`reward_bins >= 2`), never on wasm.
+/// only ever taken on the native CPU continuous path (`reward_bins >= 2`), never on `wasm`.
 fn reward_loss_per_lane(
     prediction: Tensor<2>, // [batch, 1] scalar | [batch, bins] logits
     target: Tensor<2>,     // [batch, 1] raw reward
@@ -428,7 +428,7 @@ mod legacy_sampling_oracle {
         tensor
             .into_data()
             .try_to_vec::<f32>()
-            .unwrap()
+            .expect("oracle test tensors contain f32 data")
             .into_iter()
             .map(f32::to_bits)
             .collect()
@@ -609,7 +609,7 @@ mod legacy_sampling_oracle {
             crate::dynamics::noise::NoiseKey::new(0x5eed_0000 + case.seed),
             crate::dynamics::noise::StreamId::new(3),
         )
-        .unwrap()
+        .expect("oracle model configuration is valid")
     }
 
     fn run(case: &Case, model: &Dynamics, inputs: &Inputs, recorder: &mut Recorder) -> SeqLosses {
@@ -628,7 +628,7 @@ mod legacy_sampling_oracle {
             || recorder.uniform(),
             &model.devices()[0],
         )
-        .unwrap()
+        .expect("oracle sequence inputs match the model configuration")
     }
 
     pub(super) fn loss_line(losses: &SeqLosses) -> String {
@@ -641,7 +641,8 @@ mod legacy_sampling_oracle {
         ];
         let mut line = String::new();
         for (name, value) in words {
-            write!(line, " {name}={:08x}", bits(value.clone())[0]).unwrap();
+            write!(line, " {name}={:08x}", bits(value.clone())[0])
+                .expect("writing to a String cannot fail");
         }
         line
     }
@@ -722,9 +723,9 @@ mod legacy_sampling_oracle {
             model.visit(&mut digest);
             for input in std::iter::once(&inputs.observations).chain(inputs.features.as_ref()) {
                 let grad = input.grad(&grads).expect("input gradient");
-                bits(grad)
-                    .into_iter()
-                    .for_each(|word| fnv(&mut digest.hash, word));
+                for word in bits(grad) {
+                    fnv(&mut digest.hash, word);
+                }
             }
             writeln!(
                 report,

@@ -13,8 +13,13 @@ struct Values(Vec<Vec<f32>>);
 
 impl ModuleVisitor for Values {
     fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
-        self.0
-            .push(param.val().into_data().try_to_vec::<f32>().unwrap());
+        self.0.push(
+            param
+                .val()
+                .into_data()
+                .try_to_vec::<f32>()
+                .expect("parameter data should convert to f32"),
+        );
     }
 }
 

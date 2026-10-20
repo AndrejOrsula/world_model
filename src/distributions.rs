@@ -341,7 +341,9 @@ mod soft_unimix_tests {
         }
         fn digest(words: &[u32]) -> u64 {
             let mut hash = 0xcbf2_9ce4_8422_2325;
-            words.iter().for_each(|word| fnv(&mut hash, *word));
+            for word in words {
+                fnv(&mut hash, *word);
+            }
             hash
         }
         let device = Device::flex();

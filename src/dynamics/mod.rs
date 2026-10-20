@@ -7,7 +7,8 @@ pub(crate) mod legacy;
 pub mod losses;
 pub mod model;
 pub mod noise;
-#[cfg(all(test, feature = "flex"))]
+#[cfg(test)]
+#[cfg(feature = "flex")]
 mod refactor_oracle;
 #[cfg(feature = "training")]
 pub mod training;

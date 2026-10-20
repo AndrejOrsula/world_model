@@ -4,6 +4,7 @@ all-features = true
 
 [advisories]
 unmaintained = "all"
+unsound = "all"
 yanked = "deny"
 unused-ignored-advisory = "deny"
 [[advisories.ignore]]
@@ -27,10 +28,11 @@ allow = [
 
 [bans]
 # Burn/CubeCL retain multiple transitive versions. The package lock and feature
-# closure checks track that graph; duplicate versions alone are not a violation.
-multiple-versions = "allow"
+# closure checks track that graph; duplicate-version warnings remain advisory.
+multiple-versions = "warn"
 wildcards = "deny"
 
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

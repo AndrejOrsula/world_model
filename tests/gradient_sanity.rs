@@ -14,7 +14,10 @@ const ROUNDING_ULPS: f32 = 8.0;
 const RELATIVE_TOLERANCE: f32 = 1.0e-3;
 
 fn scalar<const D: usize>(tensor: Tensor<D>) -> f32 {
-    let values = tensor.into_data().try_to_vec::<f32>().unwrap();
+    let values = tensor
+        .into_data()
+        .try_to_vec::<f32>()
+        .expect("scalar tensor data should convert to f32");
     assert_eq!(values.len(), 1);
     values[0]
 }
