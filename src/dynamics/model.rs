@@ -2096,14 +2096,24 @@ mod tests {
         crate::internal::golden::assert_report(
             "legacy batch losses",
             &report,
-            &[(
-                "x86_64-fma",
-                "\
-                 T=1 losses recon=3ea51b03 kl=3dccccce\n\
-                 T=1 losses_with_features recon=3ea13c83 kl=3dccccce\n\
-                 T=2 losses recon=3ea8fc1a kl=3dd630f3\n\
-                 T=2 losses_with_features recon=3ea8fc1a kl=3dce64a7\n",
-            )],
+            &[
+                (
+                    "x86_64-fma",
+                    "\
+                     T=1 losses recon=3ea51b03 kl=3dccccce\n\
+                     T=1 losses_with_features recon=3ea13c83 kl=3dccccce\n\
+                     T=2 losses recon=3ea8fc1a kl=3dd630f3\n\
+                     T=2 losses_with_features recon=3ea8fc1a kl=3dce64a7\n",
+                ),
+                (
+                    "aarch64-neon",
+                    "\
+                     T=1 losses recon=3ea51b03 kl=3dccccce\n\
+                     T=1 losses_with_features recon=3ea13c83 kl=3dccccce\n\
+                     T=2 losses recon=3ea8fc1a kl=3dd630f3\n\
+                     T=2 losses_with_features recon=3ea8fc1a kl=3dce64a7\n",
+                ),
+            ],
         );
     }
 
@@ -2118,14 +2128,24 @@ mod tests {
         crate::internal::golden::assert_report(
             "legacy batch gradients",
             &report,
-            &[(
-                "x86_64-fma",
-                "\
-                 T=1 losses recon=3ea51b03 kl=3dccccce grads=9a4de38622b0a58d\n\
-                 T=1 losses_with_features recon=3ea13c83 kl=3dccccce grads=beb96e01d2c07a54\n\
-                 T=2 losses recon=3ea8fc1a kl=3dd630f2 grads=9bf49bbe4a6abe6d\n\
-                 T=2 losses_with_features recon=3ea8fc1a kl=3dce64a8 grads=a3128b8131332696\n",
-            )],
+            &[
+                (
+                    "x86_64-fma",
+                    "\
+                     T=1 losses recon=3ea51b03 kl=3dccccce grads=9a4de38622b0a58d\n\
+                     T=1 losses_with_features recon=3ea13c83 kl=3dccccce grads=beb96e01d2c07a54\n\
+                     T=2 losses recon=3ea8fc1a kl=3dd630f2 grads=9bf49bbe4a6abe6d\n\
+                     T=2 losses_with_features recon=3ea8fc1a kl=3dce64a8 grads=a3128b8131332696\n",
+                ),
+                (
+                    "aarch64-neon",
+                    "\
+                     T=1 losses recon=3ea51b03 kl=3dccccce grads=16e972540ac80e25\n\
+                     T=1 losses_with_features recon=3ea13c83 kl=3dccccce grads=ad06778d1bfe2717\n\
+                     T=2 losses recon=3ea8fc1a kl=3dd630f2 grads=a41614d3882e2180\n\
+                     T=2 losses_with_features recon=3ea8fc1a kl=3dce64a8 grads=36a1fa1745f737e1\n",
+                ),
+            ],
         );
     }
 

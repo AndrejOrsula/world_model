@@ -45,25 +45,42 @@ fn digest<const D: usize>(tensor: Tensor<D>) -> u64 {
     hash
 }
 
-struct ParamDigest<'a> {
-    grads: Option<&'a burn::tensor::Gradients>,
+/// Digests every float parameter's values in module visiting order.
+struct ValueDigest(u64);
+
+impl ModuleVisitor for ValueDigest {
+    fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+        fnv(&mut self.0, bits(param.val()));
+    }
+}
+
+fn module_digest<M: Module>(module: &M) -> u64 {
+    let mut visitor = ValueDigest(0xcbf2_9ce4_8422_2325);
+    module.visit(&mut visitor);
+    visitor.0
+}
+
+/// Digests every float parameter's gradient in module visiting order; a parameter without one
+/// contributes `u32::MAX`.
+#[cfg(feature = "training")]
+struct GradDigest<'a> {
+    grads: &'a burn::tensor::Gradients,
     hash: u64,
 }
 
-impl ModuleVisitor for ParamDigest<'_> {
+#[cfg(feature = "training")]
+impl ModuleVisitor for GradDigest<'_> {
     fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
-        match self.grads {
-            None => fnv(&mut self.hash, bits(param.val())),
-            Some(grads) => match param.val().grad(grads) {
-                Some(grad) => fnv(&mut self.hash, bits(grad)),
-                None => fnv(&mut self.hash, [u32::MAX]),
-            },
+        match param.val().grad(self.grads) {
+            Some(grad) => fnv(&mut self.hash, bits(grad)),
+            None => fnv(&mut self.hash, [u32::MAX]),
         }
     }
 }
 
-fn module_digest<M: Module>(module: &M, grads: Option<&burn::tensor::Gradients>) -> u64 {
-    let mut visitor = ParamDigest {
+#[cfg(feature = "training")]
+fn gradient_digest<M: Module>(module: &M, grads: &burn::tensor::Gradients) -> u64 {
+    let mut visitor = GradDigest {
         grads,
         hash: 0xcbf2_9ce4_8422_2325,
     };
@@ -163,7 +180,7 @@ fn report(device: &Device) -> String {
         let model = keyed_model(&config, device, 501);
         out.push_str(&format!(
             "{name} init={:016x}\n",
-            module_digest(model.inner(), None)
+            module_digest(model.inner())
         ));
         for (lanes, steps) in [(1, 1), (1, 3), (2, 3), (3, 2)] {
             let noise = Noise::Keyed {
@@ -192,11 +209,13 @@ fn report(device: &Device) -> String {
                     bits(losses.reconstruction.clone())[0],
                     bits(losses.kl.clone())[0]
                 ));
+                // Only a training build has autodiff devices.
+                #[cfg(feature = "training")]
                 if device.is_autodiff() {
                     let grads = (losses.reconstruction + losses.kl).backward();
                     out.push_str(&format!(
                         " grads={:016x}",
-                        module_digest(model.inner(), Some(&grads))
+                        gradient_digest(model.inner(), &grads)
                     ));
                 }
                 out.push('\n');
@@ -323,9 +342,10 @@ fn inference_paths_match_the_recorded_oracle() {
     crate::internal::golden::assert_report(
         "refactor inference paths",
         &report,
-        &[(
-            "x86_64-fma",
-            "\
+        &[
+            (
+                "x86_64-fma",
+                "\
                  vector init=883f844d9af775f7\n\
                  vector B=1 T=1 transitions recon=3f2c56e0 kl=3dccccce\n\
                  vector B=1 T=1 legacy recon=3ee065cd kl=3dccccce\n\
@@ -368,7 +388,54 @@ fn inference_paths_match_the_recorded_oracle() {
                  pixel B=2 P=1 compat obs=26e1c39a46d2ddae latents=7e5300f69c975625\n\
                  pixel B=2 P=3 keyed obs=a7feb2483b31e204 latents=8e01fcb82e7538b5\n\
                  pixel B=2 P=3 compat obs=3a81e7a0b1944c77 latents=a528004df61a3f75\n",
-        )],
+            ),
+            (
+                "aarch64-neon",
+                "\
+                 vector init=883f844d9af775f7\n\
+                 vector B=1 T=1 transitions recon=3f2c56e0 kl=3dccccce\n\
+                 vector B=1 T=1 legacy recon=3ee065cc kl=3dccccce\n\
+                 vector B=1 T=3 transitions recon=3f00c412 kl=3dccccce\n\
+                 vector B=1 T=3 legacy recon=3f385f90 kl=3dccccce\n\
+                 vector B=2 T=3 transitions recon=3ed270a5 kl=3dcccccf\n\
+                 vector B=2 T=3 legacy recon=3eca25ec kl=3dccccce\n\
+                 vector B=3 T=2 transitions recon=3ec0a6d4 kl=3dccccce\n\
+                 vector B=3 T=2 legacy recon=3e8d59c0 kl=3dccccce\n\
+                 vector B=1 run_sequence 3eee31da 3f7ee533 3dccccce 3ec50672 3f563937 draws=9\n\
+                 vector B=1 horizon 3e133d96 3f20370c 3e0ef393 3f251a89\n\
+                 vector B=2 run_sequence 3ee1fcee 3f55b3e2 3dccccce 3ec5ef9b 3f5a8f08 draws=18\n\
+                 vector B=2 horizon 3e98ba07 3ef32530 3e94f614 3ef5b36b\n\
+                 vector B=1 P=1 keyed obs=c27d53f0cddc930a latents=fa583015d16d3a08\n\
+                 vector B=1 P=1 compat obs=15b7a0971c8060a5 latents=27ab54e4f92cfac8\n\
+                 vector B=1 P=3 keyed obs=6e02c656f50c7612 latents=0ecb978cf1f70dc8\n\
+                 vector B=1 P=3 compat obs=697650cfbe156fb2 latents=d961af9cd0344b98\n\
+                 vector B=2 P=1 keyed obs=8121d745d5979bf0 latents=a1489800bb85a435\n\
+                 vector B=2 P=1 compat obs=a0e7ee99a36b65dd latents=797453ba108b8745\n\
+                 vector B=2 P=3 keyed obs=3c25d4ad8e269466 latents=cd5d4e0eb1667385\n\
+                 vector B=2 P=3 compat obs=0f9c4c7a52859f8d latents=7fa65dc2c56aa1b5\n\
+                 pixel init=7e59679f11078609\n\
+                 pixel B=1 T=1 transitions recon=3f065fa1 kl=3dccccce\n\
+                 pixel B=1 T=1 legacy recon=3ef01684 kl=3dccccce\n\
+                 pixel B=1 T=3 transitions recon=3f178d1c kl=3dccccce\n\
+                 pixel B=1 T=3 legacy recon=3f590b94 kl=3dccccce\n\
+                 pixel B=2 T=3 transitions recon=3ed2fd62 kl=3dcccccf\n\
+                 pixel B=2 T=3 legacy recon=3ee57214 kl=3dccccce\n\
+                 pixel B=3 T=2 transitions recon=3ed944f6 kl=3dccccce\n\
+                 pixel B=3 T=2 legacy recon=3e932d53 kl=3dccccce\n\
+                 pixel B=1 run_sequence 3ed0c0da 3f996a3c 3dccccce 3ed3513b 3f67560a draws=6\n\
+                 pixel B=1 horizon 3de31897 3f36ee28 3df069cd 3f30f50c\n\
+                 pixel B=2 run_sequence 3edbcd44 3f6004e0 3dccccce 3ec020af 3f647068 draws=12\n\
+                 pixel B=2 horizon 3e85b461 3efa8cfc 3e889fce 3ef89c2b\n\
+                 pixel B=1 P=1 keyed obs=7cd4dc73328e7a06 latents=3c7aa856a382a1a5\n\
+                 pixel B=1 P=1 compat obs=42e99a5996e0d67e latents=325e0f1bb813bb95\n\
+                 pixel B=1 P=3 keyed obs=61332f646df533ce latents=565199579c5d6e65\n\
+                 pixel B=1 P=3 compat obs=e43f2f16f36471df latents=c29b43f6a023fc45\n\
+                 pixel B=2 P=1 keyed obs=67f696b0b984f0b7 latents=bbdb9ab7ac4c5525\n\
+                 pixel B=2 P=1 compat obs=26e1c39a46d2ddae latents=7e5300f69c975625\n\
+                 pixel B=2 P=3 keyed obs=a7feb2483b31e204 latents=8e01fcb82e7538b5\n\
+                 pixel B=2 P=3 compat obs=3a81e7a0b1944c77 latents=a528004df61a3f75\n",
+            ),
+        ],
     );
 }
 
@@ -405,7 +472,7 @@ fn gradients_and_fitter_steps_match_the_recorded_oracle() {
                 bits(outcome.losses.kl)[0]
             ));
         }
-        let params = module_digest(fitter.model().inner(), None);
+        let params = module_digest(fitter.model().inner());
         report.push_str(&format!("{name} fit params={params:016x}\n"));
         // The same steps over batches uploaded once end at the same parameters.
         let mut prepared_fitter = super::training::Fitter::new_with_init(
@@ -431,15 +498,16 @@ fn gradients_and_fitter_steps_match_the_recorded_oracle() {
                     .unwrap(),
             );
         }
-        assert_eq!(module_digest(prepared_fitter.model().inner(), None), params);
+        assert_eq!(module_digest(prepared_fitter.model().inner()), params);
     }
     println!("{report}");
     crate::internal::golden::assert_report(
         "refactor gradients and fitter steps",
         &report,
-        &[(
-            "x86_64-fma",
-            "\
+        &[
+            (
+                "x86_64-fma",
+                "\
                  vector init=883f844d9af775f7\n\
                  vector B=1 T=1 transitions recon=3f2c56e0 kl=3dccccce grads=54cf84dafcfa40d4\n\
                  vector B=1 T=1 legacy recon=3ee065cd kl=3dccccce grads=af72d299fbf15796\n\
@@ -468,7 +536,40 @@ fn gradients_and_fitter_steps_match_the_recorded_oracle() {
                  pixel fit step=2 recon=3f073782 kl=3df3054d\n\
                  pixel fit step=3 recon=3f263be6 kl=3deaa7db\n\
                  pixel fit params=1bf0290ad67079e5\n",
-        )],
+            ),
+            (
+                "aarch64-neon",
+                "\
+                 vector init=883f844d9af775f7\n\
+                 vector B=1 T=1 transitions recon=3f2c56e0 kl=3dccccce grads=8c9b9f8aa7fca29e\n\
+                 vector B=1 T=1 legacy recon=3ee065cc kl=3dccccce grads=8de453a3b6dad961\n\
+                 vector B=1 T=3 transitions recon=3f00c412 kl=3dccccce grads=13424d49fd28354c\n\
+                 vector B=1 T=3 legacy recon=3f385f90 kl=3dccccce grads=e72ebd4366f63a68\n\
+                 vector B=2 T=3 transitions recon=3ed270a5 kl=3dcccccf grads=7c56700397866423\n\
+                 vector B=2 T=3 legacy recon=3eca25ec kl=3dccccce grads=9b2ffe605911fb6b\n\
+                 vector B=3 T=2 transitions recon=3ec0a6d4 kl=3dccccce grads=debaf78762e31d76\n\
+                 vector B=3 T=2 legacy recon=3e8d59c0 kl=3dccccce grads=d476276211b9e0bd\n\
+                 pixel init=7e59679f11078609\n\
+                 pixel B=1 T=1 transitions recon=3f065fa1 kl=3dccccce grads=ccbd83175899c47b\n\
+                 pixel B=1 T=1 legacy recon=3ef01684 kl=3dccccce grads=1af41f68f862340b\n\
+                 pixel B=1 T=3 transitions recon=3f178d1c kl=3dccccce grads=28ec82dab35c3d1e\n\
+                 pixel B=1 T=3 legacy recon=3f590b94 kl=3dccccce grads=8c86c0b67c08b206\n\
+                 pixel B=2 T=3 transitions recon=3ed2fd62 kl=3dcccccf grads=f1c895d2541fb843\n\
+                 pixel B=2 T=3 legacy recon=3ee57214 kl=3dccccce grads=17808f4a8750e139\n\
+                 pixel B=3 T=2 transitions recon=3ed944f6 kl=3dccccce grads=f1c5a4ffa7986aa0\n\
+                 pixel B=3 T=2 legacy recon=3e932d53 kl=3dccccce grads=7e88a2dcef8bc7d9\n\
+                 vector fit step=0 recon=3f00eb8b kl=3dccddea\n\
+                 vector fit step=1 recon=3f1ddfd6 kl=3dccccce\n\
+                 vector fit step=2 recon=3f0205e1 kl=3dd26fcd\n\
+                 vector fit step=3 recon=3f2f80fc kl=3dccccce\n\
+                 vector fit params=42fd7d9d0c4aa1b6\n\
+                 pixel fit step=0 recon=3eedfb68 kl=3dfc4df8\n\
+                 pixel fit step=1 recon=3f25f521 kl=3de84466\n\
+                 pixel fit step=2 recon=3f073782 kl=3df3054d\n\
+                 pixel fit step=3 recon=3f263be6 kl=3deaa7db\n\
+                 pixel fit params=90aab441e0ccdf38\n",
+            ),
+        ],
     );
 }
 
@@ -563,7 +664,7 @@ fn flattened_encoding_matches_per_step_encoding_within_reassociation() {
                 (
                     terms,
                     visitor.values,
-                    module_digest(model.inner(), Some(&grads)),
+                    gradient_digest(model.inner(), &grads),
                 )
             });
             let [
@@ -591,16 +692,28 @@ fn flattened_encoding_matches_per_step_encoding_within_reassociation() {
     crate::internal::golden::assert_report(
         "per-step encoding gradients",
         &digests,
-        &[(
-            "x86_64-fma",
-            "\
-             vector lanes=1 steps=3 grads=c5c440295067d4d7\n\
-             vector lanes=2 steps=3 grads=ef4fd2bcd7921976\n\
-             vector lanes=3 steps=2 grads=6057dfaf3a733e77\n\
-             pixel lanes=1 steps=3 grads=8003f59a39b4206d\n\
-             pixel lanes=2 steps=3 grads=593067414270072a\n\
-             pixel lanes=3 steps=2 grads=3dd711290ef10700\n",
-        )],
+        &[
+            (
+                "x86_64-fma",
+                "\
+                 vector lanes=1 steps=3 grads=c5c440295067d4d7\n\
+                 vector lanes=2 steps=3 grads=ef4fd2bcd7921976\n\
+                 vector lanes=3 steps=2 grads=6057dfaf3a733e77\n\
+                 pixel lanes=1 steps=3 grads=8003f59a39b4206d\n\
+                 pixel lanes=2 steps=3 grads=593067414270072a\n\
+                 pixel lanes=3 steps=2 grads=3dd711290ef10700\n",
+            ),
+            (
+                "aarch64-neon",
+                "\
+                 vector lanes=1 steps=3 grads=86c289fc78a1822f\n\
+                 vector lanes=2 steps=3 grads=aa3fe768db3f6898\n\
+                 vector lanes=3 steps=2 grads=d476276211b9e0bd\n\
+                 pixel lanes=1 steps=3 grads=5cd5e860f58aceb5\n\
+                 pixel lanes=2 steps=3 grads=869b3f7d373044fc\n\
+                 pixel lanes=3 steps=2 grads=7e88a2dcef8bc7d9\n",
+            ),
+        ],
     );
     assert!(worst <= 8.0 * f32::EPSILON, "{worst:e}");
 }

@@ -400,12 +400,20 @@ mod soft_unimix_tests {
         crate::internal::golden::assert_report(
             "straight-through samplers",
             &report,
-            &[(
-                "x86_64-fma",
-                "\
-                 unimix=0 draws=6 draw_digest=d7b78f563fd93494 sample=d16460c0173ef895\n\
-                 unimix=0.3 draws=6 draw_digest=d7b78f563fd93494 sample=4d39b4334544eb95\n",
-            )],
+            &[
+                (
+                    "x86_64-fma",
+                    "\
+                     unimix=0 draws=6 draw_digest=d7b78f563fd93494 sample=d16460c0173ef895\n\
+                     unimix=0.3 draws=6 draw_digest=d7b78f563fd93494 sample=4d39b4334544eb95\n",
+                ),
+                (
+                    "aarch64-neon",
+                    "\
+                     unimix=0 draws=6 draw_digest=d7b78f563fd93494 sample=d16460c0173ef895\n\
+                     unimix=0.3 draws=6 draw_digest=d7b78f563fd93494 sample=4d39b4334544eb95\n",
+                ),
+            ],
         );
     }
 

@@ -674,7 +674,10 @@ mod legacy_sampling_oracle {
         crate::internal::golden::assert_report(
             "legacy sequence losses and draws",
             &report,
-            &[("x86_64-fma", EXPECTED_SEQUENCE)],
+            &[
+                ("x86_64-fma", EXPECTED_SEQUENCE),
+                ("aarch64-neon", EXPECTED_SEQUENCE_AARCH64_NEON),
+            ],
         );
     }
 
@@ -737,11 +740,20 @@ mod legacy_sampling_oracle {
         crate::internal::golden::assert_report(
             "legacy sequence gradients",
             &report,
-            &[("x86_64-fma", EXPECTED_GRADIENTS)],
+            &[
+                ("x86_64-fma", EXPECTED_GRADIENTS),
+                ("aarch64-neon", EXPECTED_GRADIENTS_AARCH64_NEON),
+            ],
         );
     }
 
     const EXPECTED_SEQUENCE: &str = "\
+t1 draws=4 digest=c246717a46338d66 recon=3e3010f2 reward=3e80b47a kl=3dccccce open_loop=00000000 continue=40daacc8\n\
+t2-overshoot draws=8 digest=cbae49a6c5b0132c recon=3ef22db1 reward=3f9a1150 kl=3d815d02 open_loop=3f1aa48e continue=404ba266\n\
+t2-masked-tail-unimix draws=8 digest=e7a8921ff7d5918e recon=3ef274bb reward=3f18ec51 kl=3dccccce open_loop=00000000 continue=3f6075f8\n\
+t2-features-twohot draws=12 digest=3ce86855cb9d76e5 recon=3eff57f8 reward=3fd90d1f kl=3d5cafea open_loop=00000000 continue=3f4e87bb\n\
+t3-singleton-classes draws=6 digest=72fe2ac00b4d3f5a recon=3eef5466 reward=3eb7ea77 kl=3dccccce open_loop=3f032522 continue=40400f70\n";
+    const EXPECTED_SEQUENCE_AARCH64_NEON: &str = "\
 t1 draws=4 digest=c246717a46338d66 recon=3e3010f2 reward=3e80b47a kl=3dccccce open_loop=00000000 continue=40daacc8\n\
 t2-overshoot draws=8 digest=cbae49a6c5b0132c recon=3ef22db1 reward=3f9a1150 kl=3d815d02 open_loop=3f1aa48e continue=404ba266\n\
 t2-masked-tail-unimix draws=8 digest=e7a8921ff7d5918e recon=3ef274bb reward=3f18ec51 kl=3dccccce open_loop=00000000 continue=3f6075f8\n\
@@ -758,4 +770,11 @@ t2-overshoot draws=8 digest=cbae49a6c5b0132c recon=3ef22db1 reward=3f9a1150 kl=3
 t2-masked-tail-unimix draws=8 digest=e7a8921ff7d5918e recon=3ef274bb reward=3f18ec51 kl=3dccccce open_loop=00000000 continue=3f6075f8 params=30 grads=12c38ef8e5c958d4\n\
 t2-features-twohot draws=12 digest=3ce86855cb9d76e5 recon=3eff57f8 reward=3fd90d1f kl=3d5cafe8 open_loop=00000000 continue=3f4e87bb params=30 grads=681781f1a428e48e\n\
 t3-singleton-classes draws=6 digest=72fe2ac00b4d3f5a recon=3eef5466 reward=3eb7ea77 kl=3dccccce open_loop=3f032522 continue=40400f70 params=30 grads=8d6478b5e5f0bf08\n";
+    #[cfg(feature = "training")]
+    const EXPECTED_GRADIENTS_AARCH64_NEON: &str = "\
+t1 draws=4 digest=c246717a46338d66 recon=3e3010f2 reward=3e80b47a kl=3dccccce open_loop=00000000 continue=40daacc8 params=30 grads=2bd796544e4a8ed9\n\
+t2-overshoot draws=8 digest=cbae49a6c5b0132c recon=3ef22db1 reward=3f9a1150 kl=3d815d02 open_loop=3f1aa48e continue=404ba266 params=30 grads=86b1711c4d214e62\n\
+t2-masked-tail-unimix draws=8 digest=e7a8921ff7d5918e recon=3ef274bb reward=3f18ec51 kl=3dccccce open_loop=00000000 continue=3f6075f8 params=30 grads=e4ab02037aea3733\n\
+t2-features-twohot draws=12 digest=3ce86855cb9d76e5 recon=3eff57f8 reward=3fd90d1f kl=3d5cafe8 open_loop=00000000 continue=3f4e87bb params=30 grads=b3ec673723af2f25\n\
+t3-singleton-classes draws=6 digest=72fe2ac00b4d3f5a recon=3eef5466 reward=3eb7ea77 kl=3dccccce open_loop=3f032522 continue=40400f70 params=30 grads=c994edfe8f3a44b9\n";
 }

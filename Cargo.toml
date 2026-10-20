@@ -58,6 +58,16 @@ document-features = "0.2.12"
 [workspace]
 resolver = "3"
 
+# burn-flex enables `gemm/f16`. gemm-f16 0.19 calls gemm-common's `#[inline]` half-precision NEON
+# asm helpers (`vfmaq_laneq_f16` and three siblings), which lack `#[target_feature(enable =
+# "fp16")]`. At opt-level 0 they are emitted out of line, where aarch64-unknown-linux-gnu has no
+# `fullfp16` and the assembler rejects them; optimized, they inline into gemm-f16's fp16 kernels
+# in every build tested so far. Release builds already optimize; this keeps `cargo test` building
+# on aarch64 Linux. A workspace that depends on world_model needs the same override in its own
+# root manifest.
+[profile.dev.package.gemm-f16]
+opt-level = 3
+
 [lints.rust]
 unsafe_code = "forbid"
 

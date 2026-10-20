@@ -289,5 +289,29 @@ async fn browser_webgpu_qualifies_actual_models_and_ingress() {
         backend.contains("WebGpu"),
         "Burn selected a non-browser WebGPU backend: {info:?}"
     );
+    // wgpu reports a browser's fallback (software) adapter as `Cpu`. The browser test uses
+    // `SOFTWARE_ADAPTER` to identify fallback adapters. This check only lowercases the label; its
+    // result parser uses Unicode case folding.
+    assert!(
+        format!("{:?}", info.device_type) != "Cpu",
+        "the browser returned a fallback adapter: {info:?}"
+    );
+    let name = info.name.to_lowercase();
+    let software = [
+        "swiftshader",
+        "llvmpipe",
+        "lavapipe",
+        "softpipe",
+        "basic render driver",
+    ]
+    .iter()
+    .any(|rasterizer| name.contains(rasterizer))
+        || name
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .any(|word| word == "warp");
+    assert!(
+        !software,
+        "the browser returned a software rasterizer: {info:?}"
+    );
     qualify_models(device, "burn-wgpu-browser", Some(identity)).await;
 }

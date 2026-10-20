@@ -1,3 +1,9 @@
+// Only the device-ingress tests, which need Flex, poll futures.
+#[cfg(feature = "flex")]
+mod common;
+
+#[cfg(feature = "flex")]
+use common::block_on;
 use world_model::data::{
     ActionSchema, BatchShape, ContinuationConvention, DataLimits, PackedTargetBlock,
     TransitionDataInput, TransitionMetadata, ValidatedTransitionBatch,
@@ -472,34 +478,6 @@ fn device_zero_dimensions_name_the_first_offending_dimension() {
             }),
             "device ingress {batch}x{steps}x{obs_dim}x{action_dim}"
         );
-    }
-}
-
-fn block_on<F: std::future::Future>(future: F) -> F::Output {
-    use std::{
-        sync::Arc,
-        task::{Context, Poll, Wake, Waker},
-        thread,
-    };
-
-    struct ThreadWaker(thread::Thread);
-    impl Wake for ThreadWaker {
-        fn wake(self: Arc<Self>) {
-            self.0.unpark();
-        }
-        fn wake_by_ref(self: &Arc<Self>) {
-            self.0.unpark();
-        }
-    }
-
-    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
-    let mut context = Context::from_waker(&waker);
-    let mut future = std::pin::pin!(future);
-    loop {
-        match future.as_mut().poll(&mut context) {
-            Poll::Ready(output) => return output,
-            Poll::Pending => thread::park(),
-        }
     }
 }
 

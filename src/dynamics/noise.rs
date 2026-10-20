@@ -66,7 +66,9 @@ impl UniformSource for SequenceRng {
 pub(crate) struct PhiloxSequence {
     key: NoiseKey,
     stream: StreamId,
-    // `block` is the next counter after `words`; it advances when a block is fetched.
+    // `block` is the next counter after `words`; it advances when a block is fetched. It wraps
+    // only after 2^64 blocks of four words from one sequence, about 584 years at one block per
+    // nanosecond, so the wrap is unreachable and draws stay infallible.
     block: u64,
     words: [u32; 4],
     // Index of the next word in `words`; 4 means the next draw fetches a block.

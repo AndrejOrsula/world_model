@@ -3,14 +3,30 @@
 use burn::tensor::{Device, Tensor, TensorData};
 use world_model::dynamics::{ConfigInput as DynamicsConfig, Init as DynamicsInit, NoiseKey};
 
-const EPSILON: f32 = 1.0e-3;
-const ABSOLUTE_TOLERANCE: f32 = 2.0e-4;
-const RELATIVE_TOLERANCE: f32 = 1.0e-2;
+// A central difference of an f32 loss has two error terms. Rounding each loss evaluation to within
+// a few ulps contributes up to `ROUNDING_ULPS * ulp(loss) / (2 * EPSILON)`; truncation contributes
+// `EPSILON^2 / 6` times the third derivative, covered with any autodiff/finite-difference
+// disagreement by `RELATIVE_TOLERANCE`. The x86_64-fma reference stayed below 0.2 of this tolerance
+// and at most 3.3e-6. The previous step, 1.0e-3, left the dynamics model observation differences
+// one or two loss ulps apart.
+const EPSILON: f32 = 1.0e-2;
+const ROUNDING_ULPS: f32 = 8.0;
+const RELATIVE_TOLERANCE: f32 = 1.0e-3;
 
 fn scalar<const D: usize>(tensor: Tensor<D>) -> f32 {
     let values = tensor.into_data().try_to_vec::<f32>().unwrap();
     assert_eq!(values.len(), 1);
     values[0]
+}
+
+fn ulp(value: f32) -> f32 {
+    assert!(value.is_finite(), "loss {value} is not finite");
+    let magnitude = value.abs();
+    if magnitude == f32::MAX {
+        magnitude - f32::from_bits(magnitude.to_bits() - 1)
+    } else {
+        f32::from_bits(magnitude.to_bits() + 1) - magnitude
+    }
 }
 
 fn assert_gradient_matches_central_difference(
@@ -23,6 +39,7 @@ fn assert_gradient_matches_central_difference(
     let mut compared = 0;
     let mut nonzero = 0;
     let mut finite_differences = Vec::with_capacity(values.len());
+    let rounding = ROUNDING_ULPS * ulp(numerical(values)) / (2.0 * EPSILON);
     for index in 0..values.len() {
         let mut plus = values.to_vec();
         let mut minus = values.to_vec();
@@ -31,8 +48,8 @@ fn assert_gradient_matches_central_difference(
         let finite_difference = (numerical(&plus) - numerical(&minus)) / (2.0 * EPSILON);
         finite_differences.push(finite_difference);
         let error = (attached[index] - finite_difference).abs();
-        let tolerance = ABSOLUTE_TOLERANCE
-            + RELATIVE_TOLERANCE * attached[index].abs().max(finite_difference.abs());
+        let tolerance =
+            rounding + RELATIVE_TOLERANCE * attached[index].abs().max(finite_difference.abs());
         assert!(
             error <= tolerance,
             "{name}[{index}]: autodiff {}, central difference {finite_difference}, error {error}, tolerance {tolerance}",

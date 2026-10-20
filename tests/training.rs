@@ -1,6 +1,9 @@
 #![cfg(all(feature = "training", feature = "flex"))]
 
+mod common;
+
 use burn::tensor::Device;
+use common::block_on;
 use world_model::{
     config::Field,
     data::{
@@ -61,6 +64,8 @@ fn batch_with_units(with_successors: bool, unit: &str) -> ValidatedTransitionBat
     .unwrap()
 }
 
+// Only the checkpoint tests restore onto a one-row batch.
+#[cfg(feature = "checkpoint")]
 fn one_row_batch() -> ValidatedTransitionBatch {
     ValidatedTransitionBatch::try_from(TransitionDataInput::new(
         BatchShape::new(1, 1, 4, 1),
@@ -525,31 +530,4 @@ fn one_row_trainer_checkpoint_resumes_before_gru_has_optimizer_state() {
     let (full_weights, _) = uninterrupted.save_trainer(None).unwrap();
     let (resumed_weights, _) = resumed.save_trainer(None).unwrap();
     assert_eq!(full_weights.weights(), resumed_weights.weights());
-}
-
-fn block_on<F: std::future::Future>(future: F) -> F::Output {
-    use std::{
-        pin::pin,
-        sync::Arc,
-        task::{Context, Poll, Wake, Waker},
-        thread,
-    };
-    struct ThreadWake(thread::Thread);
-    impl Wake for ThreadWake {
-        fn wake(self: Arc<Self>) {
-            self.0.unpark();
-        }
-        fn wake_by_ref(self: &Arc<Self>) {
-            self.0.unpark();
-        }
-    }
-    let waker = Waker::from(Arc::new(ThreadWake(thread::current())));
-    let mut context = Context::from_waker(&waker);
-    let mut future = pin!(future);
-    loop {
-        match future.as_mut().poll(&mut context) {
-            Poll::Ready(output) => return output,
-            Poll::Pending => thread::park(),
-        }
-    }
 }

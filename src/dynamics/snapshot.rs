@@ -980,6 +980,7 @@ pub(crate) fn validate_weights(bytes: &[u8], limits: SnapshotLimits) -> Result<(
             what: "header bytes",
         });
     }
+    validate_data_offsets(&bytes[8..8 + header_len], bytes.len() - 8 - header_len)?;
     let parsed =
         safetensors::SafeTensors::deserialize(bytes).map_err(SnapshotError::SafeTensors)?;
     let tensors = parsed.tensors();
@@ -990,6 +991,33 @@ pub(crate) fn validate_weights(bytes: &[u8], limits: SnapshotLimits) -> Result<(
     }
     for (name, tensor) in tensors {
         validate_tensor_shape(&name, tensor.shape())?;
+    }
+    Ok(())
+}
+
+/// Rejects a tensor data offset past the payload before `safetensors` reads the header:
+/// safetensors 0.8 adds the header length to the last end offset without an overflow check,
+/// which panics where overflow checks are on. A header that does not parse is left to
+/// `safetensors`, which reports it.
+#[cfg(feature = "checkpoint")]
+fn validate_data_offsets(header: &[u8], payload_len: usize) -> Result<(), SnapshotError> {
+    let Ok(serde_json::Value::Object(entries)) = serde_json::from_slice(header) else {
+        return Ok(());
+    };
+    let past_payload = |offset: &serde_json::Value| {
+        offset
+            .as_u64()
+            .is_some_and(|offset| u64::try_from(payload_len).map_or(true, |len| offset > len))
+    };
+    let beyond = entries
+        .iter()
+        .filter(|(name, _)| name.as_str() != "__metadata__")
+        .filter_map(|(_, entry)| entry.get("data_offsets")?.as_array())
+        .any(|offsets| offsets.iter().any(past_payload));
+    if beyond {
+        return Err(SnapshotError::Weights {
+            reason: "tensor data offsets exceed the payload",
+        });
     }
     Ok(())
 }

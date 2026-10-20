@@ -41,6 +41,7 @@ pub(crate) fn remap_optimizer_param_ids(
     let metadata = reader.metadata().clone();
     let scalars = reader.scalars().clone();
     let mut remap = BTreeMap::new();
+    let mut ranks = BTreeMap::new();
     for (old_id, path) in &metadata {
         let old_id_value = old_id
             .parse::<u64>()
@@ -59,6 +60,9 @@ pub(crate) fn remap_optimizer_param_ids(
             });
         }
         remap.insert(old_id_value, new_id);
+        if let Some(shape) = parameter_shapes.get(path) {
+            ranks.insert(old_id_value, shape.len());
+        }
     }
     if remap.len() != metadata.len() {
         return Err(SnapshotError::Optimizer {
@@ -146,6 +150,13 @@ pub(crate) fn remap_optimizer_param_ids(
             .ok_or_else(|| SnapshotError::Optimizer {
                 reason: "optimizer scalar ID has no module path".into(),
             })?;
+        // Burn rebuilds each parameter's optimizer state at the rank its `{id}.__rank` scalar
+        // records and panics when that rank disagrees with the stored moments.
+        if suffix == "__rank" && usize::try_from(value).ok() != ranks.get(&old_id).copied() {
+            return Err(SnapshotError::Optimizer {
+                reason: "optimizer rank scalar does not match its parameter's rank".into(),
+            });
+        }
         writer = writer.with_scalar(&format!("{new_id}.{suffix}"), value);
     }
     let remapped = writer.into_bytes().map_err(SnapshotError::BurnPack)?;
