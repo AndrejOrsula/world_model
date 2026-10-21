@@ -4,11 +4,12 @@
 //! [`Dynamics`] is the latent dynamics model: a deterministic GRU state
 //! `h` plus a grouped-categorical stochastic latent `z` (the prior predicts `z` from `h`, the
 //! posterior from `h` and the encoded observation), with a decoder and action-conditioned reward
-//! and continuation heads. [`teacher_forced`] is the posterior pass both objectives run: the v1
-//! model's sequence loss takes reconstruction and KL from it through
+//! and continuation heads. [`teacher_forced`] is the legacy-batch posterior pass, whose mask only
+//! weights losses: the v1 model's sequence loss takes reconstruction and KL from it through
 //! [`sequence_reconstruction_kl`], and the legacy adapter in `super::legacy` adds the reward and
 //! continuation heads per step and its overshoot pass. [`reconstruction_kl`] is the v1
-//! transition objective with episode resets and device sampling.
+//! transition objective, whose mask marks padding, with episode resets and device sampling. Both
+//! run one step body, `teacher_pass`, under a `StepPolicy` that names each contract.
 //!
 //! START-STATE CONVENTION (`h_0 = 0`), crate-wide and load-bearing. Every recursion over the
 //! dynamics model — the teacher-forced pass here, the legacy overshoot pass and
@@ -30,6 +31,7 @@ use crate::internal::nn::{ConvEncoder, GruCell, LatentEncoder, Mlp};
 use crate::twohot::{Twohot, TwohotError};
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct DynamicsConfig {
     pub hidden: usize,
     pub groups: usize,
@@ -42,7 +44,8 @@ pub struct DynamicsConfig {
     pub kl_scale: f64,
     /// Observation / action dimensionality. These are ENV-derived runtime shapes
     /// (set from the env spec by the trainer, not hand-tuned); the defaults match
-    /// `CartPole` (4 / 2) so `..DynamicsConfig::default()` stays convenient.
+    /// `CartPole` (4 / 2), so `DynamicsConfig::default()` followed by field assignment stays
+    /// convenient.
     pub obs_dim: usize,
     pub n_actions: usize,
     /// `Some((C, H, W))` uses a Conv2d encoder over a flat stacked-image observation
@@ -480,9 +483,37 @@ pub(crate) struct TeacherStep {
     pub(crate) mask: Tensor<1>,
 }
 
+/// The mask contract and draw source of one teacher-forced pass. [`teacher_pass`] runs the step
+/// body both contracts share (prior, posterior, straight-through sample, decoder, masked
+/// reconstruction and KL); a variant fixes where they differ: resets, the feature row the
+/// posterior reads, the source of the sample's uniforms, and the recurrent update. Both start
+/// from `h_0 = 0` and apply the GRU `steps - 1` times. Each variant keeps the operation order,
+/// and so the float association and draw order, that its recorded oracles pin.
+enum StepPolicy<'a> {
+    /// Legacy contract ([`teacher_forced`]): the mask is a loss weight, not padding. Nothing
+    /// resets the state, and every row, masked or not, feeds its caller feature to the posterior,
+    /// samples through [`straight_through_unimix`] with one `uniform` call per batch row and
+    /// latent group, and advances the GRU. `latent` is the checked `groups * classes`.
+    LossWeight {
+        uniform: &'a mut dyn FnMut() -> f32,
+        latent: usize,
+    },
+    /// Padding contract ([`reconstruction_kl`]): the mask marks valid rows. The state is zeroed
+    /// before each valid row marked in `reset_before_current`; an invalid row's feature is
+    /// multiplied by zero, so a caller holding non-finite padding selects it away first, and its
+    /// state is carried over unchanged. The sample draws `draw_count` device uniforms from
+    /// `noise` at each step, addressed by the step index.
+    Padding {
+        reset_before_current: &'a Tensor<2>,
+        noise: super::noise::Noise,
+        draw_count: usize,
+    },
+}
+
 /// The teacher-forced pass shared by `legacy::run_sequence` and [`sequence_reconstruction_kl`]:
 /// posterior every step from `h_0 = 0`, one straight-through sample per step, and the GRU
-/// advanced `steps - 1` times. Returns the masked reconstruction and KL sums. After each step's
+/// advanced `steps - 1` times, every row included; the mask weights the losses only (see
+/// [`StepPolicy::LossWeight`]). Returns the masked reconstruction and KL sums. After each step's
 /// reconstruction and before its KL, `on_step` sees the step's state, action and mask, so a
 /// caller can add heads without a second pass; the core itself passes `|_| Ok(())`. `latent` is
 /// the checked `groups * classes`; shapes are the caller's to check.
@@ -493,6 +524,29 @@ pub(crate) fn teacher_forced(
     latent: usize,
     mut uniform: impl FnMut() -> f32,
     device: &Device,
+    on_step: impl FnMut(TeacherStep) -> Result<(), ModelError>,
+) -> Result<(Tensor<1>, Tensor<1>), ModelError> {
+    teacher_pass(
+        model,
+        config,
+        inputs,
+        StepPolicy::LossWeight {
+            uniform: &mut uniform,
+            latent,
+        },
+        device,
+        on_step,
+    )
+}
+
+/// One teacher-forced pass under `policy`; returns the mask-weighted reconstruction and KL sums.
+/// `on_step` runs after each step's reconstruction and before its KL.
+fn teacher_pass(
+    model: &Dynamics,
+    config: &DynamicsConfig,
+    inputs: StepInputs<'_>,
+    mut policy: StepPolicy<'_>,
+    device: &Device,
     mut on_step: impl FnMut(TeacherStep) -> Result<(), ModelError>,
 ) -> Result<(Tensor<1>, Tensor<1>), ModelError> {
     let StepInputs {
@@ -501,16 +555,31 @@ pub(crate) fn teacher_forced(
         mask,
         features,
     } = inputs;
-    let [batch, seq_len, _] = observations.dims();
+    let [batch, steps, _] = observations.dims();
+    let feature_width = features.dims()[2];
     // `h_0 = 0`: the first posterior is read at the ZERO recurrent state, matching every acting /
     // imagination recursion in the crate (see the module's start-state convention).
     let mut h = Tensor::<2>::zeros([batch, config.hidden], device);
     let mut recon = Tensor::<1>::zeros([1], device);
     let mut kl = Tensor::<1>::zeros([1], device);
 
-    for t in 0..seq_len {
+    for t in 0..steps {
+        let mask_t = mask_col(mask, t);
+        if let StepPolicy::Padding {
+            reset_before_current,
+            ..
+        } = policy
+        {
+            let reset = mask_col(reset_before_current, t) * mask_t.clone();
+            let reset = reset.reshape([batch, 1]);
+            h = h.mul(reset.neg().add_scalar(1.0));
+        }
         let obs_t = slice_step(observations, t, config.obs_dim);
-        let feature = slice_step(features, t, features.dims()[2]);
+        let feature = slice_step(features, t, feature_width);
+        let feature = match policy {
+            StepPolicy::LossWeight { .. } => feature,
+            StepPolicy::Padding { .. } => feature * mask_t.clone().reshape([batch, 1]),
+        };
 
         let prior_logits =
             model
@@ -522,13 +591,40 @@ pub(crate) fn teacher_forced(
             .forward(Tensor::cat(vec![h.clone(), feature], 1))
             .reshape([batch, config.groups, config.classes]);
 
-        let z = straight_through_unimix(post_logits.clone(), &mut uniform, device, config.unimix)?
-            .reshape([batch, latent]);
+        let z = match &mut policy {
+            StepPolicy::LossWeight { uniform, latent } => {
+                straight_through_unimix(post_logits.clone(), &mut **uniform, device, config.unimix)?
+                    .reshape([batch, *latent])
+            }
+            StepPolicy::Padding {
+                noise, draw_count, ..
+            } => {
+                let probs = soft_latent_unimix(post_logits.clone(), config.unimix).reshape([
+                    batch,
+                    config.groups,
+                    config.classes,
+                ]);
+                let step = u64::try_from(t).map_err(|_| ModelError::Limit {
+                    what: "dynamics model categorical draw step",
+                })?;
+                let draws = super::noise::inference_uniforms(
+                    *noise,
+                    *draw_count,
+                    step,
+                    0,
+                    super::noise::NoisePurpose::Observe,
+                    device,
+                );
+                flatten_latent(
+                    crate::distributions::sample_categorical(probs.clone(), draws)
+                        + (probs.clone() - probs.detach()),
+                )
+            }
+        };
         let state = Tensor::cat(vec![h.clone(), z.clone()], 1);
         let action_t = slice_step(actions, t, config.n_actions);
 
         let obs_hat = model.decoder.forward(state.clone());
-        let mask_t = mask_col(mask, t);
         recon = recon + (per_lane_mse(obs_hat, obs_t) * mask_t.clone()).sum();
         on_step(TeacherStep {
             t,
@@ -543,14 +639,22 @@ pub(crate) fn teacher_forced(
                 config.free_bits,
                 config.kl_balance,
                 config.unimix,
-            ) * mask_t)
-                .sum();
+            ) * mask_t.clone())
+            .sum();
 
         // Advance to `h_{t+1} = GRU(z_t, a_t; h_t)` for the NEXT step's posterior. Skipped on the
-        // final step, which has no reader — the pass applies the GRU exactly `seq_len - 1` times.
-        if t + 1 < seq_len {
+        // final step, which has no reader — the pass applies the GRU exactly `steps - 1` times.
+        if t + 1 < steps {
             let gru_in = Tensor::cat(vec![z, action_t], 1);
-            h = model.gru.step(gru_in, h);
+            h = match policy {
+                StepPolicy::LossWeight { .. } => model.gru.step(gru_in, h),
+                // An invalid row keeps `h_t`.
+                StepPolicy::Padding { .. } => {
+                    let next_h = model.gru.step(gru_in, h.clone());
+                    let active = mask_t.reshape([batch, 1]);
+                    next_h.mul(active.clone()) + h.mul(active.neg().add_scalar(1.0))
+                }
+            };
         }
     }
     Ok((recon, kl))
@@ -600,7 +704,7 @@ pub(crate) fn sequence_reconstruction_kl(
 /// balanced KL, with keyed or compatibility device sampling. This stays separate from the legacy
 /// learner's reward, continuation, and prior-overshooting terms. `reset_before_current`
 /// (`[batch, steps]`) zeroes the recurrent state before each valid row that starts an episode;
-/// invalid rows neither read features nor advance the state.
+/// invalid rows neither read features nor advance the state (see [`StepPolicy::Padding`]).
 pub(crate) fn reconstruction_kl(
     model: &Dynamics,
     config: &DynamicsConfig,
@@ -610,83 +714,27 @@ pub(crate) fn reconstruction_kl(
     valid_rows: usize,
     device: &Device,
 ) -> Result<(Tensor<1>, Tensor<1>), ModelError> {
-    let StepInputs {
-        observations,
-        actions,
-        mask,
-        features,
-    } = inputs;
     if valid_rows == 0 {
         return Err(ModelError::InvalidInput(
             "batch has no valid observation rows",
         ));
     }
-    let [batch, steps, _] = observations.dims();
+    let [batch, _, _] = inputs.observations.dims();
     let draw_count = batch.checked_mul(config.groups).ok_or(ModelError::Limit {
         what: "dynamics model categorical draws",
     })?;
-    let mut h = Tensor::<2>::zeros([batch, config.hidden], device);
-    let mut reconstruction = Tensor::<1>::zeros([1], device);
-    let mut kl = Tensor::<1>::zeros([1], device);
-
-    for t in 0..steps {
-        let valid = mask_col(mask, t);
-        let reset = mask_col(reset_before_current, t) * valid.clone();
-        let reset = reset.reshape([batch, 1]);
-        h = h.mul(reset.neg().add_scalar(1.0));
-        let observation = slice_step(observations, t, config.obs_dim);
-        let feature = slice_step(features, t, config.feature) * valid.clone().reshape([batch, 1]);
-        let prior_logits =
-            model
-                .prior
-                .forward(h.clone())
-                .reshape([batch, config.groups, config.classes]);
-        let post_logits = model
-            .posterior
-            .forward(Tensor::cat(vec![h.clone(), feature], 1))
-            .reshape([batch, config.groups, config.classes]);
-        let probs = soft_latent_unimix(post_logits.clone(), config.unimix).reshape([
-            batch,
-            config.groups,
-            config.classes,
-        ]);
-        let step = u64::try_from(t).map_err(|_| ModelError::Limit {
-            what: "dynamics model categorical draw step",
-        })?;
-        let draws = super::noise::inference_uniforms(
+    let (reconstruction, kl) = teacher_pass(
+        model,
+        config,
+        inputs,
+        StepPolicy::Padding {
+            reset_before_current,
             noise,
             draw_count,
-            step,
-            0,
-            super::noise::NoisePurpose::Observe,
-            device,
-        );
-        let z = flatten_latent(
-            crate::distributions::sample_categorical(probs.clone(), draws)
-                + (probs.clone() - probs.detach()),
-        );
-        let reconstruction_hat = model
-            .decoder
-            .forward(Tensor::cat(vec![h.clone(), z.clone()], 1));
-        reconstruction =
-            reconstruction + (per_lane_mse(reconstruction_hat, observation) * valid.clone()).sum();
-        kl = kl
-            + (kl_balanced_unimix(
-                post_logits,
-                prior_logits,
-                config.free_bits,
-                config.kl_balance,
-                config.unimix,
-            ) * valid.clone())
-            .sum();
-
-        if t + 1 < steps {
-            let action = slice_step(actions, t, config.n_actions);
-            let next_h = model.gru.step(Tensor::cat(vec![z, action], 1), h.clone());
-            let active = valid.reshape([batch, 1]);
-            h = next_h.mul(active.clone()) + h.mul(active.neg().add_scalar(1.0));
-        }
-    }
+        },
+        device,
+        |_| Ok(()),
+    )?;
 
     let valid_count = valid_rows as f32;
     Ok((
@@ -793,6 +841,77 @@ pub(crate) fn check_sequence_shapes(
 #[cfg(all(test, feature = "flex"))]
 mod reconstruction_tests {
     use super::*;
+
+    /// Both policies run one step body; each keeps its mask contract. A masked middle row's
+    /// features reach the next valid row through the recurrence under the loss-weight policy,
+    /// and are neither read nor carried under the padding policy.
+    #[test]
+    fn step_policies_keep_their_mask_contracts() {
+        use burn::tensor::TensorData;
+        let device = Device::flex();
+        let config = DynamicsConfig {
+            hidden: 6,
+            groups: 2,
+            classes: 3,
+            feature: 5,
+            ..Default::default()
+        };
+        let model = Dynamics::new_keyed(
+            &config,
+            &device,
+            super::super::noise::NoiseKey::new(41),
+            super::super::noise::StreamId::new(0),
+        )
+        .unwrap();
+        let tensor3 = |values: Vec<f32>, shape: [usize; 3]| {
+            Tensor::<3>::from_data(TensorData::new(values, shape), &device)
+        };
+        let observations = tensor3(
+            (0..12).map(|i| (i as f32 * 0.37).sin()).collect(),
+            [1, 3, 4],
+        );
+        let actions = tensor3(vec![1.0, 0.0, 0.0, 1.0, 1.0, 0.0], [1, 3, 2]);
+        let mask = Tensor::<2>::from_data(TensorData::new(vec![1.0, 0.0, 1.0], [1, 3]), &device);
+        let no_reset = Tensor::<2>::zeros([1, 3], &device);
+        let features = |delta: f32| {
+            tensor3(
+                (0..15)
+                    .map(|i| (i as f32 * 0.29).cos() + if i / 5 == 1 { delta } else { 0.0 })
+                    .collect(),
+                [1, 3, 5],
+            )
+        };
+        let bits = |(recon, kl): (Tensor<1>, Tensor<1>)| {
+            [recon, kl].map(|loss| loss.into_data().try_to_vec::<f32>().unwrap()[0].to_bits())
+        };
+        let loss_weight = |delta: f32| {
+            let features = features(delta);
+            let inputs = StepInputs {
+                observations: &observations,
+                actions: &actions,
+                mask: &mask,
+                features: &features,
+            };
+            bits(sequence_reconstruction_kl(&model, &config, inputs, 2.0, || 0.5, &device).unwrap())
+        };
+        let padding = |delta: f32| {
+            let features = features(delta);
+            let inputs = StepInputs {
+                observations: &observations,
+                actions: &actions,
+                mask: &mask,
+                features: &features,
+            };
+            let noise = super::super::noise::Noise::Keyed {
+                key: super::super::noise::NoiseKey::new(42),
+                stream: super::super::noise::StreamId::new(1),
+            };
+            bits(reconstruction_kl(&model, &config, inputs, &no_reset, noise, 2, &device).unwrap())
+        };
+        assert_ne!(loss_weight(30.0), loss_weight(-30.0));
+        assert_eq!(padding(30.0), padding(-30.0));
+        assert_eq!(padding(30.0), padding(0.0));
+    }
 
     #[test]
     fn reconstruction_kl_rejects_zero_valid_rows_before_dividing() {

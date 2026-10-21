@@ -183,7 +183,7 @@ fn legacy_cases(rng: &mut SplitMix64) -> Vec<LegacyCase> {
             columns[field][index] = value;
             let expected = if !value.is_finite() {
                 Some(DataError::NonFinite { field: name, index })
-            } else if name == "mask" && value != 0.0 && value != 1.0 {
+            } else if (name == "continues" || name == "mask") && value != 0.0 && value != 1.0 {
                 Some(DataError::InvalidValue { field: name, index })
             } else {
                 None
@@ -249,13 +249,12 @@ fn assert_legacy_invariants(batch: &ValidatedBatch, case: &str) {
             "{case}: {name} accepted a non-finite value"
         );
     }
-    assert!(
-        batch
-            .mask()
-            .iter()
-            .all(|value| *value == 0.0 || *value == 1.0),
-        "{case}: mask accepted a non-binary value"
-    );
+    for (name, column) in [("continues", batch.continues()), ("mask", batch.mask())] {
+        assert!(
+            column.iter().all(|value| *value == 0.0 || *value == 1.0),
+            "{case}: {name} accepted a non-binary value"
+        );
+    }
 }
 
 #[test]
@@ -758,14 +757,12 @@ const MANIFEST_KINDS: [&str; 9] = [
 
 #[cfg(all(feature = "checkpoint", feature = "flex"))]
 fn small_config(hidden: usize) -> ResolvedConfig {
-    ConfigInput::resolve_layers(&[ConfigInput {
-        hidden: Field::Set(hidden),
-        groups: Field::Set(2),
-        classes: Field::Set(3),
-        feature: Field::Set(8),
-        ..Default::default()
-    }])
-    .expect("small config resolves")
+    let mut layer = ConfigInput::default();
+    layer.hidden = Field::Set(hidden);
+    layer.groups = Field::Set(2);
+    layer.classes = Field::Set(3);
+    layer.feature = Field::Set(8);
+    ConfigInput::resolve_layers(&[layer]).expect("small config resolves")
 }
 
 #[cfg(all(feature = "checkpoint", feature = "flex"))]

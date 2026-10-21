@@ -38,6 +38,7 @@ pub struct Twohot {
 
 /// A two-hot grid cannot be represented by the codec's `f32` arithmetic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum TwohotError {
     /// The codec needs at least two bins, and `f32` must represent every bin index.
     #[error("two-hot bin count must be between 2 and 2^24")]

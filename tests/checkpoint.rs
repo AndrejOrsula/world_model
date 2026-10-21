@@ -22,14 +22,12 @@ fn bits<const D: usize>(value: Tensor<D>) -> Vec<u32> {
 #[test]
 fn safetensors_checkpoint_roundtrips_weights_revision_and_forecast() {
     let device = Device::flex();
-    let config = ConfigInput::resolve_layers(&[ConfigInput {
-        hidden: Field::Set(8),
-        groups: Field::Set(2),
-        classes: Field::Set(3),
-        feature: Field::Set(8),
-        ..Default::default()
-    }])
-    .unwrap();
+    let mut layer = ConfigInput::default();
+    layer.hidden = Field::Set(8);
+    layer.groups = Field::Set(2);
+    layer.classes = Field::Set(3);
+    layer.feature = Field::Set(8);
+    let config = ConfigInput::resolve_layers(&[layer]).unwrap();
     device.seed(13);
     let model = config.build_model(&device).unwrap();
     let checkpoint = model.save_checkpoint().unwrap();
@@ -360,11 +358,9 @@ fn checkpoint_rejects_configuration_mismatch() {
         .unwrap()
         .save_checkpoint()
         .unwrap();
-    let other = ConfigInput::resolve_layers(&[ConfigInput {
-        obs_dim: Field::Set(5),
-        ..Default::default()
-    }])
-    .unwrap();
+    let mut layer = ConfigInput::default();
+    layer.obs_dim = Field::Set(5);
+    let other = ConfigInput::resolve_layers(&[layer]).unwrap();
     assert!(matches!(
         Model::load_checkpoint(&other, &device, checkpoint.clone()),
         Err(SnapshotError::ConfigMismatch)
@@ -373,11 +369,9 @@ fn checkpoint_rejects_configuration_mismatch() {
         Model::load_checkpoint_trusted(&other, &device, checkpoint.clone()),
         Err(SnapshotError::ConfigMismatch)
     ));
-    let same_topology_different_config = ConfigInput::resolve_layers(&[ConfigInput {
-        unimix: Field::Set(0.25),
-        ..Default::default()
-    }])
-    .unwrap();
+    let mut layer = ConfigInput::default();
+    layer.unimix = Field::Set(0.25);
+    let same_topology_different_config = ConfigInput::resolve_layers(&[layer]).unwrap();
     assert!(matches!(
         Model::load_checkpoint(&same_topology_different_config, &device, checkpoint.clone()),
         Err(SnapshotError::ConfigMismatch)
@@ -391,16 +385,14 @@ fn checkpoint_rejects_configuration_mismatch() {
         Err(SnapshotError::ConfigMismatch)
     ));
     let action_dim = config.action_dim();
-    let different_action_meaning = ConfigInput::resolve_layers(&[ConfigInput {
-        action_schema: Field::Set(world_model::data::ActionSchema::Continuous {
-            lower_bounds: vec![-1.0; action_dim],
-            upper_bounds: vec![1.0; action_dim],
-            units: vec!["meters".into(); action_dim],
-            preprocessing: "identity".into(),
-        }),
-        ..Default::default()
-    }])
-    .unwrap();
+    let mut layer = ConfigInput::default();
+    layer.action_schema = Field::Set(world_model::data::ActionSchema::Continuous {
+        lower_bounds: vec![-1.0; action_dim],
+        upper_bounds: vec![1.0; action_dim],
+        units: vec!["meters".into(); action_dim],
+        preprocessing: "identity".into(),
+    });
+    let different_action_meaning = ConfigInput::resolve_layers(&[layer]).unwrap();
     assert!(matches!(
         Model::load_checkpoint(&different_action_meaning, &device, checkpoint.clone()),
         Err(SnapshotError::ConfigMismatch)

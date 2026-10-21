@@ -73,16 +73,12 @@ impl ModuleVisitor for ParamIds {
 fn external_dynamics_custom_encoder_and_model_share_one_update() {
     let batch = transition_batch();
     let device = Device::flex().autodiff();
-    let config = DynamicsConfigInput {
-        hidden: Field::Set(8),
-        groups: Field::Set(2),
-        classes: Field::Set(3),
-        feature: Field::Set(8),
-        obs_dim: Field::Set(4),
-        n_actions: Field::Set(2),
-        action_schema: Field::Set(ActionSchema::DiscreteOneHot { cardinality: 2 }),
-        ..Default::default()
-    };
+    let mut config = DynamicsConfigInput::new(4, 2);
+    config.hidden = Field::Set(8);
+    config.groups = Field::Set(2);
+    config.classes = Field::Set(3);
+    config.feature = Field::Set(8);
+    config.action_schema = Field::Set(ActionSchema::DiscreteOneHot { cardinality: 2 });
     let resolved = DynamicsConfigInput::resolve_layers(&[config]).unwrap();
     let composition = DynamicsComposition {
         encoder: CustomEncoder::new(&device),
@@ -147,10 +143,8 @@ fn external_dynamics_custom_encoder_and_model_share_one_update() {
 #[test]
 fn external_dynamics_fitter_uses_validated_batch_and_rejects_stale_state() {
     let device = Device::flex().autodiff();
-    let config = DynamicsConfigInput {
-        action_schema: Field::Set(ActionSchema::DiscreteOneHot { cardinality: 2 }),
-        ..Default::default()
-    };
+    let mut config = DynamicsConfigInput::default();
+    config.action_schema = Field::Set(ActionSchema::DiscreteOneHot { cardinality: 2 });
     let config = DynamicsConfigInput::resolve_layers(&[config]).unwrap();
     let mut fitter = Fitter::new(config, Recipe::default(), &device).unwrap();
     let batch = transition_batch();

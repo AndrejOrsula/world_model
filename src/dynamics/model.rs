@@ -160,14 +160,10 @@ impl Model {
     ) -> Result<crate::snapshot::Checkpoint, crate::error::SnapshotError> {
         let weights = crate::internal::record::save_weights(&self.inner)
             .map_err(crate::error::SnapshotError::Store)?;
-        crate::dynamics::snapshot::validate_weights(
-            &weights,
-            crate::snapshot::SnapshotLimits::default(),
-        )?;
-        let manifest = crate::dynamics::snapshot::encode_inference_manifest(
+        crate::dynamics::snapshot::inference_checkpoint(
             self.revision.0,
             &self.shape.resolved,
-            &weights,
+            weights,
             crate::dynamics::snapshot::ProducerInput {
                 package_version: env!("CARGO_PKG_VERSION").into(),
                 burn_version: crate::snapshot::BURN_VERSION.into(),
@@ -183,8 +179,7 @@ impl Model {
                 .collect(),
                 backend_device: format!("{:?}", self.device()),
             },
-        )?;
-        crate::snapshot::Checkpoint::from_parts(manifest, weights)
+        )
     }
 
     #[cfg(feature = "checkpoint")]
@@ -446,10 +441,9 @@ impl Model {
             &actions,
             &[posterior.batch_size(), self.shape.actions],
         )?;
-        let step = posterior
-            .step
-            .checked_add(1)
-            .ok_or(ModelError::InvalidInput("state step counter exhausted"))?;
+        let step = posterior.step.checked_add(1).ok_or(ModelError::Limit {
+            what: "state step counter",
+        })?;
         let device = self.device();
         let h = self.inner.gru.step(
             Tensor::cat(vec![posterior.z.clone(), actions], 1),
@@ -556,9 +550,9 @@ impl Model {
         noise: Noise,
     ) -> Result<DynamicsLosses, ModelError> {
         self.check_batch_dimensions(batch)?;
-        let device = self.device();
-        let features = self.encode_sequence(batch, &device)?;
-        self.losses_with_features(batch, features, objective, noise)
+        let observations = self.upload_observations(batch, &self.device());
+        let features = self.encode_sequence_values(&observations)?;
+        self.sequence_losses(batch, observations, features, objective, noise)
     }
 
     /// Compute losses with attached caller features `[B, T, feature_dim]`; reconstruction targets
@@ -570,17 +564,31 @@ impl Model {
         objective: &Objective,
         noise: Noise,
     ) -> Result<DynamicsLosses, ModelError> {
-        use super::noise::UniformSource as _;
         let n = batch.batch_size();
         let t = batch.steps();
         self.check_batch_dimensions(batch)?;
         let expected_feature = self.shape.resolved.feature_dim();
-        let device = self.device();
         self.check_input("features", &features, &[n, t, expected_feature])?;
-        let observations: Tensor<3> = Tensor::from_data(
-            burn::tensor::TensorData::new(batch.observations().to_vec(), [n, t, self.shape.obs]),
-            &device,
-        );
+        let observations = self.upload_observations(batch, &self.device());
+        self.sequence_losses(batch, observations, features, objective, noise)
+    }
+
+    /// The legacy-batch objective behind [`Model::losses`] and [`Model::losses_with_features`]
+    /// over `observations`, `batch`'s observations already uploaded, which this reuses as the
+    /// reconstruction targets rather than uploading them again. The callers have checked the
+    /// batch dimensions and `features`.
+    fn sequence_losses(
+        &self,
+        batch: &ValidatedBatch,
+        observations: Tensor<3>,
+        features: Tensor<3>,
+        objective: &Objective,
+        noise: Noise,
+    ) -> Result<DynamicsLosses, ModelError> {
+        use super::noise::UniformSource as _;
+        let n = batch.batch_size();
+        let t = batch.steps();
+        let device = self.device();
         let actions = Tensor::from_data(
             burn::tensor::TensorData::new(batch.actions().to_vec(), [n, t, self.shape.actions]),
             &device,
@@ -817,19 +825,15 @@ impl Model {
             observations.clone(),
         ))
     }
-    fn encode_sequence(
-        &self,
-        batch: &ValidatedBatch,
-        device: &Device,
-    ) -> Result<Tensor<3>, ModelError> {
-        let observations: Tensor<3> = Tensor::from_data(
+    /// Upload `batch`'s `[B, T, obs_dim]` observations to `device` once.
+    fn upload_observations(&self, batch: &ValidatedBatch, device: &Device) -> Tensor<3> {
+        Tensor::from_data(
             burn::tensor::TensorData::new(
                 batch.observations().to_vec(),
                 [batch.batch_size(), batch.steps(), self.shape.obs],
             ),
             device,
-        );
-        self.encode_sequence_values(&observations)
+        )
     }
     fn check_batch_dimensions(&self, batch: &ValidatedBatch) -> Result<(), ModelError> {
         if batch.obs_dim() != self.shape.obs {
@@ -990,6 +994,107 @@ fn zero_invalid_rows(values: &[f32], valid: &[bool], width: usize) -> Vec<f32> {
 
 #[cfg(all(test, feature = "flex"))]
 mod tests {
+
+    #[test]
+    fn step_counter_exhaustion_is_a_limit() {
+        let device = Device::flex();
+        let config = ConfigInput::resolve_layers(&[]).unwrap();
+        let model = config
+            .build_model_with_init(&device, Init::Keyed(super::super::noise::NoiseKey::new(13)))
+            .unwrap();
+        let carry = model
+            .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+            .unwrap();
+        let mut posterior = model
+            .observe(
+                &carry,
+                Tensor::zeros([1, config.obs_dim()], &device),
+                Noise::Compat,
+            )
+            .unwrap();
+        posterior.step = u64::MAX - 1;
+        let one_step = || Tensor::zeros([1, 1, config.action_dim()], &device);
+        assert!(
+            model
+                .forecast_sampled(
+                    &posterior,
+                    one_step(),
+                    std::num::NonZeroUsize::new(1).unwrap(),
+                    Noise::Compat
+                )
+                .is_ok(),
+            "a forecast whose last step is u64::MAX stays within the counter"
+        );
+        let mut exhausted = posterior.clone();
+        exhausted.step = u64::MAX;
+        assert!(
+            matches!(
+                model.forecast_sampled(
+                    &exhausted,
+                    one_step(),
+                    std::num::NonZeroUsize::new(1).unwrap(),
+                    Noise::Compat
+                ),
+                Err(ModelError::Limit { .. })
+            ),
+            "a forecast from u64::MAX must be ModelError::Limit"
+        );
+        let actions = || Tensor::zeros([1, 2, config.action_dim()], &device);
+        assert!(
+            matches!(
+                model.forecast_sampled(
+                    &posterior,
+                    actions(),
+                    std::num::NonZeroUsize::new(1).unwrap(),
+                    Noise::Compat
+                ),
+                Err(ModelError::Limit { .. })
+            ),
+            "forecast counter exhaustion must be ModelError::Limit"
+        );
+        assert!(matches!(
+            model.forecast_mean_field(&posterior, actions()),
+            Err(ModelError::Limit { .. })
+        ));
+        let last = model
+            .advance(&posterior, Tensor::zeros([1, config.action_dim()], &device))
+            .unwrap();
+        let posterior = model
+            .observe(
+                &last,
+                Tensor::zeros([1, config.obs_dim()], &device),
+                Noise::Compat,
+            )
+            .unwrap();
+        assert!(matches!(
+            model.advance(&posterior, Tensor::zeros([1, config.action_dim()], &device)),
+            Err(ModelError::Limit { .. })
+        ));
+    }
+
+    #[cfg(feature = "checkpoint")]
+    #[test]
+    fn checkpoint_save_rejects_nonfinite_model_weights() {
+        use burn::module::{Module, ModuleMapper, Param};
+        struct Poison;
+        impl ModuleMapper for Poison {
+            fn map_float<const D: usize>(&mut self, param: Param<Tensor<D>>) -> Param<Tensor<D>> {
+                param.map(|tensor| tensor.mul_scalar(f32::NAN))
+            }
+        }
+        let config = ConfigInput::resolve_layers(&[]).unwrap();
+        let model = config
+            .build_model(&Device::flex())
+            .unwrap()
+            .map(&mut Poison);
+        assert!(
+            matches!(
+                model.save_checkpoint(),
+                Err(crate::error::SnapshotError::Weights { .. })
+            ),
+            "checkpoint save accepted non-finite weights"
+        );
+    }
     use super::*;
     use crate::data::BatchShape;
     use crate::dynamics::config::ConfigInput;
@@ -1055,7 +1160,9 @@ mod tests {
             vec![1.0; 2],
         ))
         .unwrap();
-        let features = model.encode_sequence(&batch, &device).unwrap();
+        let features = model
+            .encode_sequence_values(&model.upload_observations(&batch, &device))
+            .unwrap();
         let key_noise = Noise::Keyed {
             key: super::super::noise::NoiseKey::new(56),
             stream: super::super::noise::StreamId::new(4),
@@ -1168,7 +1275,9 @@ mod tests {
             vec![1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
         ))
         .unwrap();
-        let features = model.encode_sequence(&batch, &device).unwrap();
+        let features = model
+            .encode_sequence_values(&model.upload_observations(&batch, &device))
+            .unwrap();
         let noise = Noise::Keyed {
             key: super::super::noise::NoiseKey::new(431),
             stream: super::super::noise::StreamId::new(17),
@@ -2023,6 +2132,73 @@ mod tests {
             }
         }
         report
+    }
+
+    /// `losses` uploads the observations once, encodes them in one pass and reuses the upload as
+    /// reconstruction targets; on an autodiff device it equals the public attached-feature path
+    /// over the same flattened encoding in loss and in every parameter gradient, bit for bit.
+    #[cfg(feature = "training")]
+    #[test]
+    fn losses_equal_attached_flattened_features_in_value_and_gradient() {
+        use crate::data::{TransitionBatchInput, ValidatedBatch};
+        use burn::module::{Module, ModuleVisitor, Param};
+
+        struct Grads<'a> {
+            grads: &'a burn::tensor::Gradients,
+            bits: Vec<Vec<u32>>,
+        }
+        impl ModuleVisitor for Grads<'_> {
+            fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+                self.bits
+                    .push(param.val().grad(self.grads).map(bits).unwrap_or_default());
+            }
+        }
+
+        let device = Device::flex().autodiff();
+        let config = ConfigInput::resolve_layers(&[ConfigInput {
+            hidden: crate::config::Field::Set(8),
+            groups: crate::config::Field::Set(2),
+            classes: crate::config::Field::Set(3),
+            feature: crate::config::Field::Set(8),
+            unimix: crate::config::Field::Set(0.1),
+            ..Default::default()
+        }])
+        .unwrap();
+        let model = config
+            .build_model_with_init(&device, Init::Keyed(super::super::noise::NoiseKey::new(73)))
+            .unwrap();
+        let batch = ValidatedBatch::try_from(TransitionBatchInput::new(
+            BatchShape::new(3, 4, 4, 2),
+            (0..48).map(|i| (i as f32 * 0.37).sin()).collect(),
+            (0..24).map(|i| (i % 2) as f32).collect(),
+            (0..12).map(|i| i as f32 / 10.0).collect(),
+            vec![1.0; 12],
+            vec![1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0],
+        ))
+        .unwrap();
+        let noise = Noise::Keyed {
+            key: super::super::noise::NoiseKey::new(74),
+            stream: super::super::noise::StreamId::new(5),
+        };
+        let run = |losses: DynamicsLosses| {
+            let values = (bits(losses.reconstruction.clone()), bits(losses.kl.clone()));
+            let grads = (losses.reconstruction + losses.kl).backward();
+            let mut visitor = Grads {
+                grads: &grads,
+                bits: Vec::new(),
+            };
+            model.inner().visit(&mut visitor);
+            (values, visitor.bits)
+        };
+        let direct = run(model.losses(&batch, &Objective::default(), noise).unwrap());
+        let features = model
+            .encode_sequence_values(&model.upload_observations(&batch, &device))
+            .unwrap();
+        let attached = run(model
+            .losses_with_features(&batch, features, &Objective::default(), noise)
+            .unwrap());
+        assert!(direct.1.iter().any(|grad| !grad.is_empty()));
+        assert_eq!(direct, attached);
     }
 
     /// Legacy masks only weight the loss terms: unlike transition batches, which must be right

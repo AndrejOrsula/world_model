@@ -80,8 +80,12 @@ pub(super) fn forecast_mean_field(
         .ok_or(ModelError::InvalidInput("forecast output size overflow"))?;
     check_output_limit(limits, output_bytes)?;
     from.step
-        .checked_add(horizon as u64)
-        .ok_or(ModelError::InvalidInput("forecast step counter exhausted"))?;
+        .checked_add(u64::try_from(horizon).map_err(|_| ModelError::Limit {
+            what: "forecast step counter",
+        })?)
+        .ok_or(ModelError::Limit {
+            what: "forecast step counter",
+        })?;
     let first_action = actions
         .clone()
         .slice([0..batch, 0..1, 0..action_dim])
@@ -156,8 +160,12 @@ pub(super) fn forecast_sampled(
                 "forecast random lane count overflow",
             ))?;
     from.step
-        .checked_add(horizon as u64)
-        .ok_or(ModelError::InvalidInput("forecast step counter exhausted"))?;
+        .checked_add(u64::try_from(horizon).map_err(|_| ModelError::Limit {
+            what: "forecast step counter",
+        })?)
+        .ok_or(ModelError::Limit {
+            what: "forecast step counter",
+        })?;
     // Particles fold into the batch, particle-major: row `particle * batch + lane` rolls lane
     // `lane` of particle `particle`, so every network runs once per horizon step.
     let rows = batch * particle_count;
@@ -170,7 +178,7 @@ pub(super) fn forecast_sampled(
         horizon,
         from.step,
         &device,
-    );
+    )?;
     let actions = Tensor::cat(vec![actions; particle_count], 0);
     let action = |t: usize| {
         actions
@@ -243,16 +251,23 @@ fn forecast_draws(
     horizon: usize,
     from_step: u64,
     device: &burn::tensor::Device,
-) -> Vec<Tensor<1>> {
+) -> Result<Vec<Tensor<1>>, ModelError> {
     let draw = |count: usize, t: usize| {
-        super::noise::inference_uniforms(
+        let step = u64::try_from(t)
+            .ok()
+            .and_then(|offset| from_step.checked_add(offset))
+            .and_then(|step| step.checked_add(1))
+            .ok_or(ModelError::Limit {
+                what: "forecast step counter",
+            })?;
+        Ok(super::noise::inference_uniforms(
             noise,
             count,
-            from_step + t as u64 + 1,
+            step,
             0,
             super::noise::NoisePurpose::Forecast,
             device,
-        )
+        ))
     };
     match noise {
         Noise::Keyed { .. } => (0..horizon).map(|t| draw(draws_per_step, t)).collect(),
@@ -261,17 +276,17 @@ fn forecast_draws(
                 .map(|_| {
                     (0..horizon)
                         .map(|t| draw(lanes_per_particle, t))
-                        .collect::<Vec<_>>()
+                        .collect::<Result<Vec<_>, ModelError>>()
                 })
-                .collect::<Vec<_>>();
-            (0..horizon)
+                .collect::<Result<Vec<_>, ModelError>>()?;
+            Ok((0..horizon)
                 .map(|t| {
                     Tensor::cat(
                         per_particle.iter().map(|steps| steps[t].clone()).collect(),
                         0,
                     )
                 })
-                .collect()
+                .collect())
         }
     }
 }

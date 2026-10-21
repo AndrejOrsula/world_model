@@ -32,14 +32,12 @@ fn values(model: &Model) -> Vec<Vec<f32>> {
 #[test]
 fn compat_init_is_bit_identical_to_the_existing_build_model_path() {
     let device = Device::flex();
-    let config = ConfigInput::resolve_layers(&[ConfigInput {
-        hidden: Field::Set(8),
-        groups: Field::Set(2),
-        classes: Field::Set(3),
-        feature: Field::Set(8),
-        ..Default::default()
-    }])
-    .unwrap();
+    let mut layer = ConfigInput::default();
+    layer.hidden = Field::Set(8);
+    layer.groups = Field::Set(2);
+    layer.classes = Field::Set(3);
+    layer.feature = Field::Set(8);
+    let config = ConfigInput::resolve_layers(&[layer]).unwrap();
 
     device.seed(0x91);
     let compat = config.build_model_with_init(&device, Init::Compat).unwrap();

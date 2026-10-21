@@ -190,16 +190,13 @@ fn mixed_lane_reset_controls(
 #[test]
 fn flex_mixed_lane_reset_controls_match_per_lane_gradients() {
     let device = Device::flex().autodiff();
-    let dynamics_config = DynamicsConfigInput::resolve_layers(&[DynamicsConfigInput {
-        hidden: Field::Set(8),
-        groups: Field::Set(2),
-        classes: Field::Set(3),
-        feature: Field::Set(8),
-        obs_dim: Field::Set(4),
-        n_actions: Field::Set(2),
-        ..Default::default()
-    }])
-    .expect("valid small dynamics model config");
+    let mut layer = DynamicsConfigInput::new(4, 2);
+    layer.hidden = Field::Set(8);
+    layer.groups = Field::Set(2);
+    layer.classes = Field::Set(3);
+    layer.feature = Field::Set(8);
+    let dynamics_config =
+        DynamicsConfigInput::resolve_layers(&[layer]).expect("valid small dynamics model config");
     let dynamics = dynamics_config
         .build_model_with_init(&device, DynamicsInit::Keyed(NoiseKey::new(11)))
         .unwrap();
@@ -215,16 +212,13 @@ fn discrete_wgpu_predictor_checkpoint_and_gradient_smoke() {
         .expect("initialize discrete WGPU adapter");
     eprintln!("WGPU device: {device:?}");
 
-    let dynamics_config = DynamicsConfigInput::resolve_layers(&[DynamicsConfigInput {
-        hidden: Field::Set(8),
-        groups: Field::Set(2),
-        classes: Field::Set(3),
-        feature: Field::Set(8),
-        obs_dim: Field::Set(4),
-        n_actions: Field::Set(2),
-        ..Default::default()
-    }])
-    .expect("valid small dynamics model config");
+    let mut layer = DynamicsConfigInput::new(4, 2);
+    layer.hidden = Field::Set(8);
+    layer.groups = Field::Set(2);
+    layer.classes = Field::Set(3);
+    layer.feature = Field::Set(8);
+    let dynamics_config =
+        DynamicsConfigInput::resolve_layers(&[layer]).expect("valid small dynamics model config");
     let dynamics = dynamics_config
         .build_model_with_init(&device, DynamicsInit::Keyed(NoiseKey::new(11)))
         .unwrap();

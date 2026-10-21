@@ -11,7 +11,7 @@ use crate::{
 };
 use burn::{
     optim::{AdamConfig, GradientsParams},
-    tensor::{Device, Tensor},
+    tensor::{Device, Tensor, TensorData},
 };
 
 const RECIPE_NAME: &str = "dynamics_controlled_reconstruction_kl_v1";
@@ -196,6 +196,38 @@ impl FitOutcome {
     }
 }
 
+fn total_readback_error() -> crate::error::DataError {
+    crate::error::DataError::TensorReadback {
+        field: "weighted total",
+    }
+}
+
+fn validate_total(data: TensorData) -> Result<(), FitError> {
+    if data.shape().as_slice() != [1] {
+        return Err(crate::error::DataError::Shape {
+            field: "weighted total",
+            expected: vec![1],
+            actual: data.shape().to_vec(),
+        }
+        .into());
+    }
+    let values = data
+        .try_to_vec::<f32>()
+        .map_err(|_| total_readback_error())?;
+    if values.len() != 1 {
+        return Err(crate::error::DataError::Shape {
+            field: "weighted total",
+            expected: vec![1],
+            actual: vec![values.len()],
+        }
+        .into());
+    }
+    if !values[0].is_finite() {
+        return Err(FitError::NonFiniteTotal);
+    }
+    Ok(())
+}
+
 /// Opaque optimizer state returned when a fitter is dismantled.
 pub struct FitState {
     _optimizer: burn::optim::ModuleOptimizer,
@@ -244,10 +276,27 @@ impl Fitter {
     pub fn fit_steps(&self) -> u64 {
         self.fit_steps
     }
-    /// Complete one bounded optimizer update as a single synchronous operation.
-    /// Callers can observe cancellation only between calls; no callback or await
-    /// can expose a partially updated model, optimizer, revision, or step count.
+    /// Complete one synchronous update after checking the recipe-weighted total.
+    ///
+    /// Equivalent to [`Self::step_checked`]. Requires synchronous device readback;
+    /// use [`Self::step_checked_async`] on async-only backends.
     pub fn step(
+        &mut self,
+        batch: &ValidatedTransitionBatch,
+        noise: Noise,
+    ) -> Result<FitOutcome, FitError> {
+        self.step_checked(batch, noise)
+    }
+
+    /// Read the weighted total before backward or optimizer mutation.
+    ///
+    /// A non-finite total returns [`FitError::NonFiniteTotal`]. Readback errors return
+    /// [`FitError::Readback`] with Burn's typed source; malformed scalar data returns
+    /// [`FitError::Data`]. These leave parameters, optimizer, step count and revision unchanged.
+    /// Backend panics propagate; there is no rollback guarantee once backward or optimizer
+    /// execution starts. Finite loss does not guarantee finite gradients or updated weights.
+    /// Synchronous readback must be supported by the backend (Burn may panic otherwise).
+    pub fn step_checked(
         &mut self,
         batch: &ValidatedTransitionBatch,
         noise: Noise,
@@ -265,27 +314,101 @@ impl Fitter {
 
     /// [`Fitter::step`] over a batch uploaded once by [`Model::prepare_transitions`] on
     /// [`Fitter::model`], so a minibatch reused across epochs is not copied to the device again.
-    /// The update is the one [`Fitter::step`] makes on the same batch, bit for bit.
+    /// With equal keyed noise this makes the same update as [`Fitter::step`], bit for bit.
+    /// Checks the weighted total synchronously with [`Self::step_checked`]'s error contract.
     pub fn step_prepared(
         &mut self,
         batch: &PreparedTransitions,
         noise: Noise,
     ) -> Result<FitOutcome, FitError> {
+        let (losses, total, next_fit_steps) = self.step_loss(batch, noise)?;
+        let data = total.clone().try_into_data().map_err(FitError::Readback)?;
+        validate_total(data)?;
+        Ok(self.apply_step(losses, total, next_fit_steps))
+    }
+
+    /// Checked update with asynchronous weighted-total readback, for backends without synchronous
+    /// readback such as WebGPU (browser WebGPU training is untested).
+    ///
+    /// Errors have [`Self::step_checked`]'s contract. Dropping this future before polling it or
+    /// while readback is pending leaves parameters, optimizer, step count and revision unchanged.
+    /// Already-dispatched device work and RNG consumption are outside this guarantee. After
+    /// successful readback and the finite check, backward, optimizer execution and progress
+    /// publication run without another await. Backend failure during that phase has no rollback
+    /// guarantee. [`FitOutcome::loss_report`] remains an optional, separate pair of readbacks.
+    pub async fn step_checked_async(
+        &mut self,
+        batch: &ValidatedTransitionBatch,
+        noise: Noise,
+    ) -> Result<FitOutcome, FitError> {
+        self.check_step_counter()?;
+        if batch.valid_rows() == 0 {
+            return Err(crate::error::ModelError::InvalidInput(
+                "batch has no valid observation rows",
+            )
+            .into());
+        }
+        let batch = self.model.prepare_transitions(batch)?;
+        self.step_prepared_checked_async(&batch, noise).await
+    }
+
+    /// [`Self::step_checked_async`] over an uploaded batch, with the same transaction, cancellation
+    /// and backend-failure contract. Reuse batches from [`Model::prepare_transitions`].
+    pub async fn step_prepared_checked_async(
+        &mut self,
+        batch: &PreparedTransitions,
+        noise: Noise,
+    ) -> Result<FitOutcome, FitError> {
+        self.step_prepared_with_readback(batch, noise, Tensor::into_data_async)
+            .await
+    }
+
+    // Operation-specific seam for device readback: tests can hold the external read pending or
+    // return Burn's execution errors without substituting the model or optimizer.
+    async fn step_prepared_with_readback<F>(
+        &mut self,
+        batch: &PreparedTransitions,
+        noise: Noise,
+        read: impl FnOnce(Tensor<1>) -> F,
+    ) -> Result<FitOutcome, FitError>
+    where
+        F: Future<Output = Result<TensorData, burn::backend::ExecutionError>>,
+    {
+        let (losses, total, next_fit_steps) = self.step_loss(batch, noise)?;
+        let data = read(total.clone()).await.map_err(FitError::Readback)?;
+        validate_total(data)?;
+        Ok(self.apply_step(losses, total, next_fit_steps))
+    }
+
+    fn step_loss(
+        &self,
+        batch: &PreparedTransitions,
+        noise: Noise,
+    ) -> Result<(DynamicsLosses, Tensor<1>, u64), FitError> {
         let next_fit_steps = self.check_step_counter()?;
         let losses = self
             .model
             .losses_prepared(batch, &self.recipe.objective, noise)?;
         let total = self.recipe.weighted_total(&losses);
+        Ok((losses, total, next_fit_steps))
+    }
+
+    fn apply_step(
+        &mut self,
+        losses: DynamicsLosses,
+        total: Tensor<1>,
+        next_fit_steps: u64,
+    ) -> FitOutcome {
         let gradients = GradientsParams::from_grads(total.backward(), &self.model);
         self.model = self
             .optimizer
             .step(self.recipe.learning_rate, self.model.clone(), gradients);
         self.model.mark_updated();
         self.fit_steps = next_fit_steps;
-        Ok(FitOutcome {
+        FitOutcome {
             losses,
             revision: self.model.revision(),
-        })
+        }
     }
     fn check_step_counter(&self) -> Result<u64, FitError> {
         self.fit_steps
@@ -649,5 +772,191 @@ mod optimizer_record_tests {
             fresh.model.save_checkpoint().unwrap().weights(),
             "restored Adam moments must change the next update versus a fresh optimizer"
         );
+    }
+}
+
+#[cfg(all(test, feature = "checkpoint", feature = "flex"))]
+mod checked_readback_tests {
+    use super::*;
+    use crate::{
+        config::Field,
+        data::{BatchShape, TransitionDataInput, TransitionMetadata},
+        dynamics::{ConfigInput, NoiseKey, StreamId},
+    };
+    use burn::backend::ExecutionError;
+    use std::{
+        cell::Cell,
+        future::{poll_fn, ready},
+        task::{Context, Poll, Waker},
+    };
+
+    fn setup() -> (Fitter, PreparedTransitions) {
+        let device = Device::flex().autodiff();
+        let config = ConfigInput::resolve_layers(&[ConfigInput {
+            hidden: Field::Set(8),
+            feature: Field::Set(8),
+            groups: Field::Set(2),
+            classes: Field::Set(3),
+            ..Default::default()
+        }])
+        .expect("readback test config resolves");
+        let data = ValidatedTransitionBatch::try_from(TransitionDataInput::new(
+            BatchShape::new(1, 2, config.obs_dim(), config.action_dim()),
+            vec![0.1; 2 * config.obs_dim()],
+            vec![0.0; 2 * config.action_dim()],
+            vec![true; 2],
+            Some(config.action_schema().clone()),
+            None,
+            None,
+            None,
+            None,
+            TransitionMetadata::default(),
+        ))
+        .expect("readback test batch validates");
+        let mut fitter = Fitter::new_with_init(
+            config,
+            Recipe::default(),
+            &device,
+            Init::Keyed(NoiseKey::new(53)),
+        )
+        .expect("readback test fitter initializes");
+        drop(
+            fitter
+                .step(&data, noise())
+                .expect("initial step populates Adam"),
+        );
+        let prepared = fitter
+            .model()
+            .prepare_transitions(&data)
+            .expect("test batch uploads");
+        (fitter, prepared)
+    }
+
+    fn noise() -> Noise {
+        Noise::Keyed {
+            key: NoiseKey::new(9),
+            stream: StreamId::new(1),
+        }
+    }
+
+    // Public checkpoint parts expose weights, populated Adam state, progress and revision.
+    fn state(fitter: &Fitter) -> (Vec<u8>, Vec<u8>, String, WeightRevision, u64) {
+        let (inference, trainer) = fitter.save_trainer(None).expect("test trainer saves");
+        (
+            inference.weights().to_vec(),
+            trainer.optimizer_bytes().to_vec(),
+            trainer.manifest_json().to_owned(),
+            fitter.model().revision(),
+            fitter.fit_steps(),
+        )
+    }
+
+    #[test]
+    fn execution_errors_and_malformed_readbacks_preserve_trainer() {
+        let (mut fitter, batch) = setup();
+        let before = state(&fitter);
+        let mut context = Context::from_waker(Waker::noop());
+        // Flex's readback always returns Ok; inject each of Burn's real execution-error kinds
+        // at the external readback boundary, without replacing the model or optimizer.
+        for error in [
+            ExecutionError::generic("readback failed"),
+            ExecutionError::with_context("device execution failed"),
+            ExecutionError::device_poisoned("device lost"),
+        ] {
+            let mut future = Box::pin(
+                fitter.step_prepared_with_readback(&batch, noise(), |_| ready(Err(error))),
+            );
+            let Poll::Ready(Err(error)) = future.as_mut().poll(&mut context) else {
+                panic!("failed readback must return an error");
+            };
+            assert!(matches!(error, FitError::Readback(_)));
+            let source =
+                std::error::Error::source(&error).expect("Burn readback cause is preserved");
+            assert!(source.downcast_ref::<ExecutionError>().is_some());
+            drop(future);
+            assert_eq!(before, state(&fitter));
+        }
+        for data in [
+            TensorData::new(vec![1.0_f32, 2.0], [2]),
+            TensorData::new(vec![1_i32], [1]),
+        ] {
+            let mut future =
+                Box::pin(fitter.step_prepared_with_readback(&batch, noise(), |_| ready(Ok(data))));
+            assert!(matches!(
+                future.as_mut().poll(&mut context),
+                Poll::Ready(Err(FitError::Data(_)))
+            ));
+            drop(future);
+            assert_eq!(before, state(&fitter));
+        }
+    }
+
+    #[test]
+    fn dropping_pending_readback_preserves_trainer() {
+        let (mut fitter, batch) = setup();
+        let before = state(&fitter);
+        let polls = Cell::new(0);
+        let mut context = Context::from_waker(Waker::noop());
+        let mut future = Box::pin(fitter.step_prepared_with_readback(&batch, noise(), |_| {
+            poll_fn(|_| {
+                polls.set(polls.get() + 1);
+                Poll::Pending
+            })
+        }));
+        assert!(future.as_mut().poll(&mut context).is_pending());
+        assert_eq!(polls.get(), 1, "cancellation must reach device readback");
+        drop(future);
+        assert_eq!(before, state(&fitter));
+    }
+
+    #[test]
+    fn ready_readback_finishes_update_in_the_same_poll() {
+        let (mut fitter, batch) = setup();
+        let before = state(&fitter);
+        let ready_to_read = Cell::new(false);
+        let mut context = Context::from_waker(Waker::noop());
+        let mut future = Box::pin(
+            fitter.step_prepared_with_readback(&batch, noise(), |total| {
+                let readiness = &ready_to_read;
+                poll_fn(move |_| {
+                    if readiness.get() {
+                        Poll::Ready(total.clone().try_into_data())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+            }),
+        );
+        assert!(future.as_mut().poll(&mut context).is_pending());
+        ready_to_read.set(true);
+        let Poll::Ready(Ok(outcome)) = future.as_mut().poll(&mut context) else {
+            panic!("successful readback must commit without another suspension");
+        };
+        drop(future);
+        assert_eq!(fitter.fit_steps(), before.4 + 1);
+        assert_eq!(fitter.model().revision(), outcome.revision);
+        assert_ne!(outcome.revision, before.3);
+        let after = state(&fitter);
+        assert_ne!(before.0, after.0);
+        assert_ne!(before.1, after.1);
+        drop(outcome);
+        assert_eq!(after, state(&fitter));
+    }
+
+    #[test]
+    fn readback_panic_propagates_before_optimizer_mutation() {
+        let (mut fitter, batch) = setup();
+        let before = state(&fitter);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut context = Context::from_waker(Waker::noop());
+            let mut future = Box::pin(fitter.step_prepared_with_readback(
+                &batch,
+                noise(),
+                |_| async { panic!("backend readback panic") },
+            ));
+            let _ = future.as_mut().poll(&mut context);
+        }));
+        assert!(result.is_err());
+        assert_eq!(before, state(&fitter));
     }
 }

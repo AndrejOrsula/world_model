@@ -169,6 +169,8 @@ impl TransitionBatchInput {
     }
 }
 
+/// A [`TransitionBatchInput`] whose columns match its shape and hold finite values, with every
+/// continuation target and mask entry `0.0` or `1.0`.
 #[derive(Clone, Debug)]
 pub struct ValidatedBatch(TransitionBatchInput);
 impl ValidatedBatch {
@@ -338,11 +340,12 @@ impl TryFrom<TransitionBatchInput> for ValidatedBatch {
                 actual: vec![b.min(t)],
             });
         }
-        if let Some(index) = input.mask.iter().position(|x| *x != 0.0 && *x != 1.0) {
-            return Err(DataError::InvalidValue {
-                field: "mask",
-                index,
-            });
+        // Continuation targets are binary, as `dynamics::legacy::SequenceInputs` documents and the
+        // transition path checks; the mask is binary loss weights.
+        for (field, values) in [("continues", &input.continues), ("mask", &input.mask)] {
+            if let Some(index) = values.iter().position(|x| *x != 0.0 && *x != 1.0) {
+                return Err(DataError::InvalidValue { field, index });
+            }
         }
         Ok(Self(input))
     }
@@ -1043,7 +1046,8 @@ fn enforce_device_data_limits(
         rows.checked_mul(shape.action_dim)
             .ok_or(DataError::DimensionOverflow { field: "actions" })?,
     )?;
-    footprint.add_booleans(rows)?;
+    // Device validity is read back as F32 before host boolean validation.
+    footprint.add_floats(rows)?;
     for target in targets.into_iter().flatten() {
         let expected_values =
             target

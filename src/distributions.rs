@@ -37,7 +37,8 @@ pub fn soft_latent_unimix(logits: Tensor<3>, unimix: f32) -> Tensor<2> {
 ///
 /// `uniform` is called exactly once per `[batch, group]` row, in row-major order, and should
 /// return a sample from `[0, 1)`; each row takes the first class whose cumulative probability
-/// exceeds it, or the last class when none does. No call happens when an error is returned.
+/// exceeds it, or the last class with positive mass when none does (the last class if no class has
+/// positive mass). No call happens when an error is returned.
 /// A caller holding a `rand` generator passes `|| rng.random::<f32>()`, so this API does not
 /// depend on the caller's `rand` version.
 ///
@@ -121,8 +122,8 @@ fn straight_through_from_draws(probs: Tensor<3>, draws: Vec<f32>, device: &Devic
 /// (`[batch, groups, classes]`) from `draws` (`[batch * groups]`, row-major).
 ///
 /// A row takes the first class whose cumulative probability exceeds its draw, or the last class
-/// when none does, which a NaN draw also selects. The value carries no gradient through the
-/// class choice.
+/// with positive mass when none does (the last class if no class has positive mass), which a NaN
+/// draw also selects. The value carries no gradient through the class choice.
 pub(crate) fn sample_categorical(probs: Tensor<3>, draws: Tensor<1>) -> Tensor<3> {
     let [batch, groups, classes] = probs.dims();
     if classes == 1 {
@@ -133,13 +134,25 @@ pub(crate) fn sample_categorical(probs: Tensor<3>, draws: Tensor<1>) -> Tensor<3
     }
     // Count the classes whose cumulative probability does not exceed the draw: the index of the
     // first one that does, as the host loop `draw < cumulative` chose it.
-    probs
+    let indices = probs
+        .clone()
         .cumsum(2)
         .greater(draws.reshape([batch, groups, 1]))
         .bool_not()
         .int()
-        .sum_dim(2)
-        .clamp_max((classes - 1) as i32)
+        .sum_dim(2);
+    // Softmax totals can round below a high draw. Falling back to a zero-mass tail would
+    // introduce impossible samples. Keep every ordinary inverse-CDF comparison unchanged.
+    let class_indices = Tensor::<1, burn::tensor::Int>::arange(0..classes as i64, &probs.device())
+        .reshape([1, 1, classes]);
+    // A row with no positive mass (invalid input) keeps the previous last-class fallback.
+    let last_positive = (probs.greater_elem(0.0).int() * (class_indices + 1)).max_dim(2) - 1;
+    let last_positive = last_positive
+        .clone()
+        .mask_fill(last_positive.equal_elem(-1), (classes - 1) as i32);
+    indices
+        .clone()
+        .mask_where(indices.equal_elem(classes as i32), last_positive)
         .reshape([batch * groups])
         .one_hot::<2>(classes)
         .float()
@@ -237,6 +250,59 @@ mod soft_unimix_tests {
         task::{Context, Poll, Wake, Waker},
         thread,
     };
+
+    #[test]
+    fn categorical_row_without_positive_mass_keeps_the_last_class() {
+        let device = Device::flex();
+        let probs = Tensor::<3>::zeros([1, 1, 3], &device);
+        let draws = Tensor::<1>::from_data(TensorData::new(vec![0.5_f32], [1]), &device);
+        let sample = sample_categorical(probs, draws)
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+        assert_eq!(sample, vec![0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn categorical_roundoff_never_selects_zero_mass_tail() {
+        let device = Device::flex();
+        let draw = 1.0 - 2.0_f32.powi(-24);
+        // Softmax underflows the final class to zero with unimix disabled.
+        let mut found = false;
+        for index in 1..1000 {
+            let logits = Tensor::from_data(
+                TensorData::new(vec![0.0, -(index as f32) / 100.0, -1000.0], [1, 1, 3]),
+                &device,
+            );
+            let probs = categorical_probs(logits.clone(), 0.0, 3);
+            let values = probs.into_data().try_to_vec::<f32>().unwrap();
+            if values.iter().sum::<f32>() < draw {
+                found = true;
+                let mut draws = 0;
+                let result = straight_through_unimix(
+                    logits,
+                    || {
+                        draws += 1;
+                        draw
+                    },
+                    &device,
+                    0.0,
+                )
+                .unwrap()
+                .into_data()
+                .try_to_vec::<f32>()
+                .unwrap();
+                assert_eq!(draws, 1);
+                assert_eq!(
+                    result[2], 0.0,
+                    "roundoff selected zero-probability last class"
+                );
+                assert_eq!(result[1], 1.0);
+                break;
+            }
+        }
+        assert!(found, "fixture must exhibit a total below the forced draw");
+    }
 
     #[test]
     fn soft_latent_unimix_matches_hand_computed_formula() {

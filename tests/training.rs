@@ -15,20 +15,19 @@ use world_model::{
 };
 
 fn layers() -> ConfigInput {
-    ConfigInput {
-        hidden: Field::Set(8),
-        groups: Field::Set(2),
-        classes: Field::Set(3),
-        feature: Field::Set(8),
-        n_actions: Field::Set(1),
-        action_schema: Field::Set(ActionSchema::Continuous {
-            lower_bounds: vec![-1.0],
-            upper_bounds: vec![1.0],
-            units: vec!["control".into()],
-            preprocessing: "identity".into(),
-        }),
-        ..Default::default()
-    }
+    let mut layer = ConfigInput::default();
+    layer.hidden = Field::Set(8);
+    layer.groups = Field::Set(2);
+    layer.classes = Field::Set(3);
+    layer.feature = Field::Set(8);
+    layer.n_actions = Field::Set(1);
+    layer.action_schema = Field::Set(ActionSchema::Continuous {
+        lower_bounds: vec![-1.0],
+        upper_bounds: vec![1.0],
+        units: vec!["control".into()],
+        preprocessing: "identity".into(),
+    });
+    layer
 }
 
 fn config() -> world_model::dynamics::ResolvedConfig {
@@ -284,13 +283,12 @@ fn prepared_batches_reject_other_widths_and_devices() {
     let device = Device::flex().autodiff();
     let mut fitter = Fitter::new(config(), Recipe::default(), &device).unwrap();
     let revision = fitter.model().revision();
-    let wider = ConfigInput::resolve_layers(&[ConfigInput {
-        obs_dim: Field::Set(5),
-        ..Default::default()
-    }])
-    .unwrap()
-    .build_model(&device)
-    .unwrap();
+    let mut layer = ConfigInput::default();
+    layer.obs_dim = Field::Set(5);
+    let wider = ConfigInput::resolve_layers(&[layer])
+        .unwrap()
+        .build_model(&device)
+        .unwrap();
     assert!(wider.prepare_transitions(&batch(false)).is_err());
 
     let inference = config().build_model(&Device::flex()).unwrap();
@@ -298,21 +296,17 @@ fn prepared_batches_reject_other_widths_and_devices() {
     assert!(fitter.step_prepared(&elsewhere, noise(0)).is_err());
 
     // Same widths and device, different action schema: refused as a schema mismatch.
-    let volts = ConfigInput::resolve_layers(&[
-        layers(),
-        ConfigInput {
-            action_schema: Field::Set(ActionSchema::Continuous {
-                lower_bounds: vec![-1.0],
-                upper_bounds: vec![1.0],
-                units: vec!["volt".into()],
-                preprocessing: "identity".into(),
-            }),
-            ..Default::default()
-        },
-    ])
-    .unwrap()
-    .build_model(&device)
-    .unwrap();
+    let mut volt_schema = ConfigInput::default();
+    volt_schema.action_schema = Field::Set(ActionSchema::Continuous {
+        lower_bounds: vec![-1.0],
+        upper_bounds: vec![1.0],
+        units: vec!["volt".into()],
+        preprocessing: "identity".into(),
+    });
+    let volts = ConfigInput::resolve_layers(&[layers(), volt_schema])
+        .unwrap()
+        .build_model(&device)
+        .unwrap();
     let other_schema = volts
         .prepare_transitions(&batch_with_units(false, "volt"))
         .unwrap();
@@ -530,4 +524,122 @@ fn one_row_trainer_checkpoint_resumes_before_gru_has_optimizer_state() {
     let (full_weights, _) = uninterrupted.save_trainer(None).unwrap();
     let (resumed_weights, _) = resumed.save_trainer(None).unwrap();
     assert_eq!(full_weights.weights(), resumed_weights.weights());
+}
+
+#[cfg(feature = "checkpoint")]
+#[test]
+fn overflowing_finite_batch_is_rejected_without_mutation() {
+    let device = Device::flex().autodiff();
+    let huge = ValidatedTransitionBatch::try_from(TransitionDataInput::new(
+        BatchShape::new(1, 2, 4, 1),
+        vec![f32::MAX / 2.0; 8],
+        vec![0.0; 2],
+        vec![true; 2],
+        Some(config().action_schema().clone()),
+        None,
+        None,
+        None,
+        None,
+        TransitionMetadata::default(),
+    ))
+    .unwrap();
+    for mode in 0..5 {
+        let mut fitter = Fitter::new_with_init(
+            config(),
+            Recipe::default(),
+            &device,
+            Init::Keyed(NoiseKey::new(71)),
+        )
+        .unwrap();
+        drop(fitter.step(&batch(false), noise(0)).unwrap());
+        let before = fitter.save_trainer(None).unwrap();
+        let revision = fitter.model().revision();
+        let prepared = fitter.model().prepare_transitions(&huge).unwrap();
+        let result = match mode {
+            0 => fitter.step(&huge, noise(1)),
+            1 => fitter.step_checked(&huge, noise(1)),
+            2 => fitter.step_prepared(&prepared, noise(1)),
+            3 => block_on(fitter.step_checked_async(&huge, noise(1))),
+            _ => block_on(fitter.step_prepared_checked_async(&prepared, noise(1))),
+        };
+        assert!(
+            matches!(result, Err(FitError::NonFiniteTotal)),
+            "non-finite weighted total was accepted: {result:?}"
+        );
+        assert_eq!(fitter.fit_steps(), 1);
+        assert_eq!(fitter.model().revision(), revision);
+        let after = fitter.save_trainer(None).unwrap();
+        assert_eq!(before.0.weights(), after.0.weights());
+        assert_eq!(before.1.optimizer_bytes(), after.1.optimizer_bytes());
+        assert_eq!(before.1.manifest_json(), after.1.manifest_json());
+        drop(fitter.step_checked(&batch(false), noise(1)).unwrap());
+        assert_eq!(fitter.fit_steps(), 2);
+    }
+}
+
+#[test]
+fn checked_async_and_prepared_updates_match_sync() {
+    let device = Device::flex().autodiff();
+    let create = || {
+        Fitter::new_with_init(
+            config(),
+            Recipe::default(),
+            &device,
+            Init::Keyed(NoiseKey::new(57)),
+        )
+        .unwrap()
+    };
+    let (mut sync, mut asynchronous, mut prepared) = (create(), create(), create());
+    let data = batch(false);
+    let uploaded = prepared.model().prepare_transitions(&data).unwrap();
+    for stream in 0..3 {
+        let previous = asynchronous.model().revision();
+        let a = sync.step_checked(&data, noise(stream)).unwrap();
+        let b = block_on(asynchronous.step_checked_async(&data, noise(stream))).unwrap();
+        let c = block_on(prepared.step_prepared_checked_async(&uploaded, noise(stream))).unwrap();
+        assert_ne!(previous, b.revision);
+        assert_eq!(asynchronous.model().revision(), b.revision);
+        assert_eq!(asynchronous.fit_steps(), stream + 1);
+        let report = block_on(a.loss_report()).unwrap();
+        assert_eq!(report, block_on(b.loss_report()).unwrap());
+        assert_eq!(report, block_on(c.loss_report()).unwrap());
+        #[cfg(feature = "checkpoint")]
+        {
+            let weights = sync.model().save_checkpoint().unwrap();
+            assert_eq!(
+                weights.weights(),
+                asynchronous.model().save_checkpoint().unwrap().weights()
+            );
+            assert_eq!(
+                weights.weights(),
+                prepared.model().save_checkpoint().unwrap().weights()
+            );
+        }
+    }
+}
+
+#[cfg(feature = "checkpoint")]
+#[test]
+fn dropping_unpolled_checked_futures_preserves_populated_trainer() {
+    let device = Device::flex().autodiff();
+    let mut fitter = Fitter::new_with_init(
+        config(),
+        Recipe::default(),
+        &device,
+        Init::Keyed(NoiseKey::new(57)),
+    )
+    .unwrap();
+    let data = batch(false);
+    drop(fitter.step(&data, noise(0)).unwrap());
+    let uploaded = fitter.model().prepare_transitions(&data).unwrap();
+    let before = fitter.save_trainer(None).unwrap();
+    let revision = fitter.model().revision();
+    drop(fitter.step_checked_async(&data, noise(1)));
+    drop(fitter.step_prepared_checked_async(&uploaded, noise(1)));
+    assert_eq!(fitter.fit_steps(), 1);
+    assert_eq!(fitter.model().revision(), revision);
+    let after = fitter.save_trainer(None).unwrap();
+    assert_eq!(before.0.weights(), after.0.weights());
+    assert_eq!(before.1.optimizer_bytes(), after.1.optimizer_bytes());
+    assert_eq!(before.1.manifest_json(), after.1.manifest_json());
 }

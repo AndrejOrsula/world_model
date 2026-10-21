@@ -73,16 +73,12 @@ fn assert_gradient_matches_central_difference(
 #[test]
 fn dynamics_mean_field_forecast_gradients_match_central_differences() {
     let device = Device::flex().autodiff();
-    let config = DynamicsConfig::resolve_layers(&[DynamicsConfig {
-        hidden: world_model::config::Field::Set(5),
-        groups: world_model::config::Field::Set(2),
-        classes: world_model::config::Field::Set(3),
-        feature: world_model::config::Field::Set(5),
-        obs_dim: world_model::config::Field::Set(3),
-        n_actions: world_model::config::Field::Set(2),
-        ..Default::default()
-    }])
-    .unwrap();
+    let mut layer = DynamicsConfig::new(3, 2);
+    layer.hidden = world_model::config::Field::Set(5);
+    layer.groups = world_model::config::Field::Set(2);
+    layer.classes = world_model::config::Field::Set(3);
+    layer.feature = world_model::config::Field::Set(5);
+    let config = DynamicsConfig::resolve_layers(&[layer]).unwrap();
     let model = config
         .build_model_with_init(&device, DynamicsInit::Keyed(NoiseKey::new(19)))
         .unwrap();

@@ -21,15 +21,11 @@ fn sparse_configuration_resolves_layers_and_checks_dimensions() {
         world_model::dynamics::DYNAMICS_DEFAULTS_VERSION,
         "dynamics-defaults-v1"
     );
-    let first = ConfigInput {
-        hidden: Field::Set(64),
-        ..Default::default()
-    };
-    let second = ConfigInput {
-        hidden: Field::ResetDefault,
-        obs_dim: Field::Set(3),
-        ..Default::default()
-    };
+    let mut first = ConfigInput::default();
+    first.hidden = Field::Set(64);
+    let mut second = ConfigInput::default();
+    second.hidden = Field::ResetDefault;
+    second.obs_dim = Field::Set(3);
     let config = ConfigInput::resolve_layers(&[first, second]).unwrap();
     assert_eq!(config.hidden(), 128);
     assert_eq!(config.obs_dim(), 3);
@@ -59,10 +55,8 @@ fn sparse_configuration_resolves_layers_and_checks_dimensions() {
         Some(world_model::dynamics::ConfigOrigin::Default)
     );
 
-    let bad = ConfigInput {
-        groups: Field::Set(0),
-        ..Default::default()
-    };
+    let mut bad = ConfigInput::default();
+    bad.groups = Field::Set(0);
     assert!(matches!(
         ConfigInput::resolve_layers(&[bad]),
         Err(ConfigError::Invalid {
@@ -168,14 +162,12 @@ fn model_forecast_carries_revision_and_stales_after_update() {
 fn mean_field_observe_is_deterministic_rng_free_and_history_conditioned() {
     const RNG_SEED: u64 = 0x91a7;
     let device = Device::flex();
-    let config = ConfigInput::resolve_layers(&[ConfigInput {
-        hidden: Field::Set(8),
-        groups: Field::Set(2),
-        classes: Field::Set(3),
-        feature: Field::Set(8),
-        ..Default::default()
-    }])
-    .unwrap();
+    let mut layer = ConfigInput::default();
+    layer.hidden = Field::Set(8);
+    layer.groups = Field::Set(2);
+    layer.classes = Field::Set(3);
+    layer.feature = Field::Set(8);
+    let config = ConfigInput::resolve_layers(&[layer]).unwrap();
     let model = config
         .build_model_with_init(
             &device,
@@ -279,6 +271,26 @@ fn validated_batch_rejects_wrong_shapes_and_nonfinite_values() {
             index: 1
         })
     ));
+    // Continuation targets are binary, as `SequenceInputs` documents and the transition path
+    // checks.
+    for (continues, index) in [([1.0, 0.5], 1), ([2.0, 1.0], 0), ([1.0, -1.0], 1)] {
+        let bad = TransitionBatchInput::new(
+            BatchShape::new(1, 2, 4, 2),
+            vec![0.0; 8],
+            vec![0.0; 4],
+            vec![0.0; 2],
+            continues.to_vec(),
+            vec![1.0; 2],
+        );
+        assert_eq!(
+            ValidatedBatch::try_from(bad).err(),
+            Some(DataError::InvalidValue {
+                field: "continues",
+                index
+            }),
+            "continues {continues:?}"
+        );
+    }
 }
 
 #[test]
@@ -287,7 +299,7 @@ fn device_batch_validation_awaits_readback_and_checks_values() {
     let observations = vec![0.11, 0.12, 0.13, 0.21, 0.22, 0.23];
     let actions = vec![0.31, 0.32, 0.41, 0.42];
     let rewards = vec![5.1, 5.2];
-    let continues = vec![0.6, 0.7];
+    let continues = vec![1.0, 0.0];
     let mask = vec![1.0, 0.0];
     let valid = DeviceTransitionBatchInput::new(
         Tensor::from_data(TensorData::new(observations.clone(), [1, 2, 3]), &device),
@@ -316,6 +328,21 @@ fn device_batch_validation_awaits_readback_and_checks_values() {
         block_on(ValidatedBatch::try_from_device(invalid)),
         Err(DataError::InvalidValue {
             field: "mask",
+            index: 1,
+        })
+    ));
+
+    let soft_continues = DeviceTransitionBatchInput::new(
+        Tensor::from_data(TensorData::new(vec![0.0; 8], [1, 2, 4]), &device),
+        Tensor::from_data(TensorData::new(vec![0.0; 4], [1, 2, 2]), &device),
+        Tensor::from_data(TensorData::new(vec![0.0; 2], [1, 2, 1]), &device),
+        Tensor::from_data(TensorData::new(vec![1.0, 0.7], [1, 2, 1]), &device),
+        Tensor::from_data(TensorData::new(vec![1.0; 2], [1, 2]), &device),
+    );
+    assert!(matches!(
+        block_on(ValidatedBatch::try_from_device(soft_continues)),
+        Err(DataError::InvalidValue {
+            field: "continues",
             index: 1,
         })
     ));
@@ -515,14 +542,12 @@ fn initial_carry_rejects_an_unaddressable_state() {
 #[test]
 fn strict_dynamics_masks_extreme_padding_and_honors_reset_boundaries() {
     let device = Device::flex();
-    let config = ConfigInput::resolve_layers(&[ConfigInput {
-        hidden: Field::Set(8),
-        groups: Field::Set(1),
-        classes: Field::Set(1),
-        feature: Field::Set(8),
-        ..Default::default()
-    }])
-    .unwrap();
+    let mut layer = ConfigInput::default();
+    layer.hidden = Field::Set(8);
+    layer.groups = Field::Set(1);
+    layer.classes = Field::Set(1);
+    layer.feature = Field::Set(8);
+    let config = ConfigInput::resolve_layers(&[layer]).unwrap();
     let model = config
         .build_model_with_init(
             &device,
@@ -691,14 +716,12 @@ fn strict_dynamics_masks_extreme_padding_and_honors_reset_boundaries() {
 #[test]
 fn transition_feature_losses_ignore_nonfinite_padding_and_preserve_valid_gradients() {
     let device = Device::flex();
-    let config = ConfigInput::resolve_layers(&[ConfigInput {
-        hidden: Field::Set(8),
-        groups: Field::Set(1),
-        classes: Field::Set(1),
-        feature: Field::Set(8),
-        ..Default::default()
-    }])
-    .unwrap();
+    let mut layer = ConfigInput::default();
+    layer.hidden = Field::Set(8);
+    layer.groups = Field::Set(1);
+    layer.classes = Field::Set(1);
+    layer.feature = Field::Set(8);
+    let config = ConfigInput::resolve_layers(&[layer]).unwrap();
     let model = config
         .build_model_with_init(
             &device,
@@ -907,19 +930,15 @@ fn dynamics_layered_resolution_rules_and_provenance_are_the_shared_ones() {
     );
 
     // `pixel` resets and clears to `None`, recording the operation and its layer.
-    let pixel = ConfigInput {
-        obs_dim: Field::Set(6),
-        pixel: Field::Set(Some((1, 2, 3))),
-        ..Default::default()
-    };
+    let mut pixel = ConfigInput::default();
+    pixel.obs_dim = Field::Set(6);
+    pixel.pixel = Field::Set(Some((1, 2, 3)));
     for (operation, recorded) in [
         (Field::ResetDefault, FieldOperation::ResetDefault),
         (Field::Clear, FieldOperation::Clear),
     ] {
-        let upper = ConfigInput {
-            pixel: operation,
-            ..Default::default()
-        };
+        let mut upper = ConfigInput::default();
+        upper.pixel = operation;
         let config = ConfigInput::resolve_layers(&[pixel.clone(), upper]).unwrap();
         assert_eq!(
             config.resolution_report().operation("pixel"),
@@ -932,14 +951,10 @@ fn dynamics_layered_resolution_rules_and_provenance_are_the_shared_ones() {
     }
 
     // An explicit schema resets to the derived identity schema; clearing it is rejected.
-    let schema = ConfigInput {
-        action_schema: Field::Set(ActionSchema::DiscreteOneHot { cardinality: 2 }),
-        ..Default::default()
-    };
-    let reset = ConfigInput {
-        action_schema: Field::ResetDefault,
-        ..Default::default()
-    };
+    let mut schema = ConfigInput::default();
+    schema.action_schema = Field::Set(ActionSchema::DiscreteOneHot { cardinality: 2 });
+    let mut reset = ConfigInput::default();
+    reset.action_schema = Field::ResetDefault;
     let config = ConfigInput::resolve_layers(&[schema.clone(), reset]).unwrap();
     assert!(matches!(
         config.action_schema(),
@@ -949,10 +964,8 @@ fn dynamics_layered_resolution_rules_and_provenance_are_the_shared_ones() {
         config.resolution_report().operation("action_schema"),
         Some(FieldOperation::ResetDefault)
     );
-    let clear = ConfigInput {
-        action_schema: Field::Clear,
-        ..Default::default()
-    };
+    let mut clear = ConfigInput::default();
+    clear.action_schema = Field::Clear;
     assert!(matches!(
         ConfigInput::resolve_layers(&[schema, clear]),
         Err(ConfigError::ClearRequired {
@@ -961,14 +974,10 @@ fn dynamics_layered_resolution_rules_and_provenance_are_the_shared_ones() {
     ));
 
     // Field order decides which rejected operation is reported, not layer order.
-    let early = ConfigInput {
-        classes: Field::Clear,
-        ..Default::default()
-    };
-    let late = ConfigInput {
-        hidden: Field::Clear,
-        ..Default::default()
-    };
+    let mut early = ConfigInput::default();
+    early.classes = Field::Clear;
+    let mut late = ConfigInput::default();
+    late.hidden = Field::Clear;
     assert!(matches!(
         ConfigInput::resolve_layers(&[early, late]),
         Err(ConfigError::ClearRequired { field: "hidden" })
@@ -980,4 +989,38 @@ fn tensor_values(tensor: Tensor<1>) -> Vec<f32> {
         .into_data()
         .try_to_vec::<f32>()
         .expect("tensor data should convert to f32")
+}
+
+#[test]
+fn device_validity_readback_counts_four_bytes_per_row() {
+    use world_model::data::{DataLimits, DeviceTransitionDataInput};
+    let device = Device::flex();
+    let input = || {
+        DeviceTransitionDataInput::new(
+            Tensor::from_data(TensorData::new(vec![0.0; 4], [1, 2, 2]), &device),
+            Tensor::from_data(TensorData::new(vec![1.0; 2], [1, 2, 1]), &device),
+            Tensor::from_data(TensorData::new(vec![1.0; 2], [1, 2]), &device),
+            Some(world_model::data::ActionSchema::DiscreteOneHot { cardinality: 1 }),
+            None,
+            None,
+            None,
+            None,
+            TransitionMetadata::default(),
+        )
+    };
+    // Six data floats plus two validity floats: 32 bytes at readback, 26 on the host.
+    let limits = DataLimits::default().with_max_bytes(32);
+    let exact = block_on(ValidatedTransitionBatch::try_from_device_with_limits(
+        input(),
+        limits,
+    ));
+    assert!(exact.is_ok(), "exact readback boundary failed: {exact:?}");
+    let result = block_on(ValidatedTransitionBatch::try_from_device_with_limits(
+        input(),
+        limits.with_max_bytes(31),
+    ));
+    assert!(
+        matches!(result, Err(DataError::Limit { .. })),
+        "device readback exceeding max_bytes was accepted: {result:?}"
+    );
 }

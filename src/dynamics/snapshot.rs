@@ -508,11 +508,32 @@ pub(crate) fn semantic_identity(config: &ConfigV1) -> String {
     hex(&Sha256::digest(fields.manifest_json_v1().as_bytes()))
 }
 
+/// The inference checkpoint of a model's freshly serialized `weights`. The payload is parsed and
+/// checked once, under the default limits, and the manifest is encoded from that parse; the
+/// manifest then gets every check of [`Checkpoint::from_parts`] except the payload comparisons,
+/// which hold by construction, so the payload is not parsed again. Public ingestion through
+/// `from_parts` keeps the full validation.
 #[cfg(feature = "checkpoint")]
-pub(crate) fn encode_inference_manifest(
+pub(crate) fn inference_checkpoint(
     revision: u128,
     config: &crate::dynamics::ResolvedConfig,
-    weights: &[u8],
+    weights: Vec<u8>,
+    producer: ProducerInput,
+) -> Result<Checkpoint, SnapshotError> {
+    let specs = f32_weight_specs(validate_weights(&weights, SnapshotLimits::default())?)?;
+    let manifest = encode_inference_manifest(revision, config, specs, digest(&weights), producer)?;
+    parse_inference_metadata(&manifest)?;
+    Ok(Checkpoint { manifest, weights })
+}
+
+/// Encode the inference manifest of a payload whose name-sorted F32 tensor `specs` and SHA-256
+/// `weights_sha256` the caller took from one checked parse.
+#[cfg(feature = "checkpoint")]
+fn encode_inference_manifest(
+    revision: u128,
+    config: &crate::dynamics::ResolvedConfig,
+    specs: Vec<WeightSpec>,
+    weights_sha256: String,
     producer: ProducerInput,
 ) -> Result<String, SnapshotError> {
     let resolved_config = config_v1(config);
@@ -538,8 +559,8 @@ pub(crate) fn encode_inference_manifest(
             dtype: "F32".into(),
             encoding: "real_vector".into(),
         },
-        weights: weight_specs(weights)?,
-        weights_sha256: digest(weights),
+        weights: specs,
+        weights_sha256,
         producer: Producer {
             package_version: producer.package_version,
             burn_version: producer.burn_version,
@@ -566,6 +587,22 @@ pub(crate) fn parse_inference_manifest(
     weights: &[u8],
     limits: SnapshotLimits,
 ) -> Result<InferenceManifestV1, SnapshotError> {
+    let dto = parse_inference_metadata(text)?;
+    let specs = validate_weights(weights, limits)?;
+    if digest(weights) != dto.weights_sha256 {
+        return Err(SnapshotError::Digest);
+    }
+    if dto.weights != f32_weight_specs(specs)? {
+        return Err(SnapshotError::Weights {
+            reason: "manifest tensor metadata does not match payload",
+        });
+    }
+    Ok(dto)
+}
+
+/// Every check of [`parse_inference_manifest`] that does not read the weight payload.
+#[cfg(feature = "checkpoint")]
+fn parse_inference_metadata(text: &str) -> Result<InferenceManifestV1, SnapshotError> {
     validate_manifest_size(text)?;
     let dto: InferenceManifestV1 = parse_json(text)?;
     if dto.format != INFERENCE_FORMAT {
@@ -619,84 +656,39 @@ pub(crate) fn parse_inference_manifest(
             reason: "producer features must be sorted".into(),
         });
     }
-    validate_weights(weights, limits)?;
-    if digest(weights) != dto.weights_sha256 {
-        return Err(SnapshotError::Digest);
-    }
-    if dto.weights != weight_specs(weights)? {
-        return Err(SnapshotError::Weights {
-            reason: "manifest tensor metadata does not match payload",
-        });
-    }
     Ok(dto)
 }
 
+/// Validate a manifest's resolved configuration. Only the wire checks live here: the defaults
+/// version and the JSON exact-integer bound on every integer field.
+/// [`ConfigInput::resolve_layers`](crate::dynamics::ConfigInput::resolve_layers) is the single
+/// semantic validator; its action-schema and pixel rejections keep their manifest reasons.
 #[cfg(feature = "checkpoint")]
 fn validate_config_v1(config: &ConfigV1) -> Result<(), SnapshotError> {
-    let dimensions = [
+    let integers = [
         config.hidden,
         config.groups,
         config.classes,
         config.feature,
         config.obs_dim,
         config.n_actions,
+        config.reward_bins,
     ];
     if config.defaults_version != crate::dynamics::DYNAMICS_DEFAULTS_VERSION
-        || dimensions
-            .iter()
-            .any(|value| *value == 0 || !is_json_exact_integer(*value))
-        || !config.unimix.is_finite()
-        || !(0.0..1.0).contains(&config.unimix)
-        || !is_json_exact_integer(config.reward_bins)
-        || (config.reward_bins >= 2
-            && (!config.reward_symlog_range.is_finite() || config.reward_symlog_range <= 0.0))
-        || (config.reward_bins < 2
-            && config.reward_symlog_range
-                != crate::dynamics::core::DynamicsConfig::default().reward_symlog_range)
+        || integers.iter().any(|value| !is_json_exact_integer(*value))
     {
         return Err(SnapshotError::Manifest {
             reason: "invalid or unsupported resolved config".into(),
         });
     }
-    match &config.action_schema {
-        ActionSchemaV1::DiscreteOneHot { cardinality }
-            if *cardinality > 0 && *cardinality == config.n_actions => {}
-        ActionSchemaV1::Continuous {
-            lower_bounds,
-            upper_bounds,
-            units,
-            preprocessing,
-        } if lower_bounds.len() == config.n_actions
-            && upper_bounds.len() == config.n_actions
-            && units.len() == config.n_actions
-            && lower_bounds
-                .iter()
-                .zip(upper_bounds)
-                .all(|(lower, upper)| lower.is_finite() && upper.is_finite() && lower <= upper)
-            && units.iter().all(|unit| !unit.trim().is_empty())
-            && !preprocessing.trim().is_empty() => {}
-        _ => {
-            return Err(SnapshotError::Manifest {
-                reason: "invalid action schema".into(),
-            });
-        }
-    }
-    if let Some((channels, height, width)) = config.pixel {
-        let product = channels
-            .checked_mul(height)
-            .and_then(|n| n.checked_mul(width));
-        if channels == 0
-            || height == 0
-            || width == 0
-            || [channels, height, width]
-                .iter()
-                .any(|value| !is_json_exact_integer(*value))
-            || product != Some(config.obs_dim)
-        {
-            return Err(SnapshotError::Manifest {
-                reason: "invalid pixel dimensions".into(),
-            });
-        }
+    if let Some((channels, height, width)) = config.pixel
+        && [channels, height, width]
+            .iter()
+            .any(|value| !is_json_exact_integer(*value))
+    {
+        return Err(SnapshotError::Manifest {
+            reason: "invalid pixel dimensions".into(),
+        });
     }
     let action_schema = crate::data::ActionSchema::from(&config.action_schema);
     crate::dynamics::ConfigInput::resolve_layers(&[crate::dynamics::ConfigInput {
@@ -712,8 +704,21 @@ fn validate_config_v1(config: &ConfigV1) -> Result<(), SnapshotError> {
         reward_bins: crate::config::Field::Set(config.reward_bins),
         reward_symlog_range: crate::config::Field::Set(config.reward_symlog_range),
     }])
-    .map_err(|_| SnapshotError::Manifest {
-        reason: "invalid or unsupported resolved config".into(),
+    .map_err(|error| {
+        let reason = match error {
+            crate::error::ConfigError::Invalid {
+                field: "action_schema",
+                ..
+            } => "invalid action schema",
+            crate::error::ConfigError::Invalid { field: "pixel", .. }
+            | crate::error::ConfigError::DimensionOverflow { field: "pixel" } => {
+                "invalid pixel dimensions"
+            }
+            _ => "invalid or unsupported resolved config",
+        };
+        SnapshotError::Manifest {
+            reason: reason.into(),
+        }
     })?;
     Ok(())
 }
@@ -957,8 +962,13 @@ fn validate_manifest_size(text: &str) -> Result<(), SnapshotError> {
     Ok(())
 }
 
+/// Parse and check a `SafeTensors` payload: size limits, header and data offsets, tensor shapes,
+/// and finite F32 values. Returns its tensor specifications in payload order, any dtype.
 #[cfg(feature = "checkpoint")]
-pub(crate) fn validate_weights(bytes: &[u8], limits: SnapshotLimits) -> Result<(), SnapshotError> {
+fn validate_weights(
+    bytes: &[u8],
+    limits: SnapshotLimits,
+) -> Result<Vec<WeightSpec>, SnapshotError> {
     if bytes.len() > limits.max_weights_bytes {
         return Err(SnapshotError::Limit {
             what: "weights bytes",
@@ -983,18 +993,49 @@ pub(crate) fn validate_weights(bytes: &[u8], limits: SnapshotLimits) -> Result<(
         });
     }
     validate_data_offsets(&bytes[8..8 + header_len], bytes.len() - 8 - header_len)?;
-    let parsed =
-        safetensors::SafeTensors::deserialize(bytes).map_err(SnapshotError::SafeTensors)?;
+    let parsed = parse_safetensors(bytes)?;
     let tensors = parsed.tensors();
     if tensors.len() > MAX_TENSOR_COUNT {
         return Err(SnapshotError::Limit {
             what: "tensor count",
         });
     }
+    let mut specs = Vec::with_capacity(tensors.len());
     for (name, tensor) in tensors {
         validate_tensor_shape(&name, tensor.shape())?;
+        if tensor.dtype() == safetensors::Dtype::F32
+            && tensor
+                .data()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|bytes| !f32::from_le_bytes(*bytes).is_finite())
+        {
+            return Err(SnapshotError::Weights {
+                reason: "non-finite tensor value",
+            });
+        }
+        specs.push(WeightSpec {
+            name,
+            shape: tensor.shape().to_vec(),
+            dtype: format!("{:?}", tensor.dtype()),
+        });
     }
-    Ok(())
+    Ok(specs)
+}
+
+/// Parse a `SafeTensors` payload; every payload parse goes through here.
+#[cfg(feature = "checkpoint")]
+fn parse_safetensors(bytes: &[u8]) -> Result<safetensors::SafeTensors<'_>, SnapshotError> {
+    #[cfg(test)]
+    WEIGHT_PARSES.with(|parses| parses.set(parses.get() + 1));
+    safetensors::SafeTensors::deserialize(bytes).map_err(SnapshotError::SafeTensors)
+}
+
+#[cfg(all(test, feature = "checkpoint"))]
+thread_local! {
+    /// `SafeTensors` payload parses on this thread, so a test can count one save's.
+    static WEIGHT_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Rejects a tensor data offset past the payload before `safetensors` reads the header:
@@ -1058,19 +1099,10 @@ fn validate_tensor_shape(name: &str, shape: &[usize]) -> Result<(), SnapshotErro
     Ok(())
 }
 
+/// The manifest's `weights` entry for checked payload `specs`: every tensor must be F32, and the
+/// list is sorted by name.
 #[cfg(feature = "checkpoint")]
-pub(crate) fn weight_specs(bytes: &[u8]) -> Result<Vec<WeightSpec>, SnapshotError> {
-    let parsed =
-        safetensors::SafeTensors::deserialize(bytes).map_err(SnapshotError::SafeTensors)?;
-    let mut specs = parsed
-        .tensors()
-        .into_iter()
-        .map(|(name, tensor)| WeightSpec {
-            name,
-            shape: tensor.shape().to_vec(),
-            dtype: format!("{:?}", tensor.dtype()),
-        })
-        .collect::<Vec<_>>();
+fn f32_weight_specs(mut specs: Vec<WeightSpec>) -> Result<Vec<WeightSpec>, SnapshotError> {
     if specs.iter().any(|spec| spec.dtype != "F32") {
         return Err(SnapshotError::Weights {
             reason: "unsupported tensor dtype",
@@ -1125,6 +1157,185 @@ mod tests {
     };
     use crate::{dynamics::ConfigInput, error::SnapshotError, snapshot::Checkpoint};
     use burn::tensor::Device;
+
+    /// `SafeTensors` payload parses on this thread while `run` executes.
+    fn weight_parses<T>(run: impl FnOnce() -> T) -> (T, usize) {
+        let before = super::WEIGHT_PARSES.with(std::cell::Cell::get);
+        let value = run();
+        (
+            value,
+            super::WEIGHT_PARSES.with(std::cell::Cell::get) - before,
+        )
+    }
+
+    /// A save parses its serialized weights once, while public ingestion of the saved
+    /// parts still parses and checks them.
+    #[test]
+    fn save_parses_the_weights_once_and_ingestion_still_checks_them() {
+        let device = Device::flex();
+        let model = ConfigInput::resolve_layers(&[])
+            .unwrap()
+            .build_model(&device)
+            .unwrap();
+        let (checkpoint, parses) = weight_parses(|| model.save_checkpoint().unwrap());
+        assert_eq!(parses, 1, "save parses its weight payload once");
+        let (parsed, parses) = weight_parses(|| {
+            Checkpoint::from_parts(
+                checkpoint.manifest_json().to_owned(),
+                checkpoint.weights().to_vec(),
+            )
+        });
+        let parsed = parsed.unwrap();
+        assert_eq!(parses, 1, "public ingestion parses the payload");
+        assert_eq!(parsed.manifest_json(), checkpoint.manifest_json());
+        assert_eq!(parsed.weights(), checkpoint.weights());
+    }
+
+    /// `Checkpoint::from_parts` keeps its full validation after the save path stopped
+    /// re-parsing: each malformed variant of a saved checkpoint fails with the error it failed
+    /// with before, the resolved configuration's included.
+    #[test]
+    fn from_parts_rejects_each_malformed_variant_of_a_saved_checkpoint() {
+        let device = Device::flex();
+        let checkpoint = ConfigInput::resolve_layers(&[])
+            .unwrap()
+            .build_model(&device)
+            .unwrap()
+            .save_checkpoint()
+            .unwrap();
+        let manifest: serde_json::Value = serde_json::from_str(checkpoint.manifest_json()).unwrap();
+        let weights = checkpoint.weights().to_vec();
+        let with_digest = |weights: &[u8]| {
+            let mut manifest = manifest.clone();
+            manifest["weights_sha256"] = digest(weights).into();
+            manifest
+        };
+        let with_config = |fields: &[(&str, serde_json::Value)]| {
+            let mut manifest = manifest.clone();
+            for (field, value) in fields {
+                manifest["architecture"]["resolved_config"][*field] = value.clone();
+            }
+            if let Ok(config) = serde_json::from_value::<ConfigV1>(
+                manifest["architecture"]["resolved_config"].clone(),
+            ) {
+                manifest["architecture"]["semantic_identity"] = semantic_identity(&config).into();
+            }
+            manifest
+        };
+        let header_len =
+            usize::try_from(u64::from_le_bytes(weights[..8].try_into().unwrap())).unwrap();
+        let mut nonfinite = weights.clone();
+        nonfinite[8 + header_len..12 + header_len].copy_from_slice(&f32::NAN.to_le_bytes());
+        let mut integer_payload = Vec::new();
+        let header = br#"{"t":{"dtype":"I32","shape":[1],"data_offsets":[0,4]}}"#;
+        integer_payload.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        integer_payload.extend_from_slice(header);
+        integer_payload.extend_from_slice(&[0; 4]);
+        let mut wrong_digest = manifest.clone();
+        wrong_digest["weights_sha256"] = "0".repeat(64).into();
+        let mut wrong_specs = manifest.clone();
+        wrong_specs["weights"][0]["shape"] = serde_json::json!([1, 2, 3]);
+        let invalid_config = "Manifest { reason: \"invalid or unsupported resolved config\" }";
+        let cases = [
+            (
+                "truncated",
+                manifest.clone(),
+                vec![0; 4],
+                "Weights { reason: \"truncated header length\" }",
+            ),
+            (
+                "non-finite",
+                with_digest(&nonfinite),
+                nonfinite.clone(),
+                "Weights { reason: \"non-finite tensor value\" }",
+            ),
+            ("digest", wrong_digest, weights.clone(), "Digest"),
+            (
+                "integer dtype",
+                with_digest(&integer_payload),
+                integer_payload.clone(),
+                "Weights { reason: \"unsupported tensor dtype\" }",
+            ),
+            (
+                "tensor metadata",
+                wrong_specs,
+                weights.clone(),
+                "Weights { reason: \"manifest tensor metadata does not match payload\" }",
+            ),
+            (
+                "defaults version",
+                with_config(&[("defaults_version", "dynamics-defaults-v0".into())]),
+                weights.clone(),
+                invalid_config,
+            ),
+            (
+                "zero width",
+                with_config(&[("hidden", 0.into())]),
+                weights.clone(),
+                invalid_config,
+            ),
+            (
+                "inexact JSON width",
+                with_config(&[("hidden", (1_u64 << 53).into())]),
+                weights.clone(),
+                invalid_config,
+            ),
+            (
+                "unimix",
+                with_config(&[("unimix", 1.0.into())]),
+                weights.clone(),
+                invalid_config,
+            ),
+            (
+                "scalar reward range",
+                with_config(&[("reward_symlog_range", 3.0.into())]),
+                weights.clone(),
+                invalid_config,
+            ),
+            (
+                "reward grid",
+                with_config(&[
+                    ("reward_bins", 2.into()),
+                    ("reward_symlog_range", (-1.0).into()),
+                ]),
+                weights.clone(),
+                invalid_config,
+            ),
+            (
+                "action schema",
+                with_config(&[(
+                    "action_schema",
+                    serde_json::json!({"kind": "discrete_one_hot", "cardinality": 3}),
+                )]),
+                weights.clone(),
+                "Manifest { reason: \"invalid action schema\" }",
+            ),
+            (
+                "pixel",
+                with_config(&[("pixel", serde_json::json!([1, 2, 3]))]),
+                weights.clone(),
+                "Manifest { reason: \"invalid pixel dimensions\" }",
+            ),
+            (
+                "inexact JSON pixel",
+                with_config(&[("pixel", serde_json::json!([1_u64 << 53, 1, 1]))]),
+                weights.clone(),
+                "Manifest { reason: \"invalid pixel dimensions\" }",
+            ),
+        ];
+        for (name, manifest, weights, expected) in cases {
+            let error = Checkpoint::from_parts(serde_json::to_string(&manifest).unwrap(), weights)
+                .expect_err(name);
+            assert_eq!(format!("{error:?}"), expected, "{name}");
+        }
+        let error = Checkpoint::from_parts_with_limits(
+            checkpoint.manifest_json().to_owned(),
+            checkpoint.weights().to_vec(),
+            crate::snapshot::SnapshotLimits::default().with_max_weights_bytes(16),
+        )
+        .unwrap_err();
+        assert_eq!(format!("{error:?}"), "Limit { what: \"weights bytes\" }");
+    }
 
     #[test]
     fn manifest_identity_v1_matches_the_recorded_goldens() {

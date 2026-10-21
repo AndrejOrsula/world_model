@@ -93,17 +93,22 @@ fn checked_compat_constructors_build_all_primitive_and_mixed_variants() {
 #[test]
 fn compat_primitive_outputs_keep_attached_input_gradients() {
     let device = Device::flex().autodiff();
+    // Unseeded, Flex draws these parameters from entropy, and about one draw in sixteen leaves all
+    // four of the `Mlp`'s hidden `ReLU` units inactive for its input: that input gradient is then
+    // correctly zero, and the test failed. The seed fixes the draws while this binary's tests run
+    // one at a time, as `.cargo/config.toml` and CI run them.
+    device.seed(94);
     let mlp = Mlp::try_new_compat(3, 4, 2, &device).unwrap();
     let input =
         Tensor::from_data(TensorData::new(vec![3.0, 2.0, 1.0], [1, 3]), &device).require_grad();
     let gradients = mlp.forward(input.clone()).sum().backward();
-    assert_gradient(input.grad(&gradients).unwrap());
+    assert_gradient("Mlp", input.grad(&gradients).unwrap());
 
     let gru = GruCell::try_new_compat(2, 3, &device).unwrap();
     let input = Tensor::from_data(TensorData::new(vec![1.0, 2.0], [1, 2]), &device).require_grad();
     let hidden = Tensor::from_data(TensorData::new(vec![0.5, 1.5, 2.5], [1, 3]), &device);
     let gradients = gru.step(input.clone(), hidden).sum().backward();
-    assert_gradient(input.grad(&gradients).unwrap());
+    assert_gradient("GruCell", input.grad(&gradients).unwrap());
 
     let conv = ConvEncoder::try_new_compat(1, 4, 4, 2, &device).unwrap();
     let image = Tensor::from_data(
@@ -112,7 +117,7 @@ fn compat_primitive_outputs_keep_attached_input_gradients() {
     )
     .require_grad();
     let gradients = conv.forward_flat(image.clone()).sum().backward();
-    assert_gradient(image.grad(&gradients).unwrap());
+    assert_gradient("ConvEncoder", image.grad(&gradients).unwrap());
 
     let mixed = MixedEncoder::try_new_compat(
         &[
@@ -142,7 +147,7 @@ fn compat_primitive_outputs_keep_attached_input_gradients() {
     )
     .require_grad();
     let gradients = mixed.forward(observation.clone()).sum().backward();
-    assert_gradient(observation.grad(&gradients).unwrap());
+    assert_gradient("MixedEncoder", observation.grad(&gradients).unwrap());
 }
 
 #[test]
@@ -194,10 +199,16 @@ fn assert_nonzero<const D: usize>(tensor: Tensor<D>) {
 }
 
 #[cfg(feature = "training")]
-fn assert_gradient<const D: usize>(gradient: Tensor<D>) {
+fn assert_gradient<const D: usize>(primitive: &str, gradient: Tensor<D>) {
     let values = values(gradient);
-    assert!(values.iter().all(|value| value.is_finite()));
-    assert!(values.iter().any(|value| value.abs() > 1.0e-8));
+    assert!(
+        values.iter().all(|value| value.is_finite()),
+        "{primitive}: non-finite input gradient {values:?}"
+    );
+    assert!(
+        values.iter().any(|value| value.abs() > 1.0e-8),
+        "{primitive}: zero input gradient {values:?}"
+    );
 }
 
 #[test]
@@ -221,11 +232,9 @@ fn unstable_entry_points_return_errors_for_inputs_their_types_allow() {
     );
     assert_eq!(encoded, [0.0; 3]);
 
-    let overflowing = DynamicsConfig {
-        groups: usize::MAX,
-        classes: 2,
-        ..DynamicsConfig::default()
-    };
+    let mut overflowing = DynamicsConfig::default();
+    overflowing.groups = usize::MAX;
+    overflowing.classes = 2;
     assert_eq!(
         overflowing.latent_dim(),
         Err(ConfigError::DimensionOverflow {
@@ -238,10 +247,8 @@ fn unstable_entry_points_return_errors_for_inputs_their_types_allow() {
             field: "latent width"
         })
     );
-    let no_classes = DynamicsConfig {
-        classes: 0,
-        ..DynamicsConfig::default()
-    };
+    let mut no_classes = DynamicsConfig::default();
+    no_classes.classes = 0;
     assert_eq!(
         Dynamics::new(&no_classes, &device).err(),
         Some(ConfigError::Invalid {
@@ -249,11 +256,9 @@ fn unstable_entry_points_return_errors_for_inputs_their_types_allow() {
             reason: "must be nonzero"
         })
     );
-    let mismatched_pixels = DynamicsConfig {
-        pixel: Some((1, 2, 2)),
-        obs_dim: 5,
-        ..DynamicsConfig::default()
-    };
+    let mut mismatched_pixels = DynamicsConfig::default();
+    mismatched_pixels.pixel = Some((1, 2, 2));
+    mismatched_pixels.obs_dim = 5;
     assert_eq!(
         Dynamics::new(&mismatched_pixels, &device).err(),
         Some(ConfigError::Invalid {
@@ -261,11 +266,9 @@ fn unstable_entry_points_return_errors_for_inputs_their_types_allow() {
             reason: "channels * height * width must equal obs_dim"
         })
     );
-    let flat_grid = DynamicsConfig {
-        reward_bins: 2,
-        reward_symlog_range: 0.0,
-        ..DynamicsConfig::default()
-    };
+    let mut flat_grid = DynamicsConfig::default();
+    flat_grid.reward_bins = 2;
+    flat_grid.reward_symlog_range = 0.0;
     assert!(matches!(
         Dynamics::new(&flat_grid, &device),
         Err(ConfigError::Invalid {
@@ -273,19 +276,15 @@ fn unstable_entry_points_return_errors_for_inputs_their_types_allow() {
             ..
         })
     ));
-    let wide_head = DynamicsConfig {
-        n_actions: usize::MAX,
-        ..DynamicsConfig::default()
-    };
+    let mut wide_head = DynamicsConfig::default();
+    wide_head.n_actions = usize::MAX;
     assert!(matches!(
         Dynamics::new(&wide_head, &device),
         Err(ConfigError::DimensionOverflow { .. })
     ));
 
-    let config = DynamicsConfig {
-        reward_bins: 5,
-        ..DynamicsConfig::default()
-    };
+    let mut config = DynamicsConfig::default();
+    config.reward_bins = 5;
     let model = Dynamics::new(&config, &device).unwrap();
     let steps = 3;
     let observations = Tensor::<3>::zeros([1, steps, config.obs_dim], &device);
@@ -395,15 +394,13 @@ fn ramp(len: usize, offset: f32) -> Vec<f32> {
 #[test]
 fn run_sequence_draws_once_per_row_and_group_and_overshoot_draws_nothing() {
     let device = Device::flex();
-    let config = DynamicsConfig {
-        hidden: 6,
-        groups: 3,
-        classes: 4,
-        feature: 5,
-        unimix: 0.1,
-        reward_bins: 5,
-        ..DynamicsConfig::default()
-    };
+    let mut config = DynamicsConfig::default();
+    config.hidden = 6;
+    config.groups = 3;
+    config.classes = 4;
+    config.feature = 5;
+    config.unimix = 0.1;
+    config.reward_bins = 5;
     let model = Dynamics::new(&config, &device).unwrap();
     let (batch, steps) = (2, 3);
     let observations = Tensor::<3>::from_data(
@@ -495,13 +492,11 @@ fn run_sequence_draws_once_per_row_and_group_and_overshoot_draws_nothing() {
 #[test]
 fn model_horizon_error_scores_each_horizon_against_its_own_step() {
     let device = Device::flex();
-    let config = DynamicsConfig {
-        hidden: 6,
-        groups: 2,
-        classes: 3,
-        feature: 5,
-        ..DynamicsConfig::default()
-    };
+    let mut config = DynamicsConfig::default();
+    config.hidden = 6;
+    config.groups = 2;
+    config.classes = 3;
+    config.feature = 5;
     let model = Dynamics::new(&config, &device).unwrap();
     let (warmup, horizon, steps) = (2, 2, 4);
     let observed = ramp(steps * config.obs_dim, 0.3);

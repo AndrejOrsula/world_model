@@ -81,8 +81,10 @@ pub struct SeqLosses {
 ///
 /// Returns [`ModelError::Shape`] when a tensor disagrees with `config` or with the
 /// observations' batch and step counts, checked from metadata before any draw;
-/// [`ModelError::InvalidInput`] for a non-finite legacy reward target; and
-/// [`ModelError::TensorReadback`] when a host readback fails.
+/// [`ModelError::InvalidInput`] when the categorical reward head meets a non-finite reward target
+/// in any row, masked rows included, checked before any draw; [`ModelError::Limit`] when its
+/// two-hot targets would not fit `usize`; and [`ModelError::TensorReadback`] when a host readback
+/// fails.
 pub fn run_sequence(
     model: &Dynamics,
     config: &DynamicsConfig,
@@ -130,6 +132,11 @@ fn run_sequence_inner(
     let reward_codec = config
         .reward_twohot()
         .map_err(|_| ModelError::InvalidInput("reward two-hot grid is not representable"))?;
+    // The categorical head's targets, read back and encoded once before the first draw.
+    let reward_two_hot = reward_codec
+        .as_ref()
+        .map(|codec| two_hot_targets(rewards, codec, device))
+        .transpose()?;
 
     // --- pass 1: teacher-forced (posterior), with the reward and continuation heads ---
     let encoded;
@@ -155,12 +162,15 @@ fn run_sequence_inner(
         device,
         |step| {
             let (reward_hat, continue_logit) = model.reward_continue(step.state, step.action);
-            let reward_t = slice_step(rewards, step.t, 1);
+            let reward_loss = match &reward_two_hot {
+                None => per_lane_mse(reward_hat, slice_step(rewards, step.t, 1)),
+                Some(two_hot) => {
+                    let bins = two_hot.dims()[2];
+                    two_hot_cross_entropy(reward_hat, slice_step(two_hot, step.t, bins))
+                }
+            };
             let continue_t = slice_step(continues, step.t, 1);
-            reward = reward.clone()
-                + (reward_loss_per_lane(reward_hat, reward_t, reward_codec.as_ref(), device)?
-                    * step.mask.clone())
-                .sum();
+            reward = reward.clone() + (reward_loss * step.mask.clone()).sum();
             continue_loss = continue_loss.clone()
                 + (continue_bce(continue_logit, continue_t, CONTINUE_POS_WEIGHT) * step.mask).sum();
             Ok(())
@@ -344,46 +354,54 @@ pub fn model_horizon_error(
     Ok((rolled, frozen))
 }
 
-/// Per-lane reward-head loss `[batch]`: scalar MSE when `codec` is `None` (the original
-/// path — byte-identical), or symlog two-hot cross-entropy
-/// `-(twohot(symlog(r)) · log_softmax(logits))` when the categorical head is enabled.
-/// The `Some` branch reads the raw reward targets to host to build the two-hot vectors;
-/// only ever taken on the native CPU continuous path (`reward_bins >= 2`), never on `wasm`.
-fn reward_loss_per_lane(
-    prediction: Tensor<2>, // [batch, 1] scalar | [batch, bins] logits
-    target: Tensor<2>,     // [batch, 1] raw reward
-    codec: Option<&Twohot>,
+/// Read the `[batch, steps, 1]` raw reward targets back once and encode every row, masked rows
+/// included, as its symlog two-hot vector: `[batch, steps, bins]` on `device`, which
+/// the loss slices per step. Rows are encoded step by step, batch rows within a step, so
+/// the first invalid target reported is the earliest step's. Only taken with the categorical head
+/// (`reward_bins >= 2`).
+fn two_hot_targets(
+    rewards: &Tensor<3>,
+    codec: &Twohot,
     device: &Device,
-) -> Result<Tensor<1>, ModelError> {
-    match codec {
-        None => Ok(per_lane_mse(prediction, target)),
-        Some(codec) => {
-            let [batch, _] = prediction.dims();
-            let bins = codec.bins();
-            let targets = target
-                .into_data()
-                .try_to_vec::<f32>()
-                .map_err(|_| ModelError::TensorReadback("reward target"))?;
-            let mut two_hot = vec![0.0f32; batch * bins];
-            for (target, out) in targets.iter().zip(two_hot.chunks_exact_mut(bins)) {
-                codec
-                    .encode_into(*target, out)
-                    .map_err(|error| match error {
-                        TwohotError::NonFiniteTarget => {
-                            ModelError::InvalidInput("legacy reward target must be finite")
-                        }
-                        _ => {
-                            ModelError::InvalidInput("legacy reward target does not fit the codec")
-                        }
-                    })?;
-            }
-            let two_hot = Tensor::<2>::from_data(TensorData::new(two_hot, [batch, bins]), device);
-            Ok((log_softmax(prediction, 1) * two_hot)
-                .sum_dim(1)
-                .neg()
-                .reshape([batch]))
+) -> Result<Tensor<3>, ModelError> {
+    let [batch, steps, _] = rewards.dims();
+    let bins = codec.bins();
+    let targets = rewards
+        .clone()
+        .into_data()
+        .try_to_vec::<f32>()
+        .map_err(|_| ModelError::TensorReadback("reward target"))?;
+    let len = targets.len().checked_mul(bins).ok_or(ModelError::Limit {
+        what: "legacy two-hot reward targets",
+    })?;
+    let mut two_hot = vec![0.0f32; len];
+    for t in 0..steps {
+        for b in 0..batch {
+            let row = b * steps + t;
+            codec
+                .encode_into(targets[row], &mut two_hot[row * bins..(row + 1) * bins])
+                .map_err(|error| match error {
+                    TwohotError::NonFiniteTarget => {
+                        ModelError::InvalidInput("legacy reward target must be finite")
+                    }
+                    _ => ModelError::InvalidInput("legacy reward target does not fit the codec"),
+                })?;
         }
     }
+    Ok(Tensor::from_data(
+        TensorData::new(two_hot, [batch, steps, bins]),
+        device,
+    ))
+}
+
+/// Per-lane two-hot cross-entropy `-(two_hot · log_softmax(logits))`: `[batch]` from
+/// `[batch, bins]` reward logits and their encoded targets.
+fn two_hot_cross_entropy(prediction: Tensor<2>, two_hot: Tensor<2>) -> Tensor<1> {
+    let [batch, _] = prediction.dims();
+    (log_softmax(prediction, 1) * two_hot)
+        .sum_dim(1)
+        .neg()
+        .reshape([batch])
 }
 
 fn mask_sum(mask: Tensor<2>) -> Result<f32, ModelError> {
@@ -746,6 +764,78 @@ mod legacy_sampling_oracle {
                 ("aarch64-neon", EXPECTED_GRADIENTS_AARCH64_NEON),
             ],
         );
+    }
+
+    /// The categorical head encodes every reward target, masked rows included, before the first
+    /// draw: an invalid target in a masked later row still fails, and now before any draw.
+    #[test]
+    fn categorical_reward_rejects_an_invalid_masked_target_before_any_draw() {
+        let device = Device::flex();
+        let case = cases()
+            .into_iter()
+            .find(|case| case.name == "t2-features-twohot")
+            .expect("the oracle has a categorical-reward case");
+        assert_eq!(case.mask[3], 0.0, "row (b=1, t=1) is masked");
+        let model = model(&case, &device);
+        for target in [f32::NAN, f32::INFINITY] {
+            let mut inputs = inputs(&case, &device, false);
+            let mut rewards = ramp(case.batch * case.steps, 1.3);
+            rewards[3] = target;
+            inputs.rewards = Tensor::from_data(
+                TensorData::new(rewards, [case.batch, case.steps, 1]),
+                &device,
+            );
+            let mut recorder = Recorder::new(case.seed);
+            let result = run_sequence_inner(
+                &model,
+                &case.config,
+                SequenceInputs {
+                    observations: &inputs.observations,
+                    actions: &inputs.actions,
+                    rewards: &inputs.rewards,
+                    continues: &inputs.continues,
+                    mask: &inputs.mask,
+                },
+                inputs.features.as_ref(),
+                case.warmup,
+                || recorder.uniform(),
+                &device,
+            );
+            assert!(
+                matches!(
+                    result,
+                    Err(ModelError::InvalidInput(
+                        "legacy reward target must be finite"
+                    ))
+                ),
+                "{target}: {result:?}"
+            );
+            assert!(recorder.draws.is_empty(), "{target}: drew before failing");
+        }
+    }
+
+    /// The `[batch, steps, bins]` targets hold, at `[b, t]`, the codec's encoding of reward
+    /// `[b, t]`, so a per-step slice is the per-step encoding the loss read before.
+    #[test]
+    fn two_hot_targets_match_the_per_row_codec() {
+        let device = Device::flex();
+        let codec = Twohot::new(5, 3.0);
+        let (batch, steps) = (2, 3);
+        let values = ramp(batch * steps, 1.3);
+        let rewards =
+            Tensor::<3>::from_data(TensorData::new(values.clone(), [batch, steps, 1]), &device);
+        let encoded = two_hot_targets(&rewards, &codec, &device).unwrap();
+        assert_eq!(encoded.dims(), [batch, steps, 5]);
+        for t in 0..steps {
+            let slice = bits(slice_step(&encoded, t, 5));
+            let mut expected = Vec::new();
+            for b in 0..batch {
+                let mut out = vec![0.0f32; 5];
+                codec.encode_into(values[b * steps + t], &mut out).unwrap();
+                expected.extend(out.into_iter().map(f32::to_bits));
+            }
+            assert_eq!(slice, expected, "step {t}");
+        }
     }
 
     const EXPECTED_SEQUENCE: &str = "\

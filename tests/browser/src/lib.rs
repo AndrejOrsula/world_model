@@ -56,16 +56,13 @@ async fn checked_gradient<const D: usize>(
 async fn qualify_attached_gradients(device: &Device) -> (usize, usize) {
     let autodiff_device = device.clone().autodiff();
 
-    let dynamics_config = DynamicsConfigInput::resolve_layers(&[DynamicsConfigInput {
-        hidden: Field::Set(8),
-        groups: Field::Set(2),
-        classes: Field::Set(3),
-        feature: Field::Set(8),
-        obs_dim: Field::Set(4),
-        n_actions: Field::Set(2),
-        ..Default::default()
-    }])
-    .expect("small bounded dynamics model gradient config");
+    let mut layer = DynamicsConfigInput::new(4, 2);
+    layer.hidden = Field::Set(8);
+    layer.groups = Field::Set(2);
+    layer.classes = Field::Set(3);
+    layer.feature = Field::Set(8);
+    let dynamics_config = DynamicsConfigInput::resolve_layers(&[layer])
+        .expect("small bounded dynamics model gradient config");
     let trainable_dynamics = dynamics_config
         .build_model_with_init(&autodiff_device, DynamicsInit::Keyed(NoiseKey::new(11)))
         .expect("model construction");
@@ -126,16 +123,13 @@ fn assert_same_bits(left: &[f32], right: &[f32], label: &str) {
 }
 
 async fn qualify_models(device: Device, backend: &str, adapter: Option<String>) {
-    let dynamics_config = DynamicsConfigInput::resolve_layers(&[DynamicsConfigInput {
-        hidden: Field::Set(8),
-        groups: Field::Set(2),
-        classes: Field::Set(3),
-        feature: Field::Set(8),
-        obs_dim: Field::Set(4),
-        n_actions: Field::Set(2),
-        ..Default::default()
-    }])
-    .expect("small bounded dynamics model config");
+    let mut layer = DynamicsConfigInput::new(4, 2);
+    layer.hidden = Field::Set(8);
+    layer.groups = Field::Set(2);
+    layer.classes = Field::Set(3);
+    layer.feature = Field::Set(8);
+    let dynamics_config =
+        DynamicsConfigInput::resolve_layers(&[layer]).expect("small bounded dynamics model config");
     let dynamics = dynamics_config
         .build_model_with_init(&device, DynamicsInit::Keyed(NoiseKey::new(11)))
         .expect("model construction");

@@ -150,6 +150,10 @@ pub enum FitError {
     Objective(#[from] ObjectiveError),
     #[error(transparent)]
     Recipe(#[from] RecipeError),
+    #[error("weighted-total readback failed")]
+    Readback(#[source] burn::backend::ExecutionError),
+    #[error("recipe-weighted total is non-finite")]
+    NonFiniteTotal,
     #[error("fitter step counter exhausted")]
     StepCounterOverflow,
 }

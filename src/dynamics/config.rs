@@ -7,8 +7,14 @@ use crate::{
 
 pub const DYNAMICS_DEFAULTS_VERSION: &str = "dynamics-defaults-v1";
 
+/// Sparse dynamics model configuration layer.
+///
+/// Outside this crate, build a layer with [`ConfigInput::new`] or `ConfigInput::default()`
+/// followed by field assignment; the type is `#[non_exhaustive]`, so struct literals are not
+/// available there.
 #[derive(Clone, Debug, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct ConfigInput {
     pub hidden: Field<usize>,
     pub groups: Field<usize>,
@@ -39,6 +45,24 @@ pub struct ResolvedConfig {
 }
 
 impl ConfigInput {
+    /// A layer that sets the environment-derived `obs_dim` and `n_actions` and inherits every
+    /// other field.
+    pub fn new(obs_dim: usize, n_actions: usize) -> Self {
+        Self {
+            hidden: Field::Inherit,
+            groups: Field::Inherit,
+            classes: Field::Inherit,
+            feature: Field::Inherit,
+            obs_dim: Field::Set(obs_dim),
+            n_actions: Field::Set(n_actions),
+            pixel: Field::Inherit,
+            unimix: Field::Inherit,
+            reward_bins: Field::Inherit,
+            reward_symlog_range: Field::Inherit,
+            action_schema: Field::Inherit,
+        }
+    }
+
     /// Resolve `layers` over the built-in defaults (`dynamics-defaults-v1`): every field but
     /// `pixel` and `action_schema` is required with a default, `pixel` is optional, and an unset
     /// `action_schema` is derived from `n_actions` at validation. An empty layer list is the
