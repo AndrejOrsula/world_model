@@ -7,7 +7,7 @@ use burn::{
     tensor::{Device, Tensor, TensorData},
 };
 use world_model::{
-    config::Field,
+    config::{Field, Init},
     data::{
         ActionSchema, BatchShape, TransitionDataInput, TransitionMetadata, ValidatedTransitionBatch,
     },
@@ -82,7 +82,9 @@ fn external_dynamics_custom_encoder_and_model_share_one_update() {
     let resolved = DynamicsConfigInput::resolve_layers(&[config]).unwrap();
     let composition = DynamicsComposition {
         encoder: CustomEncoder::new(&device),
-        model: resolved.build_model(&device).unwrap(),
+        model: resolved
+            .build_model_with_init(&device, Init::Keyed(NoiseKey::new(73)))
+            .unwrap(),
     };
     let mut ids = ParamIds(BTreeSet::new(), true);
     composition.visit(&mut ids);
@@ -146,7 +148,13 @@ fn external_dynamics_fitter_uses_validated_batch_and_rejects_stale_state() {
     let mut config = DynamicsConfigInput::default();
     config.action_schema = Field::Set(ActionSchema::DiscreteOneHot { cardinality: 2 });
     let config = DynamicsConfigInput::resolve_layers(&[config]).unwrap();
-    let mut fitter = Fitter::new(config, Recipe::default(), &device).unwrap();
+    let mut fitter = Fitter::new_with_init(
+        config,
+        Recipe::default(),
+        &device,
+        Init::Keyed(NoiseKey::new(79)),
+    )
+    .unwrap();
     let batch = transition_batch();
     let carry = fitter
         .model()

@@ -93,6 +93,21 @@ fn noise(stream: u64) -> Noise {
     }
 }
 
+/// A fitter with keyed initialization, which leaves Flex's global RNG alone.
+fn keyed_fitter(
+    config: world_model::dynamics::ResolvedConfig,
+    device: &Device,
+    key: u64,
+) -> Fitter {
+    Fitter::new_with_init(
+        config,
+        Recipe::default(),
+        device,
+        Init::Keyed(NoiseKey::new(key)),
+    )
+    .expect("a resolved configuration should build a keyed fitter")
+}
+
 #[test]
 fn recipe_is_named_versioned_and_rejects_invalid_weights() {
     let recipe = Recipe::controlled_reconstruction_kl_v1(Objective::default());
@@ -116,7 +131,7 @@ fn recipe_is_named_versioned_and_rejects_invalid_weights() {
 fn one_step_updates_revision_and_emits_finite_async_report() {
     let device = Device::flex().autodiff();
     let config = config();
-    let mut fitter = Fitter::new(config, Recipe::default(), &device).unwrap();
+    let mut fitter = keyed_fitter(config, &device, 41);
     let previous_revision = fitter.model().revision();
     let outcome = fitter.step(&batch(false), noise(0)).unwrap();
     assert_eq!(fitter.fit_steps(), 1);
@@ -151,7 +166,7 @@ fn empty_valid_population_fails_before_optimizer_or_revision_changes() {
         TransitionMetadata::default(),
     ))
     .unwrap();
-    let mut fitter = Fitter::new(config, Recipe::default(), &device).unwrap();
+    let mut fitter = keyed_fitter(config, &device, 43);
     let revision = fitter.model().revision();
     assert!(fitter.step(&empty, noise(0)).is_err());
     assert_eq!(fitter.fit_steps(), 0);
@@ -190,7 +205,7 @@ fn v1_ignores_optional_successor_labels() {
 fn step_changes_active_weights_and_leaves_excluded_heads_unchanged() {
     let device = Device::flex().autodiff();
     let config = config();
-    let mut fitter = Fitter::new(config, Recipe::default(), &device).unwrap();
+    let mut fitter = keyed_fitter(config, &device, 47);
     let before = fitter.model().save_checkpoint().unwrap();
     drop(fitter.step(&batch(false), noise(6)).unwrap());
     let after = fitter.model().save_checkpoint().unwrap();
@@ -281,17 +296,19 @@ fn prepared_batches_fit_bit_for_bit_like_uploaded_batches() {
 #[test]
 fn prepared_batches_reject_other_widths_and_devices() {
     let device = Device::flex().autodiff();
-    let mut fitter = Fitter::new(config(), Recipe::default(), &device).unwrap();
+    let mut fitter = keyed_fitter(config(), &device, 53);
     let revision = fitter.model().revision();
     let mut layer = ConfigInput::default();
     layer.obs_dim = Field::Set(5);
     let wider = ConfigInput::resolve_layers(&[layer])
         .unwrap()
-        .build_model(&device)
+        .build_model_with_init(&device, Init::Keyed(NoiseKey::new(59)))
         .unwrap();
     assert!(wider.prepare_transitions(&batch(false)).is_err());
 
-    let inference = config().build_model(&Device::flex()).unwrap();
+    let inference = config()
+        .build_model_with_init(&Device::flex(), Init::Keyed(NoiseKey::new(61)))
+        .unwrap();
     let elsewhere = inference.prepare_transitions(&batch(false)).unwrap();
     assert!(fitter.step_prepared(&elsewhere, noise(0)).is_err());
 
@@ -305,7 +322,7 @@ fn prepared_batches_reject_other_widths_and_devices() {
     });
     let volts = ConfigInput::resolve_layers(&[layers(), volt_schema])
         .unwrap()
-        .build_model(&device)
+        .build_model_with_init(&device, Init::Keyed(NoiseKey::new(67)))
         .unwrap();
     let other_schema = volts
         .prepare_transitions(&batch_with_units(false, "volt"))

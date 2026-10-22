@@ -17,7 +17,7 @@ pub fn soft_latent(logits: Tensor<3>) -> Tensor<2> {
 /// Mix a uniform categorical into each group's softmax and flatten the result.
 ///
 /// `logits` has shape `[batch, groups, classes]`. The caller must provide at least one class
-/// per group and a finite `unimix` in `0.0..=1.0`; `unimix <= 0.0` uses the plain softmax path.
+/// per group and a finite `unimix` in `[0.0, 1.0)`; `unimix <= 0.0` uses the plain softmax path.
 pub fn soft_latent_unimix(logits: Tensor<3>, unimix: f32) -> Tensor<2> {
     if unimix <= 0.0 {
         return soft_latent(logits);
@@ -33,7 +33,7 @@ pub fn soft_latent_unimix(logits: Tensor<3>, unimix: f32) -> Tensor<2> {
 /// hard one-hot (no gradient), the gradient flows to the logits through `probs - probs.detach()`.
 ///
 /// `logits` has shape `[batch, groups, classes]`. The caller must provide a matching `device`
-/// and a finite `unimix` in `0.0..=1.0`; `unimix <= 0.0` uses the plain softmax path.
+/// and a finite `unimix` in `[0.0, 1.0)`; `unimix <= 0.0` uses the plain softmax path.
 ///
 /// `uniform` is called exactly once per `[batch, group]` row, in row-major order, and should
 /// return a sample from `[0, 1)`; each row takes the first class whose cumulative probability
@@ -223,8 +223,9 @@ fn balanced_kl(
 /// (target 0, "fall") class is upweighted by `pos_weight` so it isn't drowned by
 /// the many surviving steps.
 ///
-/// The caller must provide matching `[batch, width]` tensors, finite targets in `0.0..=1.0`,
-/// and a finite nonnegative `pos_weight`.
+/// The caller must provide matching `[batch, width]` tensors, finite binary targets (`0.0` or
+/// `1.0`), and a finite nonnegative `pos_weight`. The class weight scales the whole BCE term, so a
+/// soft target is not a per-class weighting.
 pub fn continue_bce(logit: Tensor<2>, target: Tensor<2>, pos_weight: f64) -> Tensor<1> {
     let [batch, _] = logit.dims();
     // bce = max(l,0) - l*t + log(1 + exp(-|l|))

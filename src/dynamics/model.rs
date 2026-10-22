@@ -557,6 +557,11 @@ impl Model {
 
     /// Compute losses with attached caller features `[B, T, feature_dim]`; reconstruction targets
     /// remain the observations stored in `batch`.
+    ///
+    /// The legacy mask is a loss weight, not padding: every row, masked or not, feeds the posterior
+    /// and advances the recurrence, and the mask only weights its losses. Every feature row must
+    /// therefore be finite, masked rows included. Features are not checked for finiteness, and a
+    /// non-finite masked row can make the losses non-finite.
     pub fn losses_with_features(
         &self,
         batch: &ValidatedBatch,
@@ -999,18 +1004,13 @@ mod tests {
     fn step_counter_exhaustion_is_a_limit() {
         let device = Device::flex();
         let config = ConfigInput::resolve_layers(&[]).unwrap();
-        let model = config
-            .build_model_with_init(&device, Init::Keyed(super::super::noise::NoiseKey::new(13)))
-            .unwrap();
+        let model = keyed_model(&config, &device, 13);
+        let noise = keyed_noise(13);
         let carry = model
             .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
             .unwrap();
         let mut posterior = model
-            .observe(
-                &carry,
-                Tensor::zeros([1, config.obs_dim()], &device),
-                Noise::Compat,
-            )
+            .observe(&carry, Tensor::zeros([1, config.obs_dim()], &device), noise)
             .unwrap();
         posterior.step = u64::MAX - 1;
         let one_step = || Tensor::zeros([1, 1, config.action_dim()], &device);
@@ -1020,7 +1020,7 @@ mod tests {
                     &posterior,
                     one_step(),
                     std::num::NonZeroUsize::new(1).unwrap(),
-                    Noise::Compat
+                    noise
                 )
                 .is_ok(),
             "a forecast whose last step is u64::MAX stays within the counter"
@@ -1033,7 +1033,7 @@ mod tests {
                     &exhausted,
                     one_step(),
                     std::num::NonZeroUsize::new(1).unwrap(),
-                    Noise::Compat
+                    noise
                 ),
                 Err(ModelError::Limit { .. })
             ),
@@ -1046,7 +1046,7 @@ mod tests {
                     &posterior,
                     actions(),
                     std::num::NonZeroUsize::new(1).unwrap(),
-                    Noise::Compat
+                    noise
                 ),
                 Err(ModelError::Limit { .. })
             ),
@@ -1060,11 +1060,7 @@ mod tests {
             .advance(&posterior, Tensor::zeros([1, config.action_dim()], &device))
             .unwrap();
         let posterior = model
-            .observe(
-                &last,
-                Tensor::zeros([1, config.obs_dim()], &device),
-                Noise::Compat,
-            )
+            .observe(&last, Tensor::zeros([1, config.obs_dim()], &device), noise)
             .unwrap();
         assert!(matches!(
             model.advance(&posterior, Tensor::zeros([1, config.action_dim()], &device)),
@@ -1083,10 +1079,7 @@ mod tests {
             }
         }
         let config = ConfigInput::resolve_layers(&[]).unwrap();
-        let model = config
-            .build_model(&Device::flex())
-            .unwrap()
-            .map(&mut Poison);
+        let model = keyed_model(&config, &Device::flex(), 0x53).map(&mut Poison);
         assert!(
             matches!(
                 model.save_checkpoint(),
@@ -1110,6 +1103,21 @@ mod tests {
             .collect()
     }
 
+    /// A model with keyed initialization, which leaves Flex's global RNG alone.
+    fn keyed_model(config: &ResolvedConfig, device: &Device, key: u64) -> Model {
+        config
+            .build_model_with_init(device, Init::Keyed(super::super::noise::NoiseKey::new(key)))
+            .expect("a resolved configuration should build a keyed model")
+    }
+
+    /// Keyed noise for a test that needs no compatibility draws.
+    fn keyed_noise(key: u64) -> Noise {
+        Noise::Keyed {
+            key: super::super::noise::NoiseKey::new(key),
+            stream: super::super::noise::StreamId::new(0),
+        }
+    }
+
     #[test]
     fn revision_counter_reports_exhaustion_without_wrapping() {
         let counter = AtomicU64::new(u64::MAX);
@@ -1122,8 +1130,7 @@ mod tests {
         use crate::data::{TransitionBatchInput, ValidatedBatch};
         let device = Device::flex();
         let config = ConfigInput::resolve_layers(&[]).unwrap();
-        device.seed(0x53);
-        let model = config.build_model(&device).unwrap();
+        let model = keyed_model(&config, &device, 0x53);
         let carry = model
             .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
             .unwrap();
@@ -1181,7 +1188,7 @@ mod tests {
     fn feature_seams_return_typed_shape_and_device_errors() {
         let device = Device::flex();
         let config = ConfigInput::resolve_layers(&[]).unwrap();
-        let model = config.build_model(&device).unwrap();
+        let model = keyed_model(&config, &device, 0x5e);
         let carry = model
             .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
             .unwrap();
@@ -1209,7 +1216,7 @@ mod tests {
         use crate::data::{TransitionBatchInput, ValidatedBatch};
         let device = Device::flex();
         let config = ConfigInput::resolve_layers(&[]).unwrap();
-        let model = config.build_model(&device).unwrap();
+        let model = keyed_model(&config, &device, 0x1a);
         assert!(matches!(
             model.encode(Tensor::zeros([1, config.obs_dim() - 1], &device)),
             Err(ModelError::Shape {
@@ -1265,7 +1272,7 @@ mod tests {
             ..Default::default()
         }])
         .unwrap();
-        let model = config.build_model(&device).unwrap();
+        let model = keyed_model(&config, &device, 431);
         let batch = ValidatedBatch::try_from(TransitionBatchInput::new(
             BatchShape::new(3, 4, 4, 2),
             (0..48).map(|i| i as f32 / 20.0).collect(),
@@ -1296,7 +1303,7 @@ mod tests {
 
         let device = Device::flex();
         let config = ConfigInput::resolve_layers(&[]).unwrap();
-        let model = config.build_model(&device).unwrap();
+        let model = keyed_model(&config, &device, 0xa7);
         let batch = ValidatedBatch::try_from(TransitionBatchInput::new(
             BatchShape::new(2, 3, config.obs_dim(), config.action_dim()),
             vec![0.0; 2 * 3 * config.obs_dim()],
@@ -1392,7 +1399,7 @@ mod tests {
     fn every_public_action_and_observation_family_checks_context() {
         let device = Device::flex();
         let config = ConfigInput::resolve_layers(&[]).unwrap();
-        let model = config.build_model(&device).unwrap();
+        let model = keyed_model(&config, &device, 0xc7);
         let carry = model
             .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
             .unwrap();
@@ -1400,7 +1407,7 @@ mod tests {
             .observe(
                 &carry,
                 Tensor::zeros([1, config.obs_dim()], &device),
-                Noise::Compat,
+                keyed_noise(0xc7),
             )
             .unwrap();
         let other_context = device.autodiff();
@@ -1443,7 +1450,7 @@ mod tests {
             ..Default::default()
         }])
         .unwrap();
-        let model = config.build_model(&device).unwrap();
+        let model = keyed_model(&config, &device, 83);
         let carry = model
             .initial_carry(std::num::NonZeroUsize::new(2).unwrap())
             .unwrap();
@@ -1508,6 +1515,8 @@ mod tests {
             values
         }
 
+        // The unrelated draw below advances Flex's global RNG on purpose.
+        let _rng = crate::internal::test_rng::FlexRngGuard::lock();
         let device = Device::flex();
         let config = ConfigInput::resolve_layers(&[ConfigInput {
             hidden: crate::config::Field::Set(8),
@@ -1568,8 +1577,8 @@ mod tests {
             ..Default::default()
         }])
         .unwrap();
-        let first = Model::build(&first_config, &device).unwrap();
-        let mut second = Model::build(&second_config, &device).unwrap();
+        let first = keyed_model(&first_config, &device, 0x5a);
+        let mut second = keyed_model(&second_config, &device, 0x5b);
         second.revision = first.revision;
         let carry = first
             .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
@@ -1579,7 +1588,9 @@ mod tests {
             second.observe(&carry, observation.clone(), Noise::Compat),
             Err(ModelError::SemanticIdentityMismatch)
         ));
-        let posterior = first.observe(&carry, observation, Noise::Compat).unwrap();
+        let posterior = first
+            .observe(&carry, observation, keyed_noise(0x5a))
+            .unwrap();
         let action = Tensor::from_data(TensorData::new(vec![1.0, 0.0], [1, 2]), &device);
         assert!(matches!(
             second.advance(&posterior, action.clone()),
@@ -1612,12 +1623,14 @@ mod tests {
     fn posterior_checks_autodiff_context_separately_from_device_equality() {
         let device = Device::flex().autodiff();
         let config = ConfigInput::resolve_layers(&[]).unwrap();
-        let model = Model::build(&config, &device).unwrap();
+        let model = keyed_model(&config, &device, 0xad);
         let carry = model
             .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
             .unwrap();
         let observation = Tensor::from_data(TensorData::new(vec![0.0; 4], [1, 4]), &device);
-        let mut posterior = model.observe(&carry, observation, Noise::Compat).unwrap();
+        let mut posterior = model
+            .observe(&carry, observation, keyed_noise(0xad))
+            .unwrap();
         posterior.autodiff = false;
         let actions = Tensor::from_data(TensorData::new(vec![1.0, 0.0], [1, 1, 2]), &device);
         assert!(matches!(
@@ -1630,7 +1643,7 @@ mod tests {
     fn keyed_sampling_tracks_recurrent_time() {
         let device = Device::flex();
         let config = ConfigInput::resolve_layers(&[]).unwrap();
-        let model = Model::build(&config, &device).unwrap();
+        let model = keyed_model(&config, &device, 9);
         let carry = model
             .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
             .unwrap();
@@ -1652,8 +1665,7 @@ mod tests {
     fn cloned_models_repeat_keyed_samples_and_mark_updated_rejects_old_state() {
         let device = Device::flex();
         let config = ConfigInput::resolve_layers(&[]).unwrap();
-        device.seed(411);
-        let mut model = Model::build(&config, &device).unwrap();
+        let mut model = keyed_model(&config, &device, 411);
         let twin = model.clone();
         let carry = model
             .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
@@ -1679,6 +1691,8 @@ mod tests {
 
     #[test]
     fn compatibility_observe_and_sampled_forecast_remain_callable() {
+        // Compatibility initialization and `Noise::Compat` draw from Flex's global RNG.
+        let _rng = crate::internal::test_rng::FlexRngGuard::lock();
         let device = Device::flex();
         let config = ConfigInput::resolve_layers(&[]).unwrap();
         let model = Model::build(&config, &device).unwrap();
@@ -1718,7 +1732,7 @@ mod tests {
             ..Default::default()
         }])
         .unwrap();
-        let model = Model::build(&config, &device).unwrap();
+        let model = keyed_model(&config, &device, 27);
         let batch = config
             .validate_batch(TransitionBatchInput::new(
                 BatchShape::new(1, 2, 4, 2),
@@ -1852,7 +1866,7 @@ mod tests {
             ..Default::default()
         }])
         .unwrap();
-        let model = Model::build(&config, &device).unwrap();
+        let model = keyed_model(&config, &device, 23);
         let batch = config
             .validate_batch(TransitionBatchInput::new(
                 BatchShape::new(1, 2, 4, 2),
@@ -1970,7 +1984,7 @@ mod tests {
             ..Default::default()
         }])
         .unwrap();
-        let model = Model::build(&config, &device).unwrap();
+        let model = keyed_model(&config, &device, 61);
         let carry = model
             .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
             .unwrap();

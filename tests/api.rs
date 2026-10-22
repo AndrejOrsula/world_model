@@ -3,7 +3,7 @@
 mod common;
 
 use burn::tensor::{Device, Tensor, TensorData};
-use common::block_on;
+use common::{FlexRngGuard, bits, block_on};
 use world_model::{
     config::{Field, ResolutionEntry},
     data::{
@@ -68,9 +68,16 @@ fn sparse_configuration_resolves_layers_and_checks_dimensions() {
 
 #[test]
 fn model_forecast_carries_revision_and_stales_after_update() {
+    // The unrelated backend draws below advance Flex's global RNG on purpose.
+    let _rng = FlexRngGuard::lock();
     let device = Device::flex();
     let config = ConfigInput::resolve_layers(&[]).unwrap();
-    let mut model = config.build_model(&device).unwrap();
+    let mut model = config
+        .build_model_with_init(
+            &device,
+            world_model::dynamics::Init::Keyed(NoiseKey::new(67)),
+        )
+        .unwrap();
     let carry = model
         .initial_carry(std::num::NonZeroUsize::new(2).unwrap())
         .unwrap();
@@ -161,6 +168,8 @@ fn model_forecast_carries_revision_and_stales_after_update() {
 #[test]
 fn mean_field_observe_is_deterministic_rng_free_and_history_conditioned() {
     const RNG_SEED: u64 = 0x91a7;
+    // Two `Noise::Compat` observations from the same reseed of Flex's global RNG are compared.
+    let _rng = FlexRngGuard::lock();
     let device = Device::flex();
     let mut layer = ConfigInput::default();
     layer.hidden = Field::Set(8);
@@ -212,16 +221,6 @@ fn mean_field_observe_is_deterministic_rng_free_and_history_conditioned() {
         bits(model.reconstruct(&built_in).unwrap()),
         bits(model.reconstruct(&after_history).unwrap())
     );
-}
-
-fn bits<const D: usize>(tensor: Tensor<D>) -> Vec<u32> {
-    tensor
-        .into_data()
-        .try_to_vec::<f32>()
-        .expect("tensor data should convert to f32")
-        .into_iter()
-        .map(f32::to_bits)
-        .collect()
 }
 
 #[test]
@@ -398,7 +397,17 @@ fn fitter_update_invalidates_existing_carries() {
     );
     let batch = ValidatedTransitionBatch::try_from(input).unwrap();
     let recipe = world_model::dynamics::Recipe::default();
-    let mut fitter = Fitter::new(config, recipe, &device).unwrap();
+    let mut fitter = Fitter::new_with_init(
+        config,
+        recipe,
+        &device,
+        world_model::dynamics::Init::Keyed(NoiseKey::new(5)),
+    )
+    .unwrap();
+    let noise = Noise::Keyed {
+        key: NoiseKey::new(5),
+        stream: StreamId::new(0),
+    };
     let carry = fitter
         .model()
         .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
@@ -407,7 +416,7 @@ fn fitter_update_invalidates_existing_carries() {
     assert!(
         fitter
             .model()
-            .observe(&carry, observation.clone(), Noise::Compat)
+            .observe(&carry, observation.clone(), noise)
             .is_ok()
     );
     let outcome = fitter
@@ -424,7 +433,7 @@ fn fitter_update_invalidates_existing_carries() {
     let actions = Tensor::from_data(TensorData::new(vec![1.0, 0.0], [1, 1, 2]), &device);
     let posterior = fitter
         .model()
-        .observe(&carry, observation, Noise::Compat)
+        .observe(&carry, observation, noise)
         .unwrap_err();
     assert!(matches!(
         posterior,
@@ -439,7 +448,7 @@ fn fitter_update_invalidates_existing_carries() {
         .observe(
             &fresh,
             Tensor::from_data(TensorData::new(vec![0.1, 0.2, 0.3, 0.4], [1, 4]), &device),
-            Noise::Compat,
+            noise,
         )
         .unwrap();
     let _ = fitter
@@ -528,7 +537,10 @@ fn initial_carry_rejects_an_unaddressable_state() {
     let device = Device::flex();
     let model = ConfigInput::resolve_layers(&[])
         .unwrap()
-        .build_model(&device)
+        .build_model_with_init(
+            &device,
+            world_model::dynamics::Init::Keyed(NoiseKey::new(3)),
+        )
         .unwrap();
     let batch = std::num::NonZeroUsize::new(usize::MAX).unwrap();
     assert_eq!(
@@ -854,7 +866,11 @@ fn forecast_limits_reject_horizon_before_rollout() {
         .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
         .unwrap();
     let observation = Tensor::zeros([1, config.obs_dim()], &device);
-    let posterior = model.observe(&carry, observation, Noise::Compat).unwrap();
+    let noise = Noise::Keyed {
+        key: NoiseKey::new(101),
+        stream: StreamId::new(0),
+    };
+    let posterior = model.observe(&carry, observation, noise).unwrap();
     let actions = Tensor::zeros([1, 2, config.action_dim()], &device);
     let limits = world_model::dynamics::ForecastLimits::new(1, 1, 1024).unwrap();
     assert!(matches!(
@@ -865,20 +881,158 @@ fn forecast_limits_reject_horizon_before_rollout() {
     ));
 }
 
+/// Lanes, particles and horizon of the exact-limit sampled forecast.
+const LIMIT_LANES: usize = 2;
+const LIMIT_PARTICLES: usize = 3;
+const LIMIT_HORIZON: usize = 4;
+
+/// A keyed sampled forecast of `LIMIT_LANES` lanes, `LIMIT_PARTICLES` particles and
+/// `LIMIT_HORIZON` steps, and the output bytes it needs: both output tensors, `f32` each. The
+/// closure runs it under `ForecastLimits::new(max_steps, LIMIT_PARTICLES, max_output_bytes)`.
+fn limited_sampled_forecast() -> (
+    usize,
+    impl Fn(
+        usize,
+        usize,
+    ) -> Result<world_model::dynamics::SampledForecast, world_model::error::ModelError>,
+) {
+    let device = Device::flex();
+    let mut layer = ConfigInput::default();
+    layer.hidden = Field::Set(8);
+    layer.groups = Field::Set(2);
+    layer.classes = Field::Set(3);
+    layer.feature = Field::Set(8);
+    let config =
+        ConfigInput::resolve_layers(&[layer]).expect("the limit configuration should resolve");
+    let model = config
+        .build_model_with_init(
+            &device,
+            world_model::dynamics::Init::Keyed(NoiseKey::new(151)),
+        )
+        .expect("the limit configuration should build a keyed model");
+    let noise = Noise::Keyed {
+        key: NoiseKey::new(152),
+        stream: StreamId::new(1),
+    };
+    let carry = model
+        .initial_carry(std::num::NonZeroUsize::new(LIMIT_LANES).expect("lanes are nonzero"))
+        .expect("the initial carry should build");
+    let observation = Tensor::from_data(
+        TensorData::new(
+            (0..LIMIT_LANES * config.obs_dim())
+                .map(|index| index as f32 / 10.0)
+                .collect::<Vec<f32>>(),
+            [LIMIT_LANES, config.obs_dim()],
+        ),
+        &device,
+    );
+    let posterior = model
+        .observe(&carry, observation, noise)
+        .expect("a matching observation should be accepted");
+    let actions = Tensor::<3>::from_data(
+        TensorData::new(
+            (0..LIMIT_LANES * LIMIT_HORIZON)
+                .flat_map(|row| {
+                    let mut one_hot = vec![0.0f32; config.action_dim()];
+                    one_hot[row % config.action_dim()] = 1.0;
+                    one_hot
+                })
+                .collect::<Vec<f32>>(),
+            [LIMIT_LANES, LIMIT_HORIZON, config.action_dim()],
+        ),
+        &device,
+    );
+    let output_bytes = LIMIT_LANES
+        * LIMIT_PARTICLES
+        * LIMIT_HORIZON
+        * (config.obs_dim() + config.latent_dim())
+        * size_of::<f32>();
+    let forecast = move |max_steps, max_output_bytes| {
+        model.forecast_sampled_with_limits(
+            &posterior,
+            actions.clone(),
+            std::num::NonZeroUsize::new(LIMIT_PARTICLES).expect("particles are nonzero"),
+            noise,
+            world_model::dynamics::ForecastLimits::new(
+                max_steps,
+                LIMIT_PARTICLES,
+                max_output_bytes,
+            )
+            .expect("nonzero forecast limits should be valid"),
+        )
+    };
+    (output_bytes, forecast)
+}
+
+/// A sampled forecast whose step limit equals its horizon runs, and gives the forecast that
+/// a limit with headroom gives; one step lower is `ModelError::Limit`.
+#[test]
+fn sampled_forecast_admits_exactly_its_step_limit() {
+    let (output_bytes, forecast) = limited_sampled_forecast();
+    let exact = forecast(LIMIT_HORIZON, output_bytes).unwrap();
+    let roomy = forecast(usize::MAX, isize::MAX as usize).unwrap();
+    assert_eq!(exact.future_observations.dims()[2], LIMIT_HORIZON);
+    assert_eq!(
+        bits(exact.future_observations),
+        bits(roomy.future_observations)
+    );
+    assert_eq!(bits(exact.future_latents), bits(roomy.future_latents));
+    assert!(matches!(
+        forecast(LIMIT_HORIZON - 1, output_bytes),
+        Err(world_model::error::ModelError::Limit {
+            what: "forecast steps"
+        })
+    ));
+}
+
+/// A sampled forecast whose output-byte limit equals the bytes of both output tensors runs;
+/// one byte lower is `ModelError::Limit`.
+#[test]
+fn sampled_forecast_admits_exactly_its_output_byte_limit() {
+    let (output_bytes, forecast) = limited_sampled_forecast();
+    let exact = forecast(LIMIT_HORIZON, output_bytes).unwrap();
+    let allocated: usize = [
+        exact.future_observations.dims().as_slice(),
+        exact.future_latents.dims().as_slice(),
+    ]
+    .iter()
+    .map(|dims| dims.iter().product::<usize>() * size_of::<f32>())
+    .sum();
+    assert_eq!(
+        allocated, output_bytes,
+        "the limit counts both output tensors"
+    );
+    assert!(matches!(
+        forecast(LIMIT_HORIZON, output_bytes - 1),
+        Err(world_model::error::ModelError::Limit {
+            what: "forecast output bytes"
+        })
+    ));
+}
+
 #[cfg(feature = "training")]
 #[test]
 fn module_device_moves_are_derived_from_parameters_and_check_autodiff() {
     use burn::module::Module;
     let auto = Device::flex().autodiff();
     let config = ConfigInput::resolve_layers(&[]).unwrap();
-    let model = config.build_model(&auto).unwrap();
+    let model = config
+        .build_model_with_init(&auto, world_model::dynamics::Init::Keyed(NoiseKey::new(11)))
+        .unwrap();
     let auto_carry = model
         .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
         .unwrap();
     assert!(auto_carry.is_autodiff());
     let inference = model.clone().to_device(&Device::flex());
     let observation = Tensor::from_data(TensorData::new(vec![0.1, 0.2, 0.3, 0.4], [1, 4]), &auto);
-    let result = inference.observe(&auto_carry, observation, Noise::Compat);
+    let result = inference.observe(
+        &auto_carry,
+        observation,
+        Noise::Keyed {
+            key: NoiseKey::new(11),
+            stream: StreamId::new(0),
+        },
+    );
     assert!(
         result.is_ok(),
         "the moved module keeps its parameter autodiff context: {result:?}"

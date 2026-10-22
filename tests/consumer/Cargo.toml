@@ -8,4 +8,4 @@ rust-version = "1.95"
 
 [dependencies]
 world_model = { path = "../..", features = ["training"] }
-burn = { version = "=0.22.0", default-features = false, features = ["std"] }
+burn = { version = "=0.22.1", default-features = false, features = ["std"] }

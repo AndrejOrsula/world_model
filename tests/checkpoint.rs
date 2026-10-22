@@ -1,22 +1,24 @@
 #![cfg(all(feature = "checkpoint", feature = "flex"))]
 
+mod common;
+
 use burn::tensor::{Device, Tensor, TensorData};
+use common::bits;
 use world_model::{
     config::Field,
-    dynamics::ConfigInput,
-    dynamics::{Model, Noise, NoiseKey, StreamId},
+    dynamics::{ConfigInput, ResolvedConfig},
+    dynamics::{Init, Model, Noise, NoiseKey, StreamId},
     error::SnapshotError,
-    snapshot::Checkpoint,
+    snapshot::{Checkpoint, SnapshotLimits},
 };
 
-fn bits<const D: usize>(value: Tensor<D>) -> Vec<u32> {
-    value
-        .into_data()
-        .try_to_vec::<f32>()
-        .expect("tensor data should convert to f32")
-        .into_iter()
-        .map(f32::to_bits)
-        .collect()
+/// A model with keyed initialization, which leaves Flex's global RNG alone. Loading a checkpoint
+/// still draws from it (the load builds a compatibility-initialized model first), but no
+/// assertion in this binary depends on those draws.
+fn keyed_model(config: &ResolvedConfig, device: &Device) -> Model {
+    config
+        .build_model_with_init(device, Init::Keyed(NoiseKey::new(13)))
+        .expect("a resolved configuration should build a keyed model")
 }
 
 #[test]
@@ -28,8 +30,7 @@ fn safetensors_checkpoint_roundtrips_weights_revision_and_forecast() {
     layer.classes = Field::Set(3);
     layer.feature = Field::Set(8);
     let config = ConfigInput::resolve_layers(&[layer]).unwrap();
-    device.seed(13);
-    let model = config.build_model(&device).unwrap();
+    let model = keyed_model(&config, &device);
     let checkpoint = model.save_checkpoint().unwrap();
     let saved_carry = model
         .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
@@ -97,11 +98,7 @@ fn safetensors_checkpoint_roundtrips_weights_revision_and_forecast() {
 fn manifest_and_safetensors_are_strictly_validated() {
     let device = Device::flex();
     let config = ConfigInput::resolve_layers(&[]).unwrap();
-    let checkpoint = config
-        .build_model(&device)
-        .unwrap()
-        .save_checkpoint()
-        .unwrap();
+    let checkpoint = keyed_model(&config, &device).save_checkpoint().unwrap();
 
     assert!(matches!(
         Checkpoint::from_parts("{\"format_version\":".into(), checkpoint.weights().to_vec()),
@@ -270,9 +267,34 @@ fn manifest_and_safetensors_are_strictly_validated() {
             &config,
             &device,
             checkpoint.clone(),
-            world_model::snapshot::SnapshotLimits::default()
-                .with_max_weights_bytes(checkpoint.weights().len() - 1),
+            SnapshotLimits::default().with_max_weights_bytes(checkpoint.weights().len() - 1),
         ),
+        Err(SnapshotError::Limit {
+            what: "weights bytes"
+        })
+    ));
+}
+
+/// `Checkpoint::from_parts_with_limits` admits a weight payload of exactly
+/// `max_weights_bytes` bytes and refuses the same payload with the limit one byte lower.
+#[test]
+fn checkpoint_ingress_admits_exactly_its_weight_byte_limit() {
+    let device = Device::flex();
+    let config = ConfigInput::resolve_layers(&[]).unwrap();
+    let checkpoint = keyed_model(&config, &device).save_checkpoint().unwrap();
+    let weights = checkpoint.weights().len();
+    let ingest = |max_weights_bytes| {
+        Checkpoint::from_parts_with_limits(
+            checkpoint.manifest_json().to_owned(),
+            checkpoint.weights().to_vec(),
+            SnapshotLimits::default().with_max_weights_bytes(max_weights_bytes),
+        )
+    };
+    let exact = ingest(weights).unwrap();
+    assert_eq!(exact.manifest_json(), checkpoint.manifest_json());
+    assert_eq!(exact.weights(), checkpoint.weights());
+    assert!(matches!(
+        ingest(weights - 1),
         Err(SnapshotError::Limit {
             what: "weights bytes"
         })
@@ -283,11 +305,7 @@ fn manifest_and_safetensors_are_strictly_validated() {
 fn checkpoint_ingress_rejects_dimensions_at_json_integer_boundary() {
     let device = Device::flex();
     let config = ConfigInput::resolve_layers(&[]).unwrap();
-    let checkpoint = config
-        .build_model(&device)
-        .unwrap()
-        .save_checkpoint()
-        .unwrap();
+    let checkpoint = keyed_model(&config, &device).save_checkpoint().unwrap();
     let manifest: serde_json::Value = serde_json::from_str(checkpoint.manifest_json()).unwrap();
 
     for path in ["observation", "action"] {
@@ -329,11 +347,7 @@ fn checkpoint_ingress_rejects_dimensions_at_json_integer_boundary() {
 fn model_revision_is_hex_and_roundtrips_above_json_exact_integer_range() {
     let device = Device::flex();
     let config = ConfigInput::resolve_layers(&[]).unwrap();
-    let mut checkpoint = config
-        .build_model(&device)
-        .unwrap()
-        .save_checkpoint()
-        .unwrap();
+    let mut checkpoint = keyed_model(&config, &device).save_checkpoint().unwrap();
     let mut manifest: serde_json::Value = serde_json::from_str(checkpoint.manifest_json()).unwrap();
     let revision = format!("{:032x}", (1u128 << 100) + 17);
     manifest["model_revision"] = revision.clone().into();
@@ -353,11 +367,7 @@ fn model_revision_is_hex_and_roundtrips_above_json_exact_integer_range() {
 fn checkpoint_rejects_configuration_mismatch() {
     let device = Device::flex();
     let config = ConfigInput::resolve_layers(&[]).unwrap();
-    let checkpoint = config
-        .build_model(&device)
-        .unwrap()
-        .save_checkpoint()
-        .unwrap();
+    let checkpoint = keyed_model(&config, &device).save_checkpoint().unwrap();
     let mut layer = ConfigInput::default();
     layer.obs_dim = Field::Set(5);
     let other = ConfigInput::resolve_layers(&[layer]).unwrap();
@@ -437,7 +447,13 @@ fn trainer_ingress_rejects_bad_progress_optimizer_payload_and_rng_cursors() {
     let device = Device::flex().autodiff();
     let config = ConfigInput::resolve_layers(&[]).unwrap();
     let recipe = Recipe::default();
-    let fitter = Fitter::new(config.clone(), recipe.clone(), &device).unwrap();
+    let fitter = Fitter::new_with_init(
+        config.clone(),
+        recipe.clone(),
+        &device,
+        Init::Keyed(NoiseKey::new(4)),
+    )
+    .unwrap();
     let rng = RngSnapshot::try_new(
         NoiseKey::new(4),
         vec![StreamCursor::new(
@@ -547,11 +563,7 @@ fn digest(bytes: &[u8]) -> String {
 fn manifest_tensor_inventory_must_match_payload_exactly() {
     let device = Device::flex();
     let config = ConfigInput::resolve_layers(&[]).unwrap();
-    let checkpoint = config
-        .build_model(&device)
-        .unwrap()
-        .save_checkpoint()
-        .unwrap();
+    let checkpoint = keyed_model(&config, &device).save_checkpoint().unwrap();
     let manifest: serde_json::Value = serde_json::from_str(checkpoint.manifest_json()).unwrap();
 
     for mutate in ["remove", "duplicate", "shape", "dtype"] {

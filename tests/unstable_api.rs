@@ -1,6 +1,9 @@
 #![cfg(feature = "flex")]
 
+mod common;
+
 use burn::tensor::{Device, Tensor, TensorData};
+use common::{FlexRngGuard, bits};
 use rand::{Rng, RngExt, SeedableRng, rngs::StdRng};
 use world_model::error::{ConfigError, ModelError};
 use world_model::unstable::{
@@ -41,7 +44,11 @@ fn shared_primitives_are_reachable_through_unstable() {
 
 #[test]
 fn checked_compat_constructors_build_all_primitive_and_mixed_variants() {
+    // The compatibility constructors draw from Flex's global RNG; the seed fixes the parameters
+    // the nonzero-output assertions see.
+    let _rng = FlexRngGuard::lock();
     let device = Device::flex();
+    device.seed(17);
     let mlp = Mlp::try_new_compat(3, 4, 2, &device).unwrap();
     let gru = GruCell::try_new_compat(2, 3, &device).unwrap();
     let conv = ConvEncoder::try_new_compat(1, 4, 4, 2, &device).unwrap();
@@ -92,11 +99,12 @@ fn checked_compat_constructors_build_all_primitive_and_mixed_variants() {
 #[cfg(feature = "training")]
 #[test]
 fn compat_primitive_outputs_keep_attached_input_gradients() {
-    let device = Device::flex().autodiff();
     // Unseeded, Flex draws these parameters from entropy, and about one draw in sixteen leaves all
     // four of the `Mlp`'s hidden `ReLU` units inactive for its input: that input gradient is then
-    // correctly zero, and the test failed. The seed fixes the draws while this binary's tests run
-    // one at a time, as `.cargo/config.toml` and CI run them.
+    // correctly zero, and the test failed. The seed fixes the draws, and the guard keeps every
+    // other test of this binary from drawing between the seed and the last constructor.
+    let _rng = FlexRngGuard::lock();
+    let device = Device::flex().autodiff();
     device.seed(94);
     let mlp = Mlp::try_new_compat(3, 4, 2, &device).unwrap();
     let input =
@@ -213,6 +221,8 @@ fn assert_gradient<const D: usize>(primitive: &str, gradient: Tensor<D>) {
 
 #[test]
 fn unstable_entry_points_return_errors_for_inputs_their_types_allow() {
+    // The successful `Dynamics::new` below draws its parameters from Flex's global RNG.
+    let _rng = FlexRngGuard::lock();
     let device = Device::flex();
 
     let empty = Tensor::<3>::from_data(TensorData::new(Vec::<f32>::new(), [1, 2, 0]), &device);
@@ -380,10 +390,6 @@ fn unstable_entry_points_return_errors_for_inputs_their_types_allow() {
     assert_eq!(rng.next_u64(), untouched.next_u64());
 }
 
-fn bits<const D: usize>(tensor: Tensor<D>) -> Vec<u32> {
-    values(tensor).into_iter().map(f32::to_bits).collect()
-}
-
 /// Deterministic, distinct values in roughly `[-0.9, 0.9]`.
 fn ramp(len: usize, offset: f32) -> Vec<f32> {
     (0..len)
@@ -401,6 +407,10 @@ fn run_sequence_draws_once_per_row_and_group_and_overshoot_draws_nothing() {
     config.feature = 5;
     config.unimix = 0.1;
     config.reward_bins = 5;
+    // `Dynamics::new` draws from Flex's global RNG; the seed fixes the parameters behind the
+    // inequality assertions below.
+    let _rng = FlexRngGuard::lock();
+    device.seed(31);
     let model = Dynamics::new(&config, &device).unwrap();
     let (batch, steps) = (2, 3);
     let observations = Tensor::<3>::from_data(
@@ -497,6 +507,10 @@ fn model_horizon_error_scores_each_horizon_against_its_own_step() {
     config.groups = 2;
     config.classes = 3;
     config.feature = 5;
+    // `Dynamics::new` draws from Flex's global RNG; the seed fixes the parameters behind the
+    // inequality assertions below.
+    let _rng = FlexRngGuard::lock();
+    device.seed(37);
     let model = Dynamics::new(&config, &device).unwrap();
     let (warmup, horizon, steps) = (2, 2, 4);
     let observed = ramp(steps * config.obs_dim, 0.3);
@@ -549,6 +563,8 @@ fn model_horizon_error_scores_each_horizon_against_its_own_step() {
 
 #[test]
 fn mixed_encoder_parts_are_the_declared_branches_in_order() {
+    // The compatibility constructor draws from Flex's global RNG.
+    let _rng = FlexRngGuard::lock();
     let device = Device::flex();
     let mixed = MixedEncoder::try_new_compat(
         &[

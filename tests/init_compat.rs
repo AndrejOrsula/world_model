@@ -1,12 +1,15 @@
 #![cfg(feature = "flex")]
 
+mod common;
+
 use burn::{
     module::{Module, ModuleVisitor, Param},
     tensor::{Device, Tensor},
 };
+use common::FlexRngGuard;
 use world_model::{
     config::Field,
-    dynamics::{ConfigInput, Init, Model},
+    dynamics::{ConfigInput, Init},
 };
 
 struct Values(Vec<Vec<f32>>);
@@ -23,9 +26,9 @@ impl ModuleVisitor for Values {
     }
 }
 
-fn values(model: &Model) -> Vec<Vec<f32>> {
+fn values<M: Module>(module: &M) -> Vec<Vec<f32>> {
     let mut values = Values(Vec::new());
-    model.visit(&mut values);
+    module.visit(&mut values);
     values.0
 }
 
@@ -39,6 +42,8 @@ fn compat_init_is_bit_identical_to_the_existing_build_model_path() {
     layer.feature = Field::Set(8);
     let config = ConfigInput::resolve_layers(&[layer]).unwrap();
 
+    // Both builds draw from Flex's global RNG after the same reseed.
+    let _rng = FlexRngGuard::lock();
     device.seed(0x91);
     let compat = config.build_model_with_init(&device, Init::Compat).unwrap();
     let compat_values = values(&compat);

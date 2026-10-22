@@ -3,6 +3,9 @@ pub mod config;
 pub(crate) mod core;
 pub mod forecast;
 mod identity;
+#[cfg(test)]
+#[cfg(all(feature = "checkpoint", feature = "flex"))]
+mod inference_fixture;
 pub(crate) mod legacy;
 pub mod losses;
 pub mod model;

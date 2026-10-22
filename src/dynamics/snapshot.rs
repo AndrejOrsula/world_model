@@ -1,6 +1,8 @@
 //! model-specific snapshot DTOs, strict codecs, and checkpoint validation.
 
 #[cfg(feature = "checkpoint")]
+use crate::snapshot::ACCEPTED_INFERENCE_PRODUCERS;
+#[cfg(all(feature = "training", feature = "checkpoint"))]
 use crate::snapshot::BURN_VERSION;
 #[cfg(all(feature = "training", feature = "checkpoint"))]
 use crate::snapshot::{RngSnapshot, StreamCursor, TrainerCheckpoint, TrainerStream};
@@ -623,7 +625,7 @@ fn parse_inference_metadata(text: &str) -> Result<InferenceManifestV1, SnapshotE
         || dto.action.dtype != "F32"
         || dto.action.encoding != "real_vector"
         || dto.producer.package_version.is_empty()
-        || dto.producer.burn_version != BURN_VERSION
+        || !ACCEPTED_INFERENCE_PRODUCERS.contains(&dto.producer.burn_version.as_str())
         || dto.producer.backend_device.is_empty()
     {
         return Err(SnapshotError::Manifest {
@@ -1152,11 +1154,27 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(all(test, feature = "checkpoint", feature = "flex"))]
 mod tests {
     use super::{
-        ActionSchemaV1, ActionV1, ArchitectureV1, BURN_VERSION, ConfigV1, FORMAT_VERSION,
-        INFERENCE_FORMAT, InferenceManifestV1, ObservationV1, Producer, digest, semantic_identity,
+        ActionSchemaV1, ActionV1, ArchitectureV1, ConfigV1, FORMAT_VERSION, INFERENCE_FORMAT,
+        InferenceManifestV1, ObservationV1, Producer, digest, semantic_identity,
     };
-    use crate::{dynamics::ConfigInput, error::SnapshotError, snapshot::Checkpoint};
+    use crate::{
+        dynamics::ConfigInput,
+        error::SnapshotError,
+        snapshot::{ACCEPTED_INFERENCE_PRODUCERS, BURN_VERSION, Checkpoint},
+    };
     use burn::tensor::Device;
+
+    /// A default-configuration model with keyed initialization, which leaves Flex's global RNG
+    /// alone.
+    fn keyed_model(device: &Device) -> crate::dynamics::Model {
+        ConfigInput::resolve_layers(&[])
+            .expect("the default configuration should resolve")
+            .build_model_with_init(
+                device,
+                crate::dynamics::Init::Keyed(crate::dynamics::NoiseKey::new(53)),
+            )
+            .expect("the default configuration should build a keyed model")
+    }
 
     /// `SafeTensors` payload parses on this thread while `run` executes.
     fn weight_parses<T>(run: impl FnOnce() -> T) -> (T, usize) {
@@ -1173,10 +1191,7 @@ mod tests {
     #[test]
     fn save_parses_the_weights_once_and_ingestion_still_checks_them() {
         let device = Device::flex();
-        let model = ConfigInput::resolve_layers(&[])
-            .unwrap()
-            .build_model(&device)
-            .unwrap();
+        let model = keyed_model(&device);
         let (checkpoint, parses) = weight_parses(|| model.save_checkpoint().unwrap());
         assert_eq!(parses, 1, "save parses its weight payload once");
         let (parsed, parses) = weight_parses(|| {
@@ -1197,12 +1212,7 @@ mod tests {
     #[test]
     fn from_parts_rejects_each_malformed_variant_of_a_saved_checkpoint() {
         let device = Device::flex();
-        let checkpoint = ConfigInput::resolve_layers(&[])
-            .unwrap()
-            .build_model(&device)
-            .unwrap()
-            .save_checkpoint()
-            .unwrap();
+        let checkpoint = keyed_model(&device).save_checkpoint().unwrap();
         let manifest: serde_json::Value = serde_json::from_str(checkpoint.manifest_json()).unwrap();
         let weights = checkpoint.weights().to_vec();
         let with_digest = |weights: &[u8]| {
@@ -1360,12 +1370,7 @@ mod tests {
     #[test]
     fn scalar_reward_manifest_requires_default_symlog_range_after_identity_recompute() {
         let device = Device::flex();
-        let config = ConfigInput::resolve_layers(&[]).unwrap();
-        let checkpoint = config
-            .build_model(&device)
-            .unwrap()
-            .save_checkpoint()
-            .unwrap();
+        let checkpoint = keyed_model(&device).save_checkpoint().unwrap();
         let mut manifest: serde_json::Value =
             serde_json::from_str(checkpoint.manifest_json()).unwrap();
         let resolved_config = &mut manifest["architecture"]["resolved_config"];
@@ -1452,5 +1457,109 @@ mod tests {
         let error =
             Checkpoint::from_parts(serde_json::to_string(&manifest).unwrap(), weights).unwrap_err();
         assert!(matches!(error, SnapshotError::Manifest { .. }));
+    }
+
+    /// Burn versions that no accepted-producer list may contain: near misses of the current
+    /// version and of the examples in the supported-producer policy, compared as exact strings.
+    fn unlisted_burn_versions() -> Vec<String> {
+        let versions = ["0.21.0", "0.22.0-rc.1", "0.22.00", ""]
+            .map(str::to_owned)
+            .into_iter()
+            .chain([
+                format!("{BURN_VERSION}-rc.1"),
+                format!("{BURN_VERSION}0"),
+                format!("v{BURN_VERSION}"),
+                format!(" {BURN_VERSION}"),
+            ])
+            .collect::<Vec<_>>();
+        for version in &versions {
+            assert!(
+                !ACCEPTED_INFERENCE_PRODUCERS.contains(&version.as_str()),
+                "{version:?} must stay unlisted for these tests"
+            );
+        }
+        versions
+    }
+
+    /// Inference ingestion accepts every listed producer version and no other string.
+    #[test]
+    fn inference_ingestion_accepts_exactly_the_listed_burn_versions() {
+        assert_eq!(
+            ACCEPTED_INFERENCE_PRODUCERS
+                .iter()
+                .filter(|version| **version == BURN_VERSION)
+                .count(),
+            1,
+            "the accepted list names BURN_VERSION once"
+        );
+        let checkpoint = keyed_model(&Device::flex()).save_checkpoint().unwrap();
+        let manifest: serde_json::Value = serde_json::from_str(checkpoint.manifest_json()).unwrap();
+        let with_version = |version: &str| {
+            let mut manifest = manifest.clone();
+            manifest["producer"]["burn_version"] = version.into();
+            Checkpoint::from_parts(
+                serde_json::to_string(&manifest).unwrap(),
+                checkpoint.weights().to_vec(),
+            )
+        };
+        for version in ACCEPTED_INFERENCE_PRODUCERS {
+            let parsed = with_version(version)
+                .unwrap_or_else(|error| panic!("listed {version:?} rejected: {error:?}"));
+            let parsed: serde_json::Value = serde_json::from_str(parsed.manifest_json()).unwrap();
+            assert_eq!(parsed["producer"]["burn_version"], *version);
+        }
+        for version in unlisted_burn_versions() {
+            let error = with_version(&version).expect_err(&version);
+            assert_eq!(
+                format!("{error:?}"),
+                "Manifest { reason: \"invalid inference metadata or enum value\" }",
+                "{version:?}"
+            );
+        }
+    }
+
+    /// Trainer ingestion stays exact, because `burnpack` has no cross-version guarantee: it
+    /// accepts `BURN_VERSION` and refuses every other version, inference-only list entries
+    /// included.
+    #[cfg(feature = "training")]
+    #[test]
+    fn trainer_ingestion_accepts_only_the_exact_burn_version() {
+        // The manifest parser checks the optimizer bytes' length and digest, not their codec.
+        let optimizer = b"optimizer record".to_vec();
+        let manifest = super::encode_trainer_manifest(
+            "inference manifest",
+            1,
+            &crate::dynamics::Recipe::default(),
+            &optimizer,
+            &[],
+            0,
+            None,
+        )
+        .unwrap();
+        let manifest: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+        assert_eq!(manifest["optimizer"]["burn_version"], BURN_VERSION);
+        let with_version = |version: &str| {
+            let mut manifest = manifest.clone();
+            manifest["optimizer"]["burn_version"] = version.into();
+            crate::snapshot::TrainerCheckpoint::from_parts(
+                serde_json::to_string(&manifest).unwrap(),
+                optimizer.clone(),
+                crate::snapshot::SnapshotLimits::default(),
+            )
+        };
+        with_version(BURN_VERSION).unwrap();
+        let rejected = ACCEPTED_INFERENCE_PRODUCERS
+            .iter()
+            .filter(|version| **version != BURN_VERSION)
+            .map(|version| (*version).to_owned())
+            .chain(unlisted_burn_versions());
+        for version in rejected {
+            let error = with_version(&version).expect_err(&version);
+            assert_eq!(
+                format!("{error:?}"),
+                "Manifest { reason: \"unsupported optimizer codec or Burn version\" }",
+                "{version:?}"
+            );
+        }
     }
 }

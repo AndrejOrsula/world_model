@@ -24,7 +24,7 @@ use world_model::{
     config::Field,
     dynamics::{ConfigInput, Init, Model, NoiseKey, ResolvedConfig},
     error::SnapshotError,
-    snapshot::Checkpoint,
+    snapshot::{ACCEPTED_INFERENCE_PRODUCERS, Checkpoint},
 };
 #[cfg(all(feature = "flex", feature = "training", feature = "checkpoint"))]
 use world_model::{
@@ -1119,8 +1119,9 @@ fn mutate_json(kind: &str, rng: &mut SplitMix64, text: &str) -> String {
 }
 
 /// The first manifest field whose change `parse_inference_manifest` must reject, if any: fixed
-/// metadata, the weights digest and tensor inventory (the weights are unchanged), and the
-/// semantic identity and dimensions while the resolved configuration is unchanged.
+/// metadata, the weights digest and tensor inventory (the weights are unchanged), a producer
+/// version outside `ACCEPTED_INFERENCE_PRODUCERS`, and the semantic identity and dimensions while
+/// the resolved configuration is unchanged.
 #[cfg(all(feature = "checkpoint", feature = "flex"))]
 fn inference_pinned_change(original: &Value, text: &str) -> Option<&'static str> {
     let Ok(mutated) = serde_json::from_str::<Value>(text) else {
@@ -1138,16 +1139,24 @@ fn inference_pinned_change(original: &Value, text: &str) -> Option<&'static str>
         "/observation/preprocessing",
         "/action/dtype",
         "/action/encoding",
-        "/producer/burn_version",
     ];
     let dependent = [
         "/architecture/semantic_identity",
         "/observation/dim",
         "/action/dim",
     ];
+    let producer = "/producer/burn_version";
+    let unaccepted_producer = || {
+        let accepted = mutated
+            .pointer(producer)
+            .and_then(Value::as_str)
+            .is_some_and(|version| ACCEPTED_INFERENCE_PRODUCERS.contains(&version));
+        (changed(producer) && !accepted).then_some(producer)
+    };
     fixed
         .into_iter()
         .find(|pointer| changed(pointer))
+        .or_else(unaccepted_producer)
         .or_else(|| {
             if changed("/architecture/resolved_config") {
                 None

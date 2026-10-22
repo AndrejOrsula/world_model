@@ -337,6 +337,8 @@ fn report(device: &Device) -> String {
 
 #[test]
 fn inference_paths_match_the_recorded_oracle() {
+    // The compatibility rows reseed Flex's global RNG and digest the draws that follow.
+    let _rng = crate::internal::test_rng::FlexRngGuard::lock();
     let report = report(&Device::flex());
     println!("{report}");
     crate::internal::golden::assert_report(

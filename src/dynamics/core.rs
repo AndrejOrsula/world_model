@@ -923,7 +923,13 @@ mod reconstruction_tests {
             feature: 4,
             ..Default::default()
         };
-        let model = Dynamics::new(&config, &device).unwrap();
+        let model = Dynamics::new_keyed(
+            &config,
+            &device,
+            super::super::noise::NoiseKey::new(0x0d),
+            super::super::noise::StreamId::new(0),
+        )
+        .unwrap();
         let observations = Tensor::<3>::zeros([1, 2, config.obs_dim], &device);
         let actions = Tensor::<3>::zeros([1, 2, config.n_actions], &device);
         let mask = Tensor::<2>::zeros([1, 2], &device);

@@ -374,12 +374,25 @@ mod tests {
             .collect()
     }
 
+    /// A model with keyed initialization, which leaves Flex's global RNG alone.
+    fn keyed_model(
+        config: &crate::dynamics::config::ResolvedConfig,
+        device: &Device,
+        key: u64,
+    ) -> Model {
+        config
+            .build_model_with_init(
+                device,
+                crate::dynamics::model::Init::Keyed(super::super::noise::NoiseKey::new(key)),
+            )
+            .expect("a resolved configuration should build a keyed model")
+    }
+
     #[test]
     fn mean_field_forecast_matches_reference_scorer_bit_exactly() {
         let device = Device::flex();
         let config = ConfigInput::resolve_layers(&[]).unwrap();
-        device.seed(0xfeed_0123);
-        let model = Model::build(&config, &device).unwrap();
+        let model = keyed_model(&config, &device, 0xfeed_0123);
         let obs = Tensor::from_data(TensorData::new(vec![0.1, -0.2, 0.3, 0.4], [1, 4]), &device);
         let posterior = model
             .observe(
@@ -460,8 +473,7 @@ mod tests {
             ..Default::default()
         }])
         .unwrap();
-        device.seed(0x25);
-        let model = Model::build(&config, &device).unwrap();
+        let model = keyed_model(&config, &device, 0x25);
         let noise = Noise::Keyed {
             key: super::super::noise::NoiseKey::new(77),
             stream: super::super::noise::StreamId::new(3),
@@ -553,7 +565,7 @@ mod tests {
     fn zero_horizon_has_explicit_shape_error_for_both_forecasts() {
         let device = Device::flex();
         let config = ConfigInput::resolve_layers(&[]).unwrap();
-        let model = Model::build(&config, &device).unwrap();
+        let model = keyed_model(&config, &device, 0x0e);
         let carry = model
             .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
             .unwrap();
@@ -561,7 +573,10 @@ mod tests {
             .observe(
                 &carry,
                 Tensor::from_data(TensorData::new(vec![0.0; 4], [1, 4]), &device),
-                Noise::Compat,
+                Noise::Keyed {
+                    key: super::super::noise::NoiseKey::new(0x0e),
+                    stream: super::super::noise::StreamId::new(1),
+                },
             )
             .unwrap();
         let actions = Tensor::from_data(TensorData::new(Vec::<f32>::new(), [3, 0, 5]), &device);

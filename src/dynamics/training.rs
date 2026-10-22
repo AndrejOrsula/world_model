@@ -314,7 +314,9 @@ impl Fitter {
 
     /// [`Fitter::step`] over a batch uploaded once by [`Model::prepare_transitions`] on
     /// [`Fitter::model`], so a minibatch reused across epochs is not copied to the device again.
-    /// With equal keyed noise this makes the same update as [`Fitter::step`], bit for bit.
+    /// With the same `Noise::Keyed` value this makes the same update as [`Fitter::step`], bit for
+    /// bit. `Noise::Compat` draws from the backend's global random stream on every call, so two
+    /// calls need not match.
     /// Checks the weighted total synchronously with [`Self::step_checked`]'s error contract.
     pub fn step_prepared(
         &mut self,
@@ -646,7 +648,9 @@ mod optimizer_record_tests {
     fn optimizer_restore_rejects_bad_ids_and_inactive_head_paths() {
         let device = Device::flex();
         let config = crate::dynamics::config::ConfigInput::resolve_layers(&[]).unwrap();
-        let model = config.build_model(&device).unwrap();
+        let model = config
+            .build_model_with_init(&device, Init::Keyed(NoiseKey::new(0x0a)))
+            .unwrap();
         let active_path = first_parameter_path(&model, &Recipe::default()).unwrap();
 
         let bad_id = burn_pack::Writer::new(Vec::new())
@@ -682,6 +686,9 @@ mod optimizer_record_tests {
 
     #[test]
     fn restoring_optimizer_moments_diverges_from_fresh_optimizer_control() {
+        // `Fitter::restore` builds its model with compatibility initializers before loading the
+        // weights, so it draws from Flex's global RNG.
+        let _rng = crate::internal::test_rng::FlexRngGuard::lock();
         let device = Device::flex().autodiff();
         let config = crate::dynamics::config::ConfigInput::resolve_layers(&[
             crate::dynamics::config::ConfigInput {
