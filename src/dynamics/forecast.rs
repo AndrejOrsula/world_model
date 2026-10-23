@@ -91,7 +91,7 @@ pub(super) fn forecast_mean_field(
         .slice([0..batch, 0..1, 0..action_dim])
         .squeeze_dim::<2>(1);
     let mut h = model.inner().gru.step(
-        Tensor::cat(vec![from.z.clone(), first_action], 1),
+        super::core::append_action(from.z.clone(), first_action),
         from.h.clone(),
     );
     let mut observations = Vec::with_capacity(horizon);
@@ -117,7 +117,10 @@ pub(super) fn forecast_mean_field(
                 .clone()
                 .slice([0..batch, t + 1..t + 2, 0..action_dim])
                 .squeeze_dim::<2>(1);
-            h = model.inner().gru.step(Tensor::cat(vec![z, action], 1), h);
+            h = model
+                .inner()
+                .gru
+                .step(super::core::append_action(z, action), h);
         }
     }
     Ok(Forecast {
@@ -187,12 +190,9 @@ pub(super) fn forecast_sampled(
             .squeeze_dim::<2>(1)
     };
     let mut h = model.inner().gru.step(
-        Tensor::cat(
-            vec![
-                Tensor::cat(vec![from.z.clone(); particle_count], 0),
-                action(0),
-            ],
-            1,
+        super::core::append_action(
+            Tensor::cat(vec![from.z.clone(); particle_count], 0),
+            action(0),
         ),
         Tensor::cat(vec![from.h.clone(); particle_count], 0),
     );
@@ -223,7 +223,7 @@ pub(super) fn forecast_sampled(
             h = model
                 .inner()
                 .gru
-                .step(Tensor::cat(vec![z, action(t + 1)], 1), h);
+                .step(super::core::append_action(z, action(t + 1)), h);
         }
     }
     let lane_major = |steps: Vec<Tensor<3>>, width: usize| {

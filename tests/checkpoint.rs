@@ -21,6 +21,101 @@ fn keyed_model(config: &ResolvedConfig, device: &Device) -> Model {
         .expect("a resolved configuration should build a keyed model")
 }
 
+fn action_free_config() -> ResolvedConfig {
+    let mut layer = ConfigInput::default();
+    layer.hidden = Field::Set(8);
+    layer.groups = Field::Set(2);
+    layer.classes = Field::Set(3);
+    layer.feature = Field::Set(8);
+    layer.obs_dim = Field::Set(4);
+    layer.n_actions = Field::Set(0);
+    ConfigInput::resolve_layers(&[layer]).expect("action-free config should resolve")
+}
+
+#[test]
+fn action_free_checkpoint_roundtrips_exactly_and_forecasts_zero_width_actions() {
+    let device = Device::flex();
+    let config = action_free_config();
+    assert_eq!(config.action_dim(), 0);
+    let model = keyed_model(&config, &device);
+    let checkpoint = model.save_checkpoint().unwrap();
+    let restored = Model::load_checkpoint_trusted(&config, &device, checkpoint.clone()).unwrap();
+    let resaved = restored.save_checkpoint().unwrap();
+    assert_eq!(checkpoint.weights(), resaved.weights());
+    assert_eq!(checkpoint.manifest_json(), resaved.manifest_json());
+    assert_eq!(model.revision(), restored.revision());
+    let mut controlled = ConfigInput::default();
+    controlled.hidden = Field::Set(8);
+    controlled.groups = Field::Set(2);
+    controlled.classes = Field::Set(3);
+    controlled.feature = Field::Set(8);
+    controlled.obs_dim = Field::Set(4);
+    controlled.n_actions = Field::Set(1);
+    let controlled = ConfigInput::resolve_layers(&[controlled]).unwrap();
+    assert!(Model::load_checkpoint_trusted(&controlled, &device, checkpoint.clone()).is_err());
+    let controlled_checkpoint = keyed_model(&controlled, &device).save_checkpoint().unwrap();
+    assert!(Model::load_checkpoint_trusted(&config, &device, controlled_checkpoint).is_err());
+
+    let observation =
+        Tensor::from_data(TensorData::new(vec![0.1, -0.2, 0.3, 0.4], [1, 4]), &device);
+    let noise = Noise::Keyed {
+        key: NoiseKey::new(0xacf1),
+        stream: StreamId::new(4),
+    };
+    let carry = model
+        .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+        .unwrap();
+    let posterior = model.observe(&carry, observation.clone(), noise).unwrap();
+    let restored_posterior = restored
+        .observe(
+            &restored
+                .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+                .unwrap(),
+            observation,
+            noise,
+        )
+        .unwrap();
+    let actions = Tensor::from_data(TensorData::new(Vec::<f32>::new(), [1, 3, 0]), &device);
+    let mean = model
+        .forecast_mean_field(&posterior, actions.clone())
+        .unwrap();
+    let restored_mean = restored
+        .forecast_mean_field(&restored_posterior, actions.clone())
+        .unwrap();
+    assert_eq!(
+        bits(mean.future_observations),
+        bits(restored_mean.future_observations)
+    );
+    assert_eq!(
+        bits(mean.future_latents),
+        bits(restored_mean.future_latents)
+    );
+    let sampled = model
+        .forecast_sampled(
+            &posterior,
+            actions.clone(),
+            std::num::NonZeroUsize::new(2).unwrap(),
+            noise,
+        )
+        .unwrap();
+    let restored_sampled = restored
+        .forecast_sampled(
+            &restored_posterior,
+            actions,
+            std::num::NonZeroUsize::new(2).unwrap(),
+            noise,
+        )
+        .unwrap();
+    assert_eq!(
+        bits(sampled.future_observations),
+        bits(restored_sampled.future_observations)
+    );
+    assert_eq!(
+        bits(sampled.future_latents),
+        bits(restored_sampled.future_latents)
+    );
+}
+
 #[test]
 fn safetensors_checkpoint_roundtrips_weights_revision_and_forecast() {
     let device = Device::flex();

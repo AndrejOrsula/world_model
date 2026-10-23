@@ -335,11 +335,21 @@ impl Dynamics {
         state: Tensor<2>,
         action: Tensor<2>,
     ) -> (Tensor<2>, Tensor<2>) {
-        let state_action = Tensor::cat(vec![state, action], 1);
+        let state_action = append_action(state, action);
         (
             self.reward.forward(state_action.clone()),
             self.continue_head.forward(state_action),
         )
+    }
+}
+
+/// Append action columns to a state vector. Action-free models use an empty action tensor to
+/// preserve the public shape contract; omitting those columns avoids empty-width tensor kernels.
+pub(crate) fn append_action(state: Tensor<2>, action: Tensor<2>) -> Tensor<2> {
+    if action.dims()[1] == 0 {
+        state
+    } else {
+        Tensor::cat(vec![state, action], 1)
     }
 }
 
@@ -645,7 +655,7 @@ fn teacher_pass(
         // Advance to `h_{t+1} = GRU(z_t, a_t; h_t)` for the NEXT step's posterior. Skipped on the
         // final step, which has no reader — the pass applies the GRU exactly `steps - 1` times.
         if t + 1 < steps {
-            let gru_in = Tensor::cat(vec![z, action_t], 1);
+            let gru_in = append_action(z, action_t);
             h = match policy {
                 StepPolicy::LossWeight { .. } => model.gru.step(gru_in, h),
                 // An invalid row keeps `h_t`.

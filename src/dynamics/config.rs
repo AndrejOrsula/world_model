@@ -113,7 +113,6 @@ impl RequestedConfig {
             ("classes", c.classes),
             ("feature", c.feature),
             ("obs_dim", c.obs_dim),
-            ("n_actions", c.n_actions),
         ] {
             if value == 0 {
                 return Err(ConfigError::Invalid {

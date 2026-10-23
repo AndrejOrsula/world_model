@@ -7,8 +7,8 @@ use common::block_on;
 use world_model::{
     config::Field,
     data::{
-        ActionSchema, BatchShape, PackedTargetBlock, TransitionDataInput, TransitionMetadata,
-        ValidatedTransitionBatch,
+        ActionSchema, BatchShape, PackedTargetBlock, TransitionBatchInput, TransitionDataInput,
+        TransitionMetadata, ValidatedTransitionBatch,
     },
     dynamics::{ConfigInput, Fitter, Init, Noise, NoiseKey, Objective, Recipe, StreamId},
     error::{FitError, ModelError},
@@ -106,6 +106,126 @@ fn keyed_fitter(
         Init::Keyed(NoiseKey::new(key)),
     )
     .expect("a resolved configuration should build a keyed fitter")
+}
+
+fn action_free_config() -> world_model::dynamics::ResolvedConfig {
+    let mut layer = ConfigInput::default();
+    layer.hidden = Field::Set(8);
+    layer.groups = Field::Set(2);
+    layer.classes = Field::Set(3);
+    layer.feature = Field::Set(8);
+    layer.obs_dim = Field::Set(4);
+    layer.n_actions = Field::Set(0);
+    ConfigInput::resolve_layers(&[layer]).expect("action-free config should resolve")
+}
+
+fn action_free_batch() -> ValidatedTransitionBatch {
+    ValidatedTransitionBatch::try_from(TransitionDataInput::new(
+        BatchShape::new(1, 4, 4, 0),
+        vec![
+            0.1, 0.2, 0.3, 0.4, 0.2, 0.3, 0.4, 0.5, 0.3, 0.4, 0.5, 0.6, 0.4, 0.5, 0.6, 0.7,
+        ],
+        vec![],
+        vec![true, true, true, true],
+        Some(ActionSchema::Continuous {
+            lower_bounds: vec![],
+            upper_bounds: vec![],
+            units: vec![],
+            preprocessing: "identity".into(),
+        }),
+        None,
+        None,
+        None,
+        None,
+        TransitionMetadata::default(),
+    ))
+    .expect("action-free transition batch should validate")
+}
+
+#[test]
+fn action_free_losses_are_finite_and_fitter_updates_all_parameters() {
+    // The test compares checkpoint tensor payloads after an optimizer step below; loss and
+    // update both use the same zero-width action batch.
+    let device = Device::flex().autodiff();
+    let config = action_free_config();
+    assert_eq!(config.action_dim(), 0);
+    let data = action_free_batch();
+    let objective = Objective::new(0.0, 0.8, 0.2).unwrap();
+    let recipe = Recipe::new(objective);
+    let mut fitter = Fitter::new_with_init(
+        config.clone(),
+        recipe,
+        &device,
+        Init::Keyed(NoiseKey::new(0xacf0)),
+    )
+    .unwrap();
+    let legacy_batch = config
+        .validate_batch(TransitionBatchInput::new(
+            BatchShape::new(1, 4, 4, 0),
+            data.observations().to_vec(),
+            data.actions().to_vec(),
+            vec![0.0; 4],
+            vec![1.0; 4],
+            vec![1.0; 4],
+        ))
+        .unwrap();
+    let loss_model = config
+        .build_model_with_init(&device, Init::Keyed(NoiseKey::new(0xacf3)))
+        .unwrap();
+    let legacy_losses = loss_model
+        .losses(&legacy_batch, &objective, noise(0))
+        .expect("action-free model losses should evaluate");
+    assert!(
+        legacy_losses
+            .reconstruction
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap()[0]
+            .is_finite()
+    );
+    assert!(legacy_losses.kl.into_data().try_to_vec::<f32>().unwrap()[0].is_finite());
+    let losses = fitter
+        .model()
+        .losses_transitions(&data, &objective, noise(0))
+        .expect("action-free losses should evaluate");
+    assert!(
+        losses
+            .reconstruction
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap()[0]
+            .is_finite()
+    );
+    assert!(losses.kl.into_data().try_to_vec::<f32>().unwrap()[0].is_finite());
+
+    #[cfg(feature = "checkpoint")]
+    let before = fitter.model().save_checkpoint().unwrap();
+    drop(
+        fitter
+            .step(&data, noise(0))
+            .expect("action-free fit step should succeed"),
+    );
+    assert_eq!(fitter.fit_steps(), 1);
+    #[cfg(feature = "checkpoint")]
+    {
+        let after = fitter.model().save_checkpoint().unwrap();
+        let before_tensors = safetensors::SafeTensors::deserialize(before.weights()).unwrap();
+        let after_tensors = safetensors::SafeTensors::deserialize(after.weights()).unwrap();
+        let unchanged = before_tensors
+            .names()
+            .into_iter()
+            .filter(|name| {
+                before_tensors.tensor(name).unwrap().data()
+                    == after_tensors.tensor(name).unwrap().data()
+            })
+            .filter(|name| !name.starts_with("reward.") && !name.starts_with("continue_head."))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            unchanged,
+            Vec::<&str>::new(),
+            "unchanged parameter tensors: {unchanged:?}"
+        );
+    }
 }
 
 #[test]
@@ -421,6 +541,55 @@ fn trainer_checkpoint_restores_optimizer_recipe_and_keyed_next_step() {
     let (full_weights, _) = uninterrupted.save_trainer(None).unwrap();
     let (resumed_weights, _) = resumed.save_trainer(None).unwrap();
     assert_eq!(full_weights.weights(), resumed_weights.weights());
+}
+
+#[cfg(feature = "checkpoint")]
+#[test]
+fn action_free_trainer_checkpoint_restores_next_step_exactly() {
+    use world_model::snapshot::SnapshotLimits;
+
+    let device = Device::flex().autodiff();
+    let config = action_free_config();
+    let data = action_free_batch();
+    let recipe = Recipe::default();
+    let mut uninterrupted = Fitter::new_with_init(
+        config.clone(),
+        recipe.clone(),
+        &device,
+        Init::Keyed(NoiseKey::new(0xacf2)),
+    )
+    .unwrap();
+    let mut split = Fitter::new_with_init(
+        config.clone(),
+        recipe.clone(),
+        &device,
+        Init::Keyed(NoiseKey::new(0xacf2)),
+    )
+    .unwrap();
+    drop(uninterrupted.step(&data, noise(0)).unwrap());
+    drop(split.step(&data, noise(0)).unwrap());
+    let (inference, trainer) = split.save_trainer(None).unwrap();
+    let (mut resumed, restored_rng) = Fitter::restore(
+        config,
+        recipe,
+        &device,
+        inference.clone(),
+        trainer.clone(),
+        SnapshotLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(resumed.fit_steps(), 1);
+    assert_eq!(restored_rng, None);
+    let full = uninterrupted.step(&data, noise(1)).unwrap();
+    let next = resumed.step(&data, noise(1)).unwrap();
+    assert_eq!(
+        tensor_bits(full.losses.reconstruction),
+        tensor_bits(next.losses.reconstruction)
+    );
+    assert_eq!(tensor_bits(full.losses.kl), tensor_bits(next.losses.kl));
+    let (full_inference, _) = uninterrupted.save_trainer(None).unwrap();
+    let (resumed_inference, _) = resumed.save_trainer(None).unwrap();
+    assert_eq!(full_inference.weights(), resumed_inference.weights());
 }
 
 #[cfg(feature = "checkpoint")]

@@ -263,12 +263,42 @@ async fn browser_flex_qualifies_actual_models_and_ingress() {
 }
 
 #[cfg(feature = "browser-webgpu")]
+#[wasm_bindgen::prelude::wasm_bindgen(
+    inline_js = "export function delay(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }"
+)]
+extern "C" {
+    fn delay(ms: u32) -> js_sys::Promise;
+}
+
+/// Bound on adapter requests. Headless Chrome may return null while its GPU process
+/// initializes Vulkan. Burn requests once; the test retries up to 20 times at 250 ms intervals.
+#[cfg(feature = "browser-webgpu")]
+const ADAPTER_ATTEMPTS: u32 = 20;
+#[cfg(feature = "browser-webgpu")]
+const ADAPTER_RETRY_MS: u32 = 250;
+
+#[cfg(feature = "browser-webgpu")]
 #[wasm_bindgen_test]
 async fn browser_webgpu_qualifies_actual_models_and_ingress() {
-    let (device, setup) = Device::wgpu_options()
-        .init_with_setup_async()
-        .await
-        .expect("initialize browser-selected WebGPU adapter");
+    let mut attempt = 1;
+    let (device, setup) = loop {
+        match Device::wgpu_options().init_with_setup_async().await {
+            Ok(initialized) => break initialized,
+            Err(error) if attempt < ADAPTER_ATTEMPTS => {
+                wasm_bindgen_test::console_log!(
+                    "WebGPU adapter attempt {attempt} failed: {error:?}"
+                );
+                attempt += 1;
+                wasm_bindgen_futures::JsFuture::from(delay(ADAPTER_RETRY_MS))
+                    .await
+                    .expect("timer promise resolves");
+            }
+            Err(error) => panic!(
+                "initialize browser-selected WebGPU adapter after {ADAPTER_ATTEMPTS} attempts: {error:?}"
+            ),
+        }
+    };
+    wasm_bindgen_test::console_log!("WebGPU adapter acquired on attempt {attempt}");
     let info = setup.adapter.get_info();
     let identity = format!(
         "name={:?},vendor={:#06x},device={:#06x},type={:?},backend={:?}",

@@ -396,12 +396,11 @@ fn configured_device_limit_rejects_before_async_readback() {
 
 #[test]
 fn zero_dimensions_name_the_first_offending_dimension() {
-    // Batch, steps, observation width, action width, in that order; the first zero is reported.
+    // Batch, steps, and observation width are required; action width may be zero.
     let cases = [
         ((0, 3, 2, 1), "batch"),
         ((1, 0, 2, 1), "steps"),
         ((1, 3, 0, 1), "obs_dim"),
-        ((1, 3, 2, 0), "action_dim"),
         ((1, 0, 0, 0), "steps"),
     ];
     for ((batch, steps, obs_dim, action_dim), field) in cases {
@@ -440,7 +439,6 @@ fn device_zero_dimensions_name_the_first_offending_dimension() {
         ((0, 2, 2, 1), "batch"),
         ((1, 0, 2, 1), "steps"),
         ((1, 2, 0, 1), "obs_dim"),
-        ((1, 2, 2, 0), "action_dim"),
     ];
     for ((batch, steps, obs_dim, action_dim), field) in cases {
         let input = DeviceTransitionDataInput::new(

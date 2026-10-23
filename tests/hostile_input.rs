@@ -233,7 +233,10 @@ fn assert_legacy_invariants(batch: &ValidatedBatch, case: &str) {
         batch.obs_dim(),
         batch.action_dim(),
     ];
-    assert!(dims.iter().all(|dim| *dim > 0), "{case}: accepted {dims:?}");
+    assert!(
+        dims[..3].iter().all(|dim| *dim > 0),
+        "{case}: accepted {dims:?}"
+    );
     let lengths = legacy_lengths(dims).unwrap_or_else(|| panic!("{case}: accepted {dims:?}"));
     let columns = [
         batch.observations(),

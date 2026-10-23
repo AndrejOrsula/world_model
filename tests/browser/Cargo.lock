@@ -7014,8 +7014,10 @@ version = "0.1.0"
 dependencies = [
  "burn",
  "getrandom 0.4.3",
+ "js-sys",
  "serde_json",
  "wasm-bindgen",
+ "wasm-bindgen-futures",
  "wasm-bindgen-test",
  "world_model",
 ]

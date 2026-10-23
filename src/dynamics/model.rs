@@ -446,7 +446,7 @@ impl Model {
         })?;
         let device = self.device();
         let h = self.inner.gru.step(
-            Tensor::cat(vec![posterior.z.clone(), actions], 1),
+            super::core::append_action(posterior.z.clone(), actions),
             posterior.h.clone(),
         );
         Ok(Carry::new(
@@ -865,7 +865,10 @@ impl Model {
     ) -> Result<(), ModelError> {
         self.check_input_context(input)?;
         let actual = input.dims();
-        if actual.contains(&0) {
+        let empty_action_width = field.ends_with("actions")
+            && expected.last() == Some(&0)
+            && actual.as_slice() == expected;
+        if actual.contains(&0) && !empty_action_width {
             return Err(ModelError::InvalidInput(
                 "tensor dimensions must be nonzero",
             ));
@@ -986,6 +989,9 @@ fn check_f32_device(device: &Device) -> Result<(), crate::error::ConfigError> {
 }
 
 fn zero_invalid_rows(values: &[f32], valid: &[bool], width: usize) -> Vec<f32> {
+    if width == 0 {
+        return Vec::new();
+    }
     let mut output = Vec::with_capacity(values.len());
     for (row, is_valid) in values.chunks_exact(width).zip(valid) {
         if *is_valid {

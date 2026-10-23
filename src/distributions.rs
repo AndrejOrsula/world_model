@@ -146,17 +146,21 @@ pub(crate) fn sample_categorical(probs: Tensor<3>, draws: Tensor<1>) -> Tensor<3
     let class_indices = Tensor::<1, burn::tensor::Int>::arange(0..classes as i64, &probs.device())
         .reshape([1, 1, classes]);
     // A row with no positive mass (invalid input) keeps the previous last-class fallback.
-    let last_positive = (probs.greater_elem(0.0).int() * (class_indices + 1)).max_dim(2) - 1;
+    let last_positive =
+        (probs.greater_elem(0.0).int() * (class_indices.clone() + 1)).max_dim(2) - 1;
     let last_positive = last_positive
         .clone()
         .mask_fill(last_positive.equal_elem(-1), (classes - 1) as i32);
-    indices
+    let selected = indices
         .clone()
-        .mask_where(indices.equal_elem(classes as i32), last_positive)
-        .reshape([batch * groups])
-        .one_hot::<2>(classes)
+        .mask_where(indices.equal_elem(classes as i32), last_positive);
+    // Burn's `one_hot` validates its indices through a synchronous readback, which browser
+    // WebGPU cannot perform; comparing with the class indices on the device yields the same
+    // exact 0.0 and 1.0 values.
+    selected
+        .expand([batch, groups, classes])
+        .equal(class_indices.expand([batch, groups, classes]))
         .float()
-        .reshape([batch, groups, classes])
 }
 
 /// KL(post‖prior) summed over groups (one budget for the latent) with KL
