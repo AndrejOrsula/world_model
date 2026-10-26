@@ -1,0 +1,165 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import { createClient } from "../site/client.js";
+import {
+  LatestForecastQueue,
+  isCurrentReply,
+  validateForecastRequest,
+  validateForecastResult,
+  validateTeachSteps,
+} from "../site/protocol.js";
+
+const request = () => ({ schema: 1, seed: 2, start: [0, 0, 0, 0], horizon: 2, thrust: [0.5, -0.5], drag: 0.9 });
+const result = () => ({
+  schema: 1, backend: "flex", trained: true, updates: 4, seed: 2, horizon: 2,
+  history: [[0, 0, 0, 0]], initial: [0, 0, 0, 0], model: { family: "dynamics", trained: true, updates: 4 },
+  branches: ["coast", "thrust", "brake"].map((id) => ({
+    id, actions: [[0, 0], [0, 0]], predicted: [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]],
+    truth: [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]], error: [0, 0], rmse: 0, persistenceRmse: 0,
+  })),
+});
+
+class FakeWorker {
+  listeners = new Map();
+  sent = [];
+  terminated = false;
+  addEventListener(type, callback) { this.listeners.set(type, callback); }
+  postMessage(message) { this.sent.push(message); }
+  terminate() { this.terminated = true; }
+  emit(data) { this.listeners.get("message")?.({ data }); }
+  emitReady() { this.emit({ schema: 1, type: "status", state: "ready", trained: true, updates: 4 }); }
+}
+
+function fakeClient(options = {}) {
+  const fake = new FakeWorker();
+  const client = createClient({ workerFactory: () => fake, ...options });
+  fake.emitReady();
+  return { client, fake };
+}
+
+test("validates finite bounded forecast and teaching inputs", () => {
+  assert.equal(validateForecastRequest(request()).horizon, 2);
+  for (const mutate of [
+    (value) => { value.seed = -1; },
+    (value) => { value.seed = 2 ** 32; },
+    (value) => { value.start[0] = Number.NaN; },
+    (value) => { value.start[0] = 11; },
+    (value) => { delete value.start[0]; },
+    (value) => { value.horizon = 25; },
+    (value) => { value.thrust[1] = Infinity; },
+    (value) => { delete value.thrust[0]; },
+    (value) => { value.drag = 0.7; },
+    (value) => { value.extra = "unexpected"; },
+  ]) {
+    const invalid = request();
+    mutate(invalid);
+    assert.throws(() => validateForecastRequest(invalid));
+  }
+  assert.equal(validateTeachSteps(1), 1);
+  assert.throws(() => validateTeachSteps(201));
+});
+
+test("rejects malformed and non-finite model output", () => {
+  assert.equal(validateForecastResult(result()).branches.length, 3);
+  const bad = result();
+  bad.branches[1].predicted[0][0] = Number.NaN;
+  assert.throws(() => validateForecastResult(bad), /non-finite/);
+  const sparse = result();
+  delete sparse.branches[0].predicted[1][0];
+  assert.throws(() => validateForecastResult(sparse), /invalid or non-finite/);
+});
+
+test("one-slot forecast queue keeps only latest and can cancel by generation", () => {
+  const queue = new LatestForecastQueue();
+  const first = { id: 1, generation: 0 };
+  const second = { id: 2, generation: 0 };
+  const third = { id: 3, generation: 1 };
+  assert.equal(queue.enqueue(first), null);
+  assert.equal(queue.enqueue(second), first);
+  assert.equal(queue.cancel(1), null);
+  assert.equal(queue.enqueue(third), second);
+  assert.equal(queue.cancel(1), third);
+  assert.equal(queue.take(), null);
+});
+
+test("reply identity rejects stale generations and unrelated request ids", () => {
+  const active = { id: 8, generation: 3 };
+  assert.equal(isCurrentReply({ schema: 1, id: 8, generation: 3 }, active), true);
+  assert.equal(isCurrentReply({ schema: 1, id: 8, generation: 2 }, active), false);
+  assert.equal(isCurrentReply({ schema: 1, id: 9, generation: 3 }, active), false);
+});
+
+test("client resolves only matching replies and ignores a late reply after reset", async () => {
+  const { client, fake } = fakeClient();
+  const forecast = client.forecast(request());
+  await Promise.resolve();
+  const forecastCall = fake.sent.at(-1);
+  fake.emit({ schema: 1, id: forecastCall.id, generation: forecastCall.generation, ok: true, result: result() });
+  assert.equal((await forecast).branches.length, 3);
+
+  const stale = client.forecast(request());
+  await Promise.resolve();
+  const staleCall = fake.sent.at(-1);
+  const rejected = assert.rejects(stale, { name: "AbortError" });
+  const reset = client.resetModel({ trained: true });
+  await Promise.resolve();
+  const resetCall = fake.sent.at(-1);
+  fake.emit({ schema: 1, id: staleCall.id, generation: staleCall.generation, ok: true, result: result() });
+  fake.emit({ schema: 1, id: resetCall.id, generation: resetCall.generation, ok: true, result: { trained: true, updates: 4 } });
+  await Promise.all([rejected, reset]);
+  client.dispose();
+  assert.equal(fake.terminated, true);
+});
+
+test("requests waiting on startup retain their generation across reset", async () => {
+  const fake = new FakeWorker();
+  const client = createClient({ workerFactory: () => fake });
+  const forecast = client.forecast(request());
+  const reset = client.resetModel({ trained: true });
+  const staleRejection = assert.rejects(forecast, { name: "AbortError" });
+  fake.emitReady();
+  await staleRejection;
+  await Promise.resolve();
+  const resetCall = fake.sent.at(-1);
+  assert.equal(resetCall.type, "reset");
+  assert.equal(resetCall.generation, 1);
+  fake.emit({ schema: 1, id: resetCall.id, generation: resetCall.generation, ok: true, result: { trained: true, updates: 4 } });
+  await reset;
+  client.dispose();
+});
+
+test("cancel targets active teaching work and completed updates remain reported", async () => {
+  const progress = [];
+  const { client, fake } = fakeClient({ onProgress: (event) => progress.push(event) });
+  const teaching = client.teach({ steps: 3 });
+  await Promise.resolve();
+  const call = fake.sent.at(-1);
+  fake.emit({ schema: 1, type: "progress", id: call.id, generation: call.generation, step: 1, total: 3 });
+  assert.deepEqual(progress, [{ step: 1, total: 3 }]);
+  assert.equal(client.cancel(), true);
+  assert.equal(fake.sent.at(-1).type, "cancel");
+  fake.emit({ schema: 1, id: call.id, generation: call.generation, ok: false, canceled: true, error: { code: "canceled", message: "Teaching canceled after 1 updates" } });
+  await assert.rejects(teaching, /Teaching canceled after 1 updates/);
+  client.dispose();
+});
+
+test("worker failure terminates transport and rejects pending work", async () => {
+  const { client, fake } = fakeClient();
+  const forecast = client.forecast(request());
+  await Promise.resolve();
+  fake.listeners.get("error")?.({ message: "simulated worker crash" });
+  await assert.rejects(forecast, /simulated worker crash/);
+  assert.equal(fake.terminated, true);
+  await assert.rejects(client.resetModel({ trained: true }), /Worker stopped/);
+  client.dispose();
+});
+
+test("cancel before a teaching request is posted prevents the update run", async () => {
+  const { client, fake } = fakeClient();
+  const teaching = client.teach({ steps: 2 });
+  assert.equal(client.cancel(), true);
+  await assert.rejects(teaching, { name: "AbortError" });
+  assert.equal(fake.sent.some((message) => message.type === "teach"), false);
+  client.dispose();
+});

@@ -1,0 +1,35 @@
+[package]
+name = "world_model_web"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "syntheticglider"
+path = "src/bin/syntheticglider.rs"
+
+[features]
+default = ["flex", "training", "checkpoint"]
+flex = ["world_model/flex"]
+training = ["world_model/training"]
+checkpoint = ["world_model/checkpoint"]
+
+[dependencies]
+burn = { version = "=0.22.1", default-features = false, features = ["std"] }
+getrandom = { version = "=0.4.3", features = ["wasm_js"] }
+rand = "0.10.3"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
+sha2 = "=0.11.1"
+wasm-bindgen = "=0.2.129"
+wasm-bindgen-futures = "=0.4.79"
+world_model = { path = "../..", default-features = false, features = ["flex", "training", "checkpoint"] }
+
+[lints.rust]
+unsafe_code = "forbid"

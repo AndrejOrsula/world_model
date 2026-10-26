@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#1f1f1f">
+  <meta name="description" content="Fork a drifting glider's future. Compare a learned world model with its simulator.">
+  <title>Fork the future · world_model</title>
+  <link rel="icon" href="./assets/favicon.svg" type="image/svg+xml">
+  <script src="./demo-kit/theme.js"></script>
+  <link rel="stylesheet" href="./demo-kit/tokens.css">
+  <link rel="stylesheet" href="./styles.css">
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#controls">Skip to controls</a>
+  <header class="topbar">
+    <a class="wordmark demo-home" href="/" aria-label="Andrej Orsula home"><span class="wordmark-glyph" aria-hidden="true">w<span>.</span></span><span>world_model <span class="wordmark-divider">/</span> interactive lab</span></a>
+    <div class="topbar-actions">
+      <span class="version-tag">A tiny model, a wide-open future</span>
+      <button type="button" class="demo-theme-toggle" data-demo-theme-toggle aria-label="Toggle dark mode" title="Toggle dark/light mode"></button>
+    </div>
+  </header>
+
+  <main class="page-shell" data-testid="demo-root">
+    <section class="intro" aria-labelledby="page-title">
+      <div class="intro-copy">
+        <p class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span> WORLD MODEL / LIVE EXPERIMENT</p>
+        <h1 id="page-title">Fork the <span>future.</span></h1>
+        <p class="intro-lede">Start from one measured state. Choose a push, then compare what the learned model forecasts with what the simulator does.</p>
+      </div>
+      <div class="intro-note"><span class="note-index">01</span><p>Same starting state.<br> <strong>Three possible next moves.</strong></p></div>
+    </section>
+
+    <div class="status-line" id="model-status" role="status" aria-live="polite" data-state="loading">
+      <span class="status-indicator" aria-hidden="true"></span>
+      <span id="status-copy">Loading the world model…</span>
+      <button id="retry-button" class="text-button" type="button" hidden>Try again</button>
+    </div>
+
+    <section class="lab-layout" aria-label="Glider prediction lab">
+      <div class="left-column">
+        <section class="panel arena-panel" aria-labelledby="arena-title">
+          <div class="panel-heading">
+            <div><p class="eyebrow">THE ARENA</p><h2 id="arena-title">One state. Three futures.</h2></div>
+            <button type="button" class="quiet-button" id="reset-view" aria-label="Reset camera view">Reset view <span aria-hidden="true">↺</span></button>
+          </div>
+          <div class="arena-frame" id="arena-frame">
+            <canvas id="arena" aria-describedby="arena-description" aria-label="Glider arena with model predictions and simulator ground truth.">Your browser does not support canvas.</canvas>
+            <p class="sr-only" id="arena-description">Run a forecast to hear the model and simulator positions at each timeline step.</p>
+            <div class="arena-empty" id="arena-empty"><span class="loader-mark" aria-hidden="true"></span><span>Preparing the arena…</span></div>
+            <div class="arena-axis axis-x" aria-hidden="true">x</div><div class="arena-axis axis-y" aria-hidden="true">y</div>
+            <div class="arena-stamp"><span class="stamp-pulse"></span><span id="arena-tick">T+00</span></div>
+          </div>
+          <div class="legend" aria-label="Path legend">
+            <span><i class="legend-dot observed-key"></i>Observed state</span>
+            <span><i class="legend-line predicted"></i>Model prediction</span>
+            <span><i class="legend-line truth"></i>Simulator ground truth</span>
+            <span><i class="legend-dot coast-key"></i>Coast</span><span><i class="legend-dot thrust-key"></i>Thrust</span><span><i class="legend-dot brake-key"></i>Reverse thrust</span>
+          </div>
+          <p class="arena-caption legend-caption">Branch color names the action; line style distinguishes prediction from simulator ground truth.</p>
+          <div class="timeline">
+            <div class="transport" role="group" aria-label="Timeline playback">
+              <button id="play-toggle" type="button" class="transport-button" aria-label="Play timeline" disabled><span aria-hidden="true">▶</span></button>
+              <button id="step-back" type="button" class="transport-button" aria-label="Step backward" disabled><span aria-hidden="true">‹</span></button>
+              <button id="step-forward" type="button" class="transport-button" aria-label="Step forward" disabled><span aria-hidden="true">›</span></button>
+            </div>
+            <label class="scrubber-wrap" for="timeline-scrubber"><span class="scrubber-label">TIMELINE</span><input id="timeline-scrubber" type="range" min="0" max="1" value="0" step="1" disabled><span id="timeline-count" class="timeline-count">—</span></label>
+          </div>
+          <p class="arena-caption" id="arena-caption">Each future starts from the same observed state.</p>
+        </section>
+
+        <section class="panel error-panel" aria-labelledby="error-title">
+          <div class="panel-heading compact-heading">
+            <div><p class="eyebrow">FORECAST CHECK</p><h2 id="error-title">Where does the model drift?</h2></div>
+            <span class="metric-chip" id="error-summary">Awaiting forecast</span>
+          </div>
+          <div class="chart-wrap">
+            <svg id="error-chart" viewBox="0 0 720 190" role="img" aria-labelledby="chart-title chart-description" preserveAspectRatio="none">
+              <title id="chart-title">State-vector prediction error by future step</title><desc id="chart-description">A chart comparing Euclidean error across position and velocity components for the model and a persistence baseline.</desc>
+              <g class="chart-grid" aria-hidden="true"><path d="M48 24H704M48 60H704M48 96H704M48 132H704M48 168H704"></path><path d="M48 24V168M212 24V168M376 24V168M540 24V168M704 24V168"></path></g>
+              <g class="chart-labels" aria-hidden="true"><text x="8" y="28">state error</text><text id="error-scale-max" x="45" y="40" text-anchor="end">—</text><text id="error-scale-zero" x="45" y="168" text-anchor="end">0</text><text x="43" y="186">1</text><text x="678" y="186">step</text></g>
+              <path id="persistence-path" class="chart-series persistence-series" d=""></path><path id="model-path" class="chart-series model-series" d=""></path>
+              <g id="chart-empty" class="chart-empty"><text x="360" y="100" text-anchor="middle">Run a forecast to see error over time</text></g>
+            </svg>
+          </div>
+          <div class="chart-legend"><span><i class="chart-dot model-dot"></i>dynamics model forecast</span><span><i class="chart-dot persistence-dot"></i>Persistence (holds observed state fixed)</span></div>
+        </section>
+      </div>
+
+      <aside class="right-column" id="controls" aria-label="Experiment controls">
+        <section class="panel controls-panel" aria-labelledby="controls-title">
+          <div class="panel-heading control-heading"><div><p class="eyebrow">SET THE CONDITIONS</p><h2 id="controls-title">Choose a push.</h2></div><span class="control-number">02</span></div>
+          <div class="presets" role="group" aria-label="Starting scenario">
+            <button type="button" class="preset-button is-active" data-preset="gentle" aria-pressed="true">Gentle drift</button>
+            <button type="button" class="preset-button" data-preset="crosswind" aria-pressed="false">Crosswind</button>
+            <button type="button" class="preset-button" data-preset="near-zero" aria-pressed="false">Near rest</button>
+          </div>
+          <div class="control-block seed-control"><label for="seed-input"><span>Starting-state seed</span><span class="value-pair"><input id="seed-input" type="number" inputmode="numeric" min="0" max="4294967295" step="1" value="17" aria-label="Starting-state seed"></span></label><p class="control-hint">Changing seed makes a repeatable start; position and velocity can override it.</p></div>
+          <fieldset class="control-fieldset"><legend>Starting velocity <span class="legend-unit">units / step</span></legend>
+            <div class="dual-range"><label for="velocity-x"><span>vx <output id="velocity-x-value">0.68</output></span><input id="velocity-x" type="range" min="-1.5" max="1.5" step="0.01" value="0.68"></label><label for="velocity-y"><span>vy <output id="velocity-y-value">0.34</output></span><input id="velocity-y" type="range" min="-1.5" max="1.5" step="0.01" value="0.34"></label></div>
+          </fieldset>
+          <fieldset class="control-fieldset thrust-field"><legend>Thrust direction <span class="legend-unit">drag or use arrows</span></legend>
+            <div class="thrust-control-row"><div id="thrust-pad" class="thrust-pad" role="application" tabindex="0" aria-label="Two-dimensional thrust direction pad. Drag to aim; use arrow keys to change direction.">
+                <span class="pad-cross cross-h" aria-hidden="true"></span><span class="pad-cross cross-v" aria-hidden="true"></span><span class="pad-ring" aria-hidden="true"></span><span class="pad-vector" id="pad-vector" aria-hidden="true"><i></i></span><span class="pad-origin" aria-hidden="true"></span><span class="pad-words pad-left" aria-hidden="true">−X</span><span class="pad-words pad-right" aria-hidden="true">+X</span><span class="pad-words pad-up" aria-hidden="true">+Y</span><span class="pad-words pad-down" aria-hidden="true">−Y</span>
+              </div><div class="thrust-magnitude"><label for="thrust-magnitude"><span>Magnitude</span><output id="thrust-value">0.35</output></label><input id="thrust-magnitude" type="range" min="0" max="0.8" step="0.01" value="0.35"><p class="control-hint">Direction <output id="thrust-direction-value">+0.86 x, +0.51 y</output></p></div></div>
+            <p class="sr-only" id="thrust-announcement" aria-live="polite"></p>
+          </fieldset>
+          <div class="control-block"><label for="horizon"><span>Look ahead</span><span class="value-pair"><output id="horizon-value">8</output> <small>steps</small></span></label><input id="horizon" type="range" min="1" max="24" step="1" value="8"><div class="range-ends"><span>1</span><span>24</span></div></div>
+          <div class="control-block"><label for="drag"><span>Velocity retention <small>(drag)</small></span><span class="value-pair"><output id="drag-value">0.90</output></span></label><input id="drag" type="range" min="0.75" max="0.98" step="0.01" value="0.90"><p class="control-hint">This drag coefficient is an observed input. Higher values preserve momentum longer.</p></div>
+          <details class="advanced-details"><summary>Starting position</summary><div class="dual-range position-ranges"><label for="position-x"><span>x <output id="position-x-value">−0.20</output></span><input id="position-x" type="range" min="-2" max="2" step="0.01" value="-0.2"></label><label for="position-y"><span>y <output id="position-y-value">0.10</output></span><input id="position-y" type="range" min="-2" max="2" step="0.01" value="0.1"></label></div></details>
+          <div class="run-actions"><button type="button" class="primary-button" id="run-forecast" disabled><span>Fork futures</span><span aria-hidden="true">↗</span></button><button type="button" id="share-button" class="icon-action" aria-label="Copy share link" title="Copy a link to this scenario" disabled>↗</button><button type="button" id="export-button" class="icon-action" aria-label="Export forecast as JSON" title="Export forecast as JSON" disabled>{ }</button></div>
+          <p class="run-hint" id="run-hint">Run a forecast to compare the model with the simulator.</p>
+        </section>
+
+        <section class="panel metrics-panel" aria-labelledby="readout-title"><div class="panel-heading compact-heading"><div><p class="eyebrow">LIVE READOUT</p><h2 id="readout-title">What the model sees.</h2></div><span class="readout-state" id="trained-badge">Loading</span></div>
+          <div class="metric-grid"><div class="readout-item"><span>Backend</span><strong id="backend-value">—</strong></div><div class="readout-item"><span>Training updates</span><strong id="updates-value">—</strong></div><div class="readout-item"><span>Model state RMSE</span><strong id="rmse-value">—</strong></div><div class="readout-item"><span>Persistence RMSE</span><strong id="persistence-value">—</strong></div></div>
+          <p class="metric-footnote" id="metric-footnote">Metrics appear only after a real model response.</p>
+          <details class="explain-details"><summary>What is this comparing?</summary><p>The dynamics model predicts future position and velocity from the same observed state. Simulator ground truth shows what this scenario does under its chosen action. Reverse thrust applies a fixed counter-push opposite each starting velocity component on every step, even if the glider later reverses direction. The persistence baseline holds all four observed values fixed and ignores future actions. Displayed state RMSE weights x, y, vx and vy equally; the starter’s separate held-out qualification uses position-only RMSE.</p></details>
+        </section>
+
+        <section class="panel teaching-panel" aria-labelledby="teaching-title"><div class="teach-top"><div><p class="eyebrow">OPTIONAL / HANDS ON</p><h2 id="teaching-title">Teach the model.</h2></div><span class="teach-spark" aria-hidden="true">✳</span></div><p class="teach-copy">Run a short burst of optimizer updates, then compare the next forecast.</p>
+          <div class="teach-actions"><label class="teach-count" for="teach-steps">Updates <select id="teach-steps"><option value="5">5</option><option value="10" selected>10</option><option value="20">20</option></select></label><button type="button" id="teach-button" class="secondary-button" disabled>Train model <span aria-hidden="true">↗</span></button><button type="button" id="cancel-train" class="quiet-button" hidden>Cancel</button></div>
+          <div id="training-progress" class="training-progress" hidden><div class="progress-track"><span id="progress-fill"></span></div><span id="progress-copy">Ready when you are</span></div>
+          <div class="starter-actions"><button type="button" id="restore-starter" class="text-button" disabled>Restore trained starter</button><button type="button" id="reset-untrained" class="text-button" disabled>Reset untrained</button></div><p class="train-note" id="train-note">The starter’s training status will be reported by the model.</p>
+        </section>
+      </aside>
+    </section>
+
+    <section class="how-it-works" aria-labelledby="how-title"><div class="how-marker">03 <span> / EXPERIMENT NOTES</span></div><div class="how-content"><h2 id="how-title">Prediction is not the same as truth.</h2><p>The dashed paths are what the learned world model predicts. Solid paths are the simulator’s outcomes for coast, thrust and reverse thrust. Reverse thrust keeps pushing opposite the starting velocity components, even after a reversal. All branches start from one observed state. Displayed state RMSE weights x, y, vx and vy equally; starter qualification uses a separate position-only held-out RMSE.</p></div><div class="how-equation" aria-label="State error is predicted state minus simulator state"><span>state error</span><b>=</b><span>prediction <i>−</i> outcome</span></div></section>
+    <footer class="footer"><span>Fork the future <span class="footer-dot">·</span> world_model</span><a class="demo-home" href="/demos/">More experiments <span aria-hidden="true">↗</span></a><span class="footer-right">One measured state. Three possible action paths.</span></footer>
+    <noscript><p class="noscript-note">This experiment needs JavaScript to run the model. Enable JavaScript, then reload.</p></noscript>
+  </main>
+</body>
+</html>
