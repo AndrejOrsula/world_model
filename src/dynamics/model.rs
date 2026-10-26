@@ -1,31 +1,25 @@
-use std::sync::{
-    OnceLock,
-    atomic::{AtomicU64, Ordering},
-};
+use std::num::NonZeroUsize;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use burn::{
-    module::Module,
-    tensor::{Device, Tensor},
-};
-use rand::RngExt;
+use burn::module::Module;
+use burn::tensor::{Device, Tensor, TensorData};
 
 use super::carry::{Carry, Posterior, WeightRevision};
-use crate::{
-    data::{ValidatedBatch, ValidatedTransitionBatch},
-    dynamics::config::ResolvedConfig,
-    dynamics::{
-        core::{Dynamics, DynamicsConfig, StepInputs},
-        forecast::ForecastLimits,
-        losses::{DynamicsLosses, Objective},
-        noise::Noise,
-    },
-    error::ModelError,
-};
+use crate::data::{ValidatedBatch, ValidatedTransitionBatch};
+use crate::dynamics::config::ResolvedConfig;
+use crate::dynamics::core::{Dynamics, DynamicsConfig, StepInputs};
+use crate::dynamics::forecast::ForecastLimits;
+use crate::dynamics::losses::{DynamicsLosses, Objective};
+use crate::dynamics::noise::Noise;
+use crate::error::ModelError;
 
 static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
 static REVISION_PREFIX: OnceLock<u64> = OnceLock::new();
 
 fn next_revision() -> WeightRevision {
+    use rand::RngExt;
+
     let prefix = *REVISION_PREFIX.get_or_init(|| rand::rng().random::<u64>());
     let revision =
         checked_next_counter(&NEXT_REVISION).expect("model weight revision counter exhausted");
@@ -148,9 +142,14 @@ impl Model {
         }
     }
 
+    /// Return the token used to reject recurrent state created before the model's last update.
+    ///
+    /// Call [`Self::mark_updated`] after changing parameters outside the model's operations.
     pub fn revision(&self) -> WeightRevision {
         self.revision
     }
+    /// Mark externally changed weights with a fresh revision, invalidating existing carries and
+    /// posteriors for this model.
     pub fn mark_updated(&mut self) {
         self.revision = next_revision();
     }
@@ -275,7 +274,7 @@ impl Model {
     /// # Errors
     ///
     /// Returns [`ModelError::InvalidInput`] when the state tensor size is not addressable.
-    pub fn initial_carry(&self, batch: std::num::NonZeroUsize) -> Result<Carry, ModelError> {
+    pub fn initial_carry(&self, batch: NonZeroUsize) -> Result<Carry, ModelError> {
         self.initial_carry_with_limit(batch, isize::MAX as usize)
     }
 
@@ -288,7 +287,7 @@ impl Model {
     /// `max_state_bytes`; nothing is allocated then.
     pub fn initial_carry_with_limit(
         &self,
-        batch: std::num::NonZeroUsize,
+        batch: NonZeroUsize,
         max_state_bytes: usize,
     ) -> Result<Carry, ModelError> {
         if max_state_bytes == 0 {
@@ -321,6 +320,17 @@ impl Model {
             0,
         ))
     }
+    /// Encode and assimilate `[B, obs_dim]` observations into a sampled posterior.
+    ///
+    /// `carry` must belong to this model revision, configuration, and device. `observations` must
+    /// be an f32 tensor on the model's device and autodiff mode with shape `[B, obs_dim]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError::StaleCarry`], [`ModelError::SemanticIdentityMismatch`],
+    /// [`ModelError::ConfigMismatch`], or [`ModelError::DeviceMismatch`] for an incompatible
+    /// carry, and [`ModelError::Shape`], [`ModelError::InvalidInput`], or
+    /// [`ModelError::DeviceMismatch`] for an incompatible observation tensor.
     pub fn observe(
         &self,
         carry: &Carry,
@@ -434,6 +444,18 @@ impl Model {
             carry.step,
         ))
     }
+    /// Apply actions `[B, action_dim]` to a posterior and advance its recurrent state by one step.
+    ///
+    /// The posterior and actions must match this model's revision, configuration, device, and
+    /// autodiff mode. A zero-width action dimension is valid for action-free models.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError::StaleCarry`], [`ModelError::SemanticIdentityMismatch`],
+    /// [`ModelError::ConfigMismatch`], or [`ModelError::DeviceMismatch`] for an incompatible
+    /// posterior; [`ModelError::Shape`], [`ModelError::InvalidInput`], or
+    /// [`ModelError::DeviceMismatch`] for an invalid action tensor; or [`ModelError::Limit`] when
+    /// the step counter is exhausted.
     pub fn advance(&self, posterior: &Posterior, actions: Tensor<2>) -> Result<Carry, ModelError> {
         self.check_posterior(posterior)?;
         self.check_input(
@@ -459,6 +481,13 @@ impl Model {
             step,
         ))
     }
+    /// Decode a posterior to `[B, obs_dim]` without advancing its state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError::StaleCarry`], [`ModelError::SemanticIdentityMismatch`],
+    /// [`ModelError::ConfigMismatch`], or [`ModelError::DeviceMismatch`] when `posterior` does not
+    /// belong to this model's revision, configuration, and device.
     pub fn reconstruct(&self, posterior: &Posterior) -> Result<Tensor<2>, ModelError> {
         self.check_posterior(posterior)?;
         let [batch, _] = posterior.h.dims();
@@ -482,6 +511,17 @@ impl Model {
         self.forecast_mean_field_with_limits(posterior, actions, ForecastLimits::addressable())
     }
 
+    /// Forecast probability-weighted future latents within explicit resource limits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError::StaleCarry`], [`ModelError::SemanticIdentityMismatch`],
+    /// [`ModelError::ConfigMismatch`], or [`ModelError::DeviceMismatch`] for an incompatible
+    /// posterior; [`ModelError::Shape`], [`ModelError::InvalidInput`], or
+    /// [`ModelError::DeviceMismatch`] unless `actions` is f32 on the model's device and autodiff
+    /// mode with shape `[B, horizon, action_dim]` and nonzero horizon; [`ModelError::Limit`] when
+    /// a caller limit is exceeded or the posterior step counter would overflow; or
+    /// [`ModelError::InvalidInput`] when a forecast size overflows or exceeds addressable memory.
     pub fn forecast_mean_field_with_limits(
         &self,
         posterior: &Posterior,
@@ -498,7 +538,7 @@ impl Model {
         &self,
         posterior: &Posterior,
         actions: Tensor<3>,
-        particles: std::num::NonZeroUsize,
+        particles: NonZeroUsize,
         noise: Noise,
     ) -> Result<super::forecast::SampledForecast, ModelError> {
         self.forecast_sampled_with_limits(
@@ -510,11 +550,23 @@ impl Model {
         )
     }
 
+    /// Forecast sampled future latents using explicit step, particle, and output-byte limits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError::StaleCarry`], [`ModelError::SemanticIdentityMismatch`],
+    /// [`ModelError::ConfigMismatch`], or [`ModelError::DeviceMismatch`] for an incompatible
+    /// posterior; [`ModelError::Shape`], [`ModelError::InvalidInput`], or
+    /// [`ModelError::DeviceMismatch`] unless `actions` is f32 on the model's device and autodiff
+    /// mode with shape `[B, horizon, action_dim]` and nonzero horizon; [`ModelError::Limit`] when
+    /// a particle, step, or output-byte limit is exceeded or the posterior step counter would
+    /// overflow; or [`ModelError::InvalidInput`] when forecast sizes or random-lane counts overflow
+    /// or forecast outputs exceed addressable memory.
     pub fn forecast_sampled_with_limits(
         &self,
         posterior: &Posterior,
         actions: Tensor<3>,
-        particles: std::num::NonZeroUsize,
+        particles: NonZeroUsize,
         noise: Noise,
         limits: ForecastLimits,
     ) -> Result<super::forecast::SampledForecast, ModelError> {
@@ -543,6 +595,15 @@ impl Model {
         })
     }
     /// Compute unweighted reconstruction and KL losses for a validated sequence batch.
+    ///
+    /// The batch mask weights losses; masked steps still draw latents and advance the recurrence.
+    /// The batch must have observation and action widths matching this model. `objective` supplies
+    /// the KL shaping coefficients; each returned term is divided by the number of valid mask
+    /// entries, floored at one, so an all-zero mask is permitted and produces zero weighted losses.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError::Shape`] when the batch widths do not match this model.
     pub fn losses(
         &self,
         batch: &ValidatedBatch,
@@ -562,6 +623,12 @@ impl Model {
     /// and advances the recurrence, and the mask only weights its losses. Every feature row must
     /// therefore be finite, masked rows included. Features are not checked for finiteness, and a
     /// non-finite masked row can make the losses non-finite.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError::Shape`] when the batch widths or feature dimensions do not match, or
+    /// [`ModelError::InvalidInput`] or [`ModelError::DeviceMismatch`] when the feature tensor has
+    /// an invalid dimension, dtype, device, or autodiff mode.
     pub fn losses_with_features(
         &self,
         batch: &ValidatedBatch,
@@ -595,13 +662,10 @@ impl Model {
         let t = batch.steps();
         let device = self.device();
         let actions = Tensor::from_data(
-            burn::tensor::TensorData::new(batch.actions().to_vec(), [n, t, self.shape.actions]),
+            TensorData::new(batch.actions().to_vec(), [n, t, self.shape.actions]),
             &device,
         );
-        let mask = Tensor::from_data(
-            burn::tensor::TensorData::new(batch.mask().to_vec(), [n, t]),
-            &device,
-        );
+        let mask = Tensor::from_data(TensorData::new(batch.mask().to_vec(), [n, t]), &device);
         // The validated mask is binary, so this count is exact; it equals the device sum the
         // two-pass route read back for up to 2^24 valid rows, where both are exact.
         let valid = (batch.mask().iter().filter(|value| **value == 1.0).count() as f32).max(1.0);
@@ -626,7 +690,14 @@ impl Model {
 
     /// Compute the v1 reconstruction+KL objective over successor-aligned data.
     /// Sparse successor, reward, and continuation labels remain unused by this
-    /// named objective; valid prefixes and reset boundaries control recurrence.
+    /// named objective; valid prefixes and reset boundaries control recurrence. Loss terms are
+    /// averaged over valid rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError::Shape`] for observation or action widths that differ from the model,
+    /// or [`ModelError::InvalidInput`] when the action schema differs or the batch has no valid
+    /// row.
     pub fn losses_transitions(
         &self,
         batch: &ValidatedTransitionBatch,
@@ -638,6 +709,12 @@ impl Model {
 
     /// [`Model::losses_transitions`] over a batch already uploaded by
     /// [`Model::prepare_transitions`]: the same values, without the host-to-device copies.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError::Shape`], [`ModelError::InvalidInput`], or
+    /// [`ModelError::DeviceMismatch`] if the prepared tensors or action schema do not match this
+    /// model.
     pub fn losses_prepared(
         &self,
         batch: &PreparedTransitions,
@@ -651,6 +728,12 @@ impl Model {
 
     /// Compute reconstruction+KL with caller-produced attached features
     /// `[B,T,feature_dim]`. Encoder parameters remain in the caller's graph.
+    ///
+    /// # Errors
+    ///
+    /// Returns the batch compatibility errors of [`Self::losses_transitions`], or
+    /// [`ModelError::Shape`], [`ModelError::InvalidInput`], or [`ModelError::DeviceMismatch`] if
+    /// `features` do not have the expected shape, dtype, device, or autodiff mode.
     pub fn losses_transitions_with_features(
         &self,
         batch: &ValidatedTransitionBatch,
@@ -680,12 +763,12 @@ impl Model {
         let device = self.device();
         let observations = zero_invalid_rows(batch.observations(), batch.valid(), self.shape.obs);
         let observations = Tensor::from_data(
-            burn::tensor::TensorData::new(observations, [n, t, self.shape.obs]),
+            TensorData::new(observations, [n, t, self.shape.obs]),
             &device,
         );
         let actions = zero_invalid_rows(batch.actions(), batch.valid(), self.shape.actions);
         let actions = Tensor::from_data(
-            burn::tensor::TensorData::new(actions, [n, t, self.shape.actions]),
+            TensorData::new(actions, [n, t, self.shape.actions]),
             &device,
         );
         let mask = batch
@@ -710,8 +793,8 @@ impl Model {
                 })
             })
             .collect::<Vec<f32>>();
-        let mask = Tensor::from_data(burn::tensor::TensorData::new(mask, [n, t]), &device);
-        let reset = Tensor::from_data(burn::tensor::TensorData::new(reset, [n, t]), &device);
+        let mask = Tensor::from_data(TensorData::new(mask, [n, t]), &device);
+        let reset = Tensor::from_data(TensorData::new(reset, [n, t]), &device);
         Ok(PreparedTransitions {
             observations,
             actions,
@@ -833,7 +916,7 @@ impl Model {
     /// Upload `batch`'s `[B, T, obs_dim]` observations to `device` once.
     fn upload_observations(&self, batch: &ValidatedBatch, device: &Device) -> Tensor<3> {
         Tensor::from_data(
-            burn::tensor::TensorData::new(
+            TensorData::new(
                 batch.observations().to_vec(),
                 [batch.batch_size(), batch.steps(), self.shape.obs],
             ),
@@ -1012,9 +1095,7 @@ mod tests {
         let config = ConfigInput::resolve_layers(&[]).unwrap();
         let model = keyed_model(&config, &device, 13);
         let noise = keyed_noise(13);
-        let carry = model
-            .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
-            .unwrap();
+        let carry = model.initial_carry(NonZeroUsize::new(1).unwrap()).unwrap();
         let mut posterior = model
             .observe(&carry, Tensor::zeros([1, config.obs_dim()], &device), noise)
             .unwrap();
@@ -1022,12 +1103,7 @@ mod tests {
         let one_step = || Tensor::zeros([1, 1, config.action_dim()], &device);
         assert!(
             model
-                .forecast_sampled(
-                    &posterior,
-                    one_step(),
-                    std::num::NonZeroUsize::new(1).unwrap(),
-                    noise
-                )
+                .forecast_sampled(&posterior, one_step(), NonZeroUsize::new(1).unwrap(), noise)
                 .is_ok(),
             "a forecast whose last step is u64::MAX stays within the counter"
         );
@@ -1038,7 +1114,7 @@ mod tests {
                 model.forecast_sampled(
                     &exhausted,
                     one_step(),
-                    std::num::NonZeroUsize::new(1).unwrap(),
+                    NonZeroUsize::new(1).unwrap(),
                     noise
                 ),
                 Err(ModelError::Limit { .. })
@@ -1048,12 +1124,7 @@ mod tests {
         let actions = || Tensor::zeros([1, 2, config.action_dim()], &device);
         assert!(
             matches!(
-                model.forecast_sampled(
-                    &posterior,
-                    actions(),
-                    std::num::NonZeroUsize::new(1).unwrap(),
-                    noise
-                ),
+                model.forecast_sampled(&posterior, actions(), NonZeroUsize::new(1).unwrap(), noise),
                 Err(ModelError::Limit { .. })
             ),
             "forecast counter exhaustion must be ModelError::Limit"
@@ -1097,7 +1168,6 @@ mod tests {
     use super::*;
     use crate::data::BatchShape;
     use crate::dynamics::config::ConfigInput;
-    use burn::tensor::TensorData;
 
     fn bits<const D: usize>(tensor: Tensor<D>) -> Vec<u32> {
         tensor
@@ -1137,9 +1207,7 @@ mod tests {
         let device = Device::flex();
         let config = ConfigInput::resolve_layers(&[]).unwrap();
         let model = keyed_model(&config, &device, 0x53);
-        let carry = model
-            .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
-            .unwrap();
+        let carry = model.initial_carry(NonZeroUsize::new(1).unwrap()).unwrap();
         let obs = Tensor::from_data(TensorData::new(vec![0.1, -0.2, 0.3, 0.4], [1, 4]), &device);
         let encoded = model.encode(obs.clone()).unwrap();
         let a = model
@@ -1195,9 +1263,7 @@ mod tests {
         let device = Device::flex();
         let config = ConfigInput::resolve_layers(&[]).unwrap();
         let model = keyed_model(&config, &device, 0x5e);
-        let carry = model
-            .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
-            .unwrap();
+        let carry = model.initial_carry(NonZeroUsize::new(1).unwrap()).unwrap();
         let wrong_width = Tensor::zeros([1, config.feature_dim() - 1], &device);
         assert!(matches!(
             model.observe_features(&carry, wrong_width, Noise::Compat),
@@ -1406,9 +1472,7 @@ mod tests {
         let device = Device::flex();
         let config = ConfigInput::resolve_layers(&[]).unwrap();
         let model = keyed_model(&config, &device, 0xc7);
-        let carry = model
-            .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
-            .unwrap();
+        let carry = model.initial_carry(NonZeroUsize::new(1).unwrap()).unwrap();
         let posterior = model
             .observe(
                 &carry,
@@ -1457,9 +1521,7 @@ mod tests {
         }])
         .unwrap();
         let model = keyed_model(&config, &device, 83);
-        let carry = model
-            .initial_carry(std::num::NonZeroUsize::new(2).unwrap())
-            .unwrap();
+        let carry = model.initial_carry(NonZeroUsize::new(2).unwrap()).unwrap();
         let posterior = model
             .observe(
                 &carry,
@@ -1586,9 +1648,7 @@ mod tests {
         let first = keyed_model(&first_config, &device, 0x5a);
         let mut second = keyed_model(&second_config, &device, 0x5b);
         second.revision = first.revision;
-        let carry = first
-            .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
-            .unwrap();
+        let carry = first.initial_carry(NonZeroUsize::new(1).unwrap()).unwrap();
         let observation = Tensor::from_data(TensorData::new(vec![0.0; 4], [1, 4]), &device);
         assert!(matches!(
             second.observe(&carry, observation.clone(), Noise::Compat),
@@ -1617,7 +1677,7 @@ mod tests {
             second.forecast_sampled(
                 &posterior,
                 Tensor::from_data(TensorData::new(vec![1.0, 0.0], [1, 1, 2]), &device),
-                std::num::NonZeroUsize::new(1).unwrap(),
+                NonZeroUsize::new(1).unwrap(),
                 Noise::Compat
             ),
             Err(ModelError::SemanticIdentityMismatch)
@@ -1630,9 +1690,7 @@ mod tests {
         let device = Device::flex().autodiff();
         let config = ConfigInput::resolve_layers(&[]).unwrap();
         let model = keyed_model(&config, &device, 0xad);
-        let carry = model
-            .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
-            .unwrap();
+        let carry = model.initial_carry(NonZeroUsize::new(1).unwrap()).unwrap();
         let observation = Tensor::from_data(TensorData::new(vec![0.0; 4], [1, 4]), &device);
         let mut posterior = model
             .observe(&carry, observation, keyed_noise(0xad))
@@ -1650,9 +1708,7 @@ mod tests {
         let device = Device::flex();
         let config = ConfigInput::resolve_layers(&[]).unwrap();
         let model = keyed_model(&config, &device, 9);
-        let carry = model
-            .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
-            .unwrap();
+        let carry = model.initial_carry(NonZeroUsize::new(1).unwrap()).unwrap();
         let noise = Noise::Keyed {
             key: super::super::noise::NoiseKey::new(9),
             stream: super::super::noise::StreamId::new(2),
@@ -1673,9 +1729,7 @@ mod tests {
         let config = ConfigInput::resolve_layers(&[]).unwrap();
         let mut model = keyed_model(&config, &device, 411);
         let twin = model.clone();
-        let carry = model
-            .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
-            .unwrap();
+        let carry = model.initial_carry(NonZeroUsize::new(1).unwrap()).unwrap();
         let observation =
             || Tensor::from_data(TensorData::new(vec![0.2, -0.1, 0.3, 0.7], [1, 4]), &device);
         let noise = Noise::Keyed {
@@ -1702,9 +1756,7 @@ mod tests {
         let device = Device::flex();
         let config = ConfigInput::resolve_layers(&[]).unwrap();
         let model = Model::build(&config, &device).unwrap();
-        let carry = model
-            .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
-            .unwrap();
+        let carry = model.initial_carry(NonZeroUsize::new(1).unwrap()).unwrap();
         let posterior = model
             .observe(
                 &carry,
@@ -1716,7 +1768,7 @@ mod tests {
             .forecast_sampled(
                 &posterior,
                 Tensor::from_data(TensorData::new(vec![1.0, 0.0], [1, 1, 2]), &device),
-                std::num::NonZeroUsize::new(1).unwrap(),
+                NonZeroUsize::new(1).unwrap(),
                 Noise::Compat,
             )
             .unwrap();
@@ -1727,7 +1779,6 @@ mod tests {
     fn public_losses_match_compat_sequence_with_resolved_objective_bits() {
         use super::super::noise::UniformSource;
         use crate::data::TransitionBatchInput;
-        use burn::tensor::TensorData;
 
         let device = Device::flex();
         let config = ConfigInput::resolve_layers(&[ConfigInput {
@@ -1822,9 +1873,7 @@ mod tests {
                 Init::Keyed(super::super::noise::NoiseKey::new(121)),
             )
             .unwrap();
-        let initial = model
-            .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
-            .unwrap();
+        let initial = model.initial_carry(NonZeroUsize::new(1).unwrap()).unwrap();
         let features = Tensor::from_data(TensorData::new(vec![0.2; 8], [1, 8]), &device);
         let direct_logits = model
             .inner
@@ -1860,7 +1909,6 @@ mod tests {
     fn keyed_losses_use_the_23_bit_transform_instead_of_rand_conversion() {
         use super::super::noise::UniformSource;
         use crate::data::TransitionBatchInput;
-        use burn::tensor::TensorData;
         use rand::RngExt;
 
         let device = Device::flex();
@@ -1979,7 +2027,6 @@ mod tests {
     #[test]
     fn changing_objective_does_not_invalidate_a_carry() {
         use crate::data::TransitionBatchInput;
-        use burn::tensor::TensorData;
 
         let device = Device::flex();
         let config = ConfigInput::resolve_layers(&[ConfigInput {
@@ -1991,9 +2038,7 @@ mod tests {
         }])
         .unwrap();
         let model = keyed_model(&config, &device, 61);
-        let carry = model
-            .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
-            .unwrap();
+        let carry = model.initial_carry(NonZeroUsize::new(1).unwrap()).unwrap();
         let batch = config
             .validate_batch(TransitionBatchInput::new(
                 BatchShape::new(1, 1, 4, 2),

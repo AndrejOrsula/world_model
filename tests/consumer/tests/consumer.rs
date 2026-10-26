@@ -1,19 +1,17 @@
 use std::collections::BTreeSet;
 
-use burn::{
-    module::{Module, ModuleVisitor, Param},
-    nn::{Linear, LinearConfig},
-    optim::{AdamConfig, GradientsParams},
-    tensor::{Device, Tensor, TensorData},
+use burn::module::{Module, ModuleVisitor, Param};
+use burn::nn::{Linear, LinearConfig};
+use burn::optim::{AdamConfig, GradientsParams};
+use burn::tensor::{Device, Tensor, TensorData};
+use world_model::config::{Field, Init};
+use world_model::data::{
+    ActionSchema, BatchShape, TransitionDataInput, TransitionMetadata, ValidatedTransitionBatch,
 };
-use world_model::{
-    config::{Field, Init},
-    data::{
-        ActionSchema, BatchShape, TransitionDataInput, TransitionMetadata, ValidatedTransitionBatch,
-    },
-    dynamics::{ConfigInput as DynamicsConfigInput, Fitter, Noise, NoiseKey, Recipe, StreamId},
-    error::{DataError, ModelError},
+use world_model::dynamics::{
+    ConfigInput as DynamicsConfigInput, Fitter, Noise, NoiseKey, Recipe, StreamId,
 };
+use world_model::error::{DataError, ModelError};
 
 fn transition_batch() -> ValidatedTransitionBatch {
     ValidatedTransitionBatch::try_from(TransitionDataInput::new(

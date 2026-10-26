@@ -3,17 +3,13 @@
 mod common;
 
 use burn::tensor::{Device, Tensor, TensorData};
-use common::{FlexRngGuard, bits, block_on};
-use world_model::{
-    config::{Field, ResolutionEntry},
-    data::{
-        BatchShape, DeviceTransitionBatchInput, TransitionBatchInput, TransitionDataInput,
-        TransitionMetadata, ValidatedBatch, ValidatedTransitionBatch,
-    },
-    dynamics::ConfigInput,
-    dynamics::{Noise, NoiseKey, StreamId},
-    error::{ConfigError, DataError},
+use world_model::config::{Field, ResolutionEntry};
+use world_model::data::{
+    BatchShape, DeviceTransitionBatchInput, TransitionBatchInput, TransitionDataInput,
+    TransitionMetadata, ValidatedBatch, ValidatedTransitionBatch,
 };
+use world_model::dynamics::{ConfigInput, Noise, NoiseKey, StreamId};
+use world_model::error::{ConfigError, DataError};
 
 #[test]
 fn sparse_configuration_resolves_layers_and_checks_dimensions() {
@@ -69,7 +65,7 @@ fn sparse_configuration_resolves_layers_and_checks_dimensions() {
 #[test]
 fn model_forecast_carries_revision_and_stales_after_update() {
     // The unrelated backend draws below advance Flex's global RNG on purpose.
-    let _rng = FlexRngGuard::lock();
+    let _rng = common::FlexRngGuard::lock();
     let device = Device::flex();
     let config = ConfigInput::resolve_layers(&[]).unwrap();
     let mut model = config
@@ -107,8 +103,8 @@ fn model_forecast_carries_revision_and_stales_after_update() {
         .forecast_mean_field(&posterior, actions.clone())
         .unwrap();
     assert_eq!(
-        bits(forecast.future_observations.clone()),
-        bits(again.future_observations)
+        common::bits(forecast.future_observations.clone()),
+        common::bits(again.future_observations)
     );
     let sampled = model
         .forecast_sampled(
@@ -122,7 +118,7 @@ fn model_forecast_carries_revision_and_stales_after_update() {
         )
         .unwrap();
     assert_eq!(sampled.future_observations.dims(), [2, 2, 2, 4]);
-    let sampled_latents = bits(sampled.future_latents);
+    let sampled_latents = common::bits(sampled.future_latents);
     let intervening = model
         .forecast_sampled(
             &posterior,
@@ -151,10 +147,10 @@ fn model_forecast_carries_revision_and_stales_after_update() {
         )
         .unwrap();
     assert_eq!(
-        bits(sampled.future_observations),
-        bits(repeated.future_observations)
+        common::bits(sampled.future_observations),
+        common::bits(repeated.future_observations)
     );
-    assert_eq!(sampled_latents, bits(repeated.future_latents));
+    assert_eq!(sampled_latents, common::bits(repeated.future_latents));
     drop(intervening);
     let clone = model.clone();
     assert_eq!(model.revision(), clone.revision());
@@ -169,7 +165,7 @@ fn model_forecast_carries_revision_and_stales_after_update() {
 fn mean_field_observe_is_deterministic_rng_free_and_history_conditioned() {
     const RNG_SEED: u64 = 0x91a7;
     // Two `Noise::Compat` observations from the same reseed of Flex's global RNG are compared.
-    let _rng = FlexRngGuard::lock();
+    let _rng = common::FlexRngGuard::lock();
     let device = Device::flex();
     let mut layer = ConfigInput::default();
     layer.hidden = Field::Set(8);
@@ -194,8 +190,8 @@ fn mean_field_observe_is_deterministic_rng_free_and_history_conditioned() {
         .unwrap();
     let attached = model.observe_features_mean_field(&carry, features).unwrap();
     assert_eq!(
-        bits(model.reconstruct(&built_in).unwrap()),
-        bits(model.reconstruct(&attached).unwrap())
+        common::bits(model.reconstruct(&built_in).unwrap()),
+        common::bits(model.reconstruct(&attached).unwrap())
     );
 
     device.seed(RNG_SEED);
@@ -210,16 +206,16 @@ fn mean_field_observe_is_deterministic_rng_free_and_history_conditioned() {
         .observe(&carry, observation.clone(), Noise::Compat)
         .unwrap();
     assert_eq!(
-        bits(model.reconstruct(&sampled_after_mean_field).unwrap()),
-        bits(model.reconstruct(&sampled_without_mean_field).unwrap())
+        common::bits(model.reconstruct(&sampled_after_mean_field).unwrap()),
+        common::bits(model.reconstruct(&sampled_without_mean_field).unwrap())
     );
 
     let history_action = Tensor::from_data(TensorData::new(vec![0.7, -0.4], [1, 2]), &device);
     let history = model.advance(&built_in, history_action).unwrap();
     let after_history = model.observe_mean_field(&history, observation).unwrap();
     assert_ne!(
-        bits(model.reconstruct(&built_in).unwrap()),
-        bits(model.reconstruct(&after_history).unwrap())
+        common::bits(model.reconstruct(&built_in).unwrap()),
+        common::bits(model.reconstruct(&after_history).unwrap())
     );
 }
 
@@ -307,7 +303,7 @@ fn device_batch_validation_awaits_readback_and_checks_values() {
         Tensor::from_data(TensorData::new(continues.clone(), [1, 2, 1]), &device),
         Tensor::from_data(TensorData::new(mask.clone(), [1, 2]), &device),
     );
-    let batch = block_on(ValidatedBatch::try_from_device(valid)).unwrap();
+    let batch = common::block_on(ValidatedBatch::try_from_device(valid)).unwrap();
     assert_eq!(batch.batch_size(), 1);
     assert_eq!(batch.steps(), 2);
     assert_eq!(batch.observations(), observations);
@@ -324,7 +320,7 @@ fn device_batch_validation_awaits_readback_and_checks_values() {
         Tensor::from_data(TensorData::new(vec![1.0, 0.5], [1, 2]), &device),
     );
     assert!(matches!(
-        block_on(ValidatedBatch::try_from_device(invalid)),
+        common::block_on(ValidatedBatch::try_from_device(invalid)),
         Err(DataError::InvalidValue {
             field: "mask",
             index: 1,
@@ -339,7 +335,7 @@ fn device_batch_validation_awaits_readback_and_checks_values() {
         Tensor::from_data(TensorData::new(vec![1.0; 2], [1, 2]), &device),
     );
     assert!(matches!(
-        block_on(ValidatedBatch::try_from_device(soft_continues)),
+        common::block_on(ValidatedBatch::try_from_device(soft_continues)),
         Err(DataError::InvalidValue {
             field: "continues",
             index: 1,
@@ -354,7 +350,7 @@ fn device_batch_validation_awaits_readback_and_checks_values() {
         Tensor::from_data(TensorData::new(vec![1.0; 2], [1, 2]), &device),
     );
     assert!(matches!(
-        block_on(ValidatedBatch::try_from_device(mismatch)),
+        common::block_on(ValidatedBatch::try_from_device(mismatch)),
         Err(DataError::Shape {
             field: "actions",
             ..
@@ -369,7 +365,7 @@ fn device_batch_validation_awaits_readback_and_checks_values() {
         Tensor::from_data(TensorData::new(Vec::<f32>::new(), [0, 2]), &device),
     );
     assert!(matches!(
-        block_on(ValidatedBatch::try_from_device(zero_batch)),
+        common::block_on(ValidatedBatch::try_from_device(zero_batch)),
         Err(DataError::Shape {
             field: "batch/steps",
             ..
@@ -973,10 +969,13 @@ fn sampled_forecast_admits_exactly_its_step_limit() {
     let roomy = forecast(usize::MAX, isize::MAX as usize).unwrap();
     assert_eq!(exact.future_observations.dims()[2], LIMIT_HORIZON);
     assert_eq!(
-        bits(exact.future_observations),
-        bits(roomy.future_observations)
+        common::bits(exact.future_observations),
+        common::bits(roomy.future_observations)
     );
-    assert_eq!(bits(exact.future_latents), bits(roomy.future_latents));
+    assert_eq!(
+        common::bits(exact.future_latents),
+        common::bits(roomy.future_latents)
+    );
     assert!(matches!(
         forecast(LIMIT_HORIZON - 1, output_bytes),
         Err(world_model::error::ModelError::Limit {
@@ -1164,12 +1163,12 @@ fn device_validity_readback_counts_four_bytes_per_row() {
     };
     // Six data floats plus two validity floats: 32 bytes at readback, 26 on the host.
     let limits = DataLimits::default().with_max_bytes(32);
-    let exact = block_on(ValidatedTransitionBatch::try_from_device_with_limits(
+    let exact = common::block_on(ValidatedTransitionBatch::try_from_device_with_limits(
         input(),
         limits,
     ));
     assert!(exact.is_ok(), "exact readback boundary failed: {exact:?}");
-    let result = block_on(ValidatedTransitionBatch::try_from_device_with_limits(
+    let result = common::block_on(ValidatedTransitionBatch::try_from_device_with_limits(
         input(),
         limits.with_max_bytes(31),
     ));

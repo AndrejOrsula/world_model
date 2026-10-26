@@ -1,10 +1,10 @@
 //! Explicit randomness for inference and keyed sequence losses.
 
-#[cfg(test)]
-pub(crate) use crate::internal::random::parameter_uniform;
+pub(crate) use crate::internal::random::NoisePurpose;
+pub(crate) use crate::internal::random::parameter_path_id;
 pub use crate::internal::random::{NoiseKey, StreamId};
-pub(crate) use crate::internal::random::{NoisePurpose, open_unit_interval, parameter_path_id};
 use rand::rand_core::Rng;
+use rand::rngs::StdRng;
 
 pub(crate) trait UniformSource {
     fn uniform_f32(&mut self) -> f32;
@@ -13,9 +13,9 @@ pub(crate) trait UniformSource {
 pub(crate) fn sequence_rng(noise: Noise) -> SequenceRng {
     use rand::{RngExt, SeedableRng};
     match noise {
-        Noise::Compat => SequenceRng::Compat(Box::new(rand::rngs::StdRng::seed_from_u64(
-            rand::rng().random::<u64>(),
-        ))),
+        Noise::Compat => {
+            SequenceRng::Compat(Box::new(StdRng::seed_from_u64(rand::rng().random::<u64>())))
+        }
         Noise::Keyed { key, stream } => {
             SequenceRng::Keyed(Box::new(PhiloxSequence::new(key, stream)))
         }
@@ -23,7 +23,7 @@ pub(crate) fn sequence_rng(noise: Noise) -> SequenceRng {
 }
 
 pub(crate) enum SequenceRng {
-    Compat(Box<rand::rngs::StdRng>),
+    Compat(Box<StdRng>),
     Keyed(Box<PhiloxSequence>),
 }
 
@@ -58,7 +58,7 @@ impl UniformSource for SequenceRng {
         use rand::RngExt;
         match self {
             Self::Compat(rng) => rng.random::<f32>(),
-            Self::Keyed(rng) => open_unit_interval(rng.next_u32()),
+            Self::Keyed(rng) => crate::internal::random::open_unit_interval(rng.next_u32()),
         }
     }
 }
@@ -159,7 +159,7 @@ mod tests {
             (u32::MAX - 1, high),
             (u32::MAX, high),
         ] {
-            let value = open_unit_interval(word);
+            let value = crate::internal::random::open_unit_interval(word);
             assert_eq!(value.to_bits(), expected.to_bits(), "word={word:#010x}");
             assert!(value > 0.0 && value < 1.0);
         }
@@ -209,19 +209,21 @@ mod tests {
         let key = NoiseKey::new(17);
         let stream = StreamId::new(23);
         let encoder = parameter_path_id("encoder.weight");
-        let value = parameter_uniform(key, stream, encoder, 5, -2.0, 3.0);
+        let value = crate::internal::random::parameter_uniform(key, stream, encoder, 5, -2.0, 3.0);
         assert_eq!(
             value.to_bits(),
-            parameter_uniform(key, stream, encoder, 5, -2.0, 3.0).to_bits()
+            crate::internal::random::parameter_uniform(key, stream, encoder, 5, -2.0, 3.0)
+                .to_bits()
         );
         assert!((-2.0..=3.0).contains(&value));
         assert_ne!(
             value.to_bits(),
-            parameter_uniform(key, stream, encoder, 6, -2.0, 3.0).to_bits()
+            crate::internal::random::parameter_uniform(key, stream, encoder, 6, -2.0, 3.0)
+                .to_bits()
         );
         assert_ne!(
             value.to_bits(),
-            parameter_uniform(
+            crate::internal::random::parameter_uniform(
                 key,
                 stream,
                 parameter_path_id("decoder.weight"),
@@ -325,8 +327,8 @@ mod tests {
     #[test]
     fn compat_uniform_source_is_rand_f32_sampling() {
         use rand::{RngExt, SeedableRng};
-        let mut source = SequenceRng::Compat(Box::new(rand::rngs::StdRng::seed_from_u64(71)));
-        let mut reference = rand::rngs::StdRng::seed_from_u64(71);
+        let mut source = SequenceRng::Compat(Box::new(StdRng::seed_from_u64(71)));
+        let mut reference = StdRng::seed_from_u64(71);
         for _ in 0..5 {
             assert_eq!(
                 source.uniform_f32().to_bits(),

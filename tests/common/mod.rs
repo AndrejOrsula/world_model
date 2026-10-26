@@ -3,7 +3,9 @@
 //! Each target compiles its own copy and uses only some helpers, so every helper allows
 //! `dead_code`.
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::Mutex;
+use std::sync::MutexGuard;
+use std::sync::PoisonError;
 
 use burn::tensor::Tensor;
 
@@ -13,11 +15,9 @@ use burn::tensor::Tensor;
     reason = "Not every test target that declares `mod common;` polls futures"
 )]
 pub fn block_on<F: Future>(future: F) -> F::Output {
-    use std::{
-        sync::Arc,
-        task::{Context, Poll, Wake, Waker},
-        thread,
-    };
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Wake, Waker};
+    use std::thread;
 
     struct ThreadWaker(thread::Thread);
     impl Wake for ThreadWaker {

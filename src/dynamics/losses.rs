@@ -2,6 +2,12 @@ use crate::error::ObjectiveError;
 use burn::tensor::Tensor;
 
 /// KL shaping coefficients for one dynamics model training objective.
+///
+/// [`Objective::new`] accepts nonnegative `free_bits` and `kl_scale` values and a
+/// `kl_balance` value in `0..=1`. Every coefficient must be finite and representable as `f32`:
+/// conversion must remain finite, and a nonzero value must not underflow to zero. Zero is valid
+/// for all three coefficients. The default coefficients are `free_bits = 0.1`,
+/// `kl_balance = 0.8`, and `kl_scale = 0.2`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Objective {
@@ -18,6 +24,11 @@ fn representable_as_f32(value: f64) -> bool {
 }
 
 impl Objective {
+    /// Create an objective from KL shaping coefficients.
+    ///
+    /// `free_bits` and `kl_scale` must be finite, nonnegative, and representable as `f32`.
+    /// `kl_balance` must be finite, in `0..=1`, and representable as `f32`. A nonzero value that
+    /// converts to zero as `f32`, or a value that converts to infinity, is rejected.
     pub fn new(free_bits: f64, kl_balance: f64, kl_scale: f64) -> Result<Self, ObjectiveError> {
         if !representable_as_f32(free_bits) || free_bits < 0.0 {
             return Err(ObjectiveError::Invalid {
@@ -43,12 +54,15 @@ impl Objective {
             kl_scale,
         })
     }
+    /// Return the nonnegative KL free-bits floor, representable as `f32`.
     pub fn free_bits(self) -> f64 {
         self.free_bits
     }
+    /// Return the KL balance coefficient in `0..=1`, representable as `f32`.
     pub fn kl_balance(self) -> f64 {
         self.kl_balance
     }
+    /// Return the nonnegative KL scale, representable as `f32`.
     pub fn kl_scale(self) -> f64 {
         self.kl_scale
     }
@@ -67,11 +81,20 @@ impl Default for Objective {
 #[must_use]
 #[non_exhaustive]
 #[derive(Debug)]
+/// Reconstruction and KL terms returned by a dynamics model loss computation.
+///
+/// Each field is a rank-1 tensor containing that term's aggregate value. Use
+/// [`DynamicsLosses::weighted_total`] to combine them with a KL scale.
 pub struct DynamicsLosses {
+    /// Aggregate reconstruction loss.
     pub reconstruction: Tensor<1>,
+    /// Aggregate KL loss after the objective's KL shaping.
     pub kl: Tensor<1>,
 }
 impl DynamicsLosses {
+    /// Combine reconstruction and KL terms as `reconstruction + kl * kl_scale`.
+    ///
+    /// Consumes the loss terms and returns their weighted total as a rank-1 tensor.
     pub fn weighted_total(self, kl_scale: f32) -> Tensor<1> {
         self.reconstruction + self.kl.mul_scalar(kl_scale)
     }

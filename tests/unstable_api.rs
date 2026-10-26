@@ -4,18 +4,19 @@ mod common;
 
 use burn::tensor::{Device, Tensor, TensorData};
 use common::{FlexRngGuard, bits};
-use rand::{Rng, RngExt, SeedableRng, rngs::StdRng};
+use rand::rngs::StdRng;
+use rand::{Rng, RngExt, SeedableRng};
 use world_model::error::{ConfigError, ModelError};
+use world_model::unstable;
 use world_model::unstable::{
     ConvEncoder, Dynamics, DynamicsConfig, GruCell, LatentEncoder, MixedComponentDescriptor,
-    MixedEncoder, MixedPart, MixedPixelsPart, MixedStatePart, Mlp, SequenceInputs, Twohot,
-    TwohotError, continue_bce, model_horizon_error, run_sequence, soft_latent_unimix,
-    straight_through_unimix, straight_through_unimix_async, symexp, symlog,
+    MixedEncoder, MixedPart, MixedPixelsPart, MixedStatePart, Mlp, SeqLosses, SequenceInputs,
+    Twohot, TwohotError,
 };
 
 #[test]
 fn shared_primitives_are_reachable_through_unstable() {
-    assert!((symexp(symlog(-3.0)) - -3.0).abs() < 1e-5);
+    assert!((unstable::symexp(unstable::symlog(-3.0)) - -3.0).abs() < 1e-5);
 
     let codec = Twohot::new(3, 2.0);
     let mut encoded = vec![0.0; codec.bins()];
@@ -25,15 +26,16 @@ fn shared_primitives_are_reachable_through_unstable() {
 
     let device = Device::flex();
     let logits = Tensor::from_data(TensorData::new(vec![0.0, 1.0], [1, 1, 2]), &device);
-    let soft = soft_latent_unimix(logits.clone(), 0.1);
+    let soft = unstable::soft_latent_unimix(logits.clone(), 0.1);
     assert_eq!(soft.dims(), [1, 2]);
 
     let mut rng = rand::rng();
     let sampled =
-        straight_through_unimix(logits.clone(), || rng.random::<f32>(), &device, 0.1).unwrap();
+        unstable::straight_through_unimix(logits.clone(), || rng.random::<f32>(), &device, 0.1)
+            .unwrap();
     assert_eq!(sampled.dims(), [1, 1, 2]);
 
-    let continuation = continue_bce(
+    let continuation = unstable::continue_bce(
         Tensor::from_data(TensorData::new(vec![0.0], [1, 1]), &device),
         Tensor::from_data(TensorData::new(vec![1.0], [1, 1]), &device),
         1.0,
@@ -228,7 +230,7 @@ fn unstable_entry_points_return_errors_for_inputs_their_types_allow() {
     let empty = Tensor::<3>::from_data(TensorData::new(Vec::<f32>::new(), [1, 2, 0]), &device);
     let mut rng = StdRng::seed_from_u64(5);
     assert_eq!(
-        straight_through_unimix(empty, || rng.random::<f32>(), &device, 0.0).err(),
+        unstable::straight_through_unimix(empty, || rng.random::<f32>(), &device, 0.0).err(),
         Some(ModelError::InvalidInput(
             "categorical logits must have at least one class"
         ))
@@ -300,20 +302,22 @@ fn unstable_entry_points_return_errors_for_inputs_their_types_allow() {
     let observations = Tensor::<3>::zeros([1, steps, config.obs_dim], &device);
     let actions = Tensor::<3>::zeros([1, steps, config.n_actions], &device);
     assert_eq!(
-        model_horizon_error(&model, &config, &observations, &actions, 0, 2, &device).err(),
+        unstable::model_horizon_error(&model, &config, &observations, &actions, 0, 2, &device)
+            .err(),
         Some(ModelError::InvalidInput(
             "model horizon warmup must be nonzero"
         ))
     );
     assert!(matches!(
-        model_horizon_error(&model, &config, &observations, &actions, 2, 2, &device),
+        unstable::model_horizon_error(&model, &config, &observations, &actions, 2, 2, &device),
         Err(ModelError::Shape {
             field: "observations",
             ..
         })
     ));
     let (rolled, frozen) =
-        model_horizon_error(&model, &config, &observations, &actions, 1, 2, &device).unwrap();
+        unstable::model_horizon_error(&model, &config, &observations, &actions, 1, 2, &device)
+            .unwrap();
     assert_eq!((rolled.len(), frozen.len()), (2, 2));
 
     let rewards = Tensor::<3>::from_data(
@@ -324,7 +328,7 @@ fn unstable_entry_points_return_errors_for_inputs_their_types_allow() {
     let mask = Tensor::<2>::ones([1, steps], &device);
     let mut rng = StdRng::seed_from_u64(9);
     assert_eq!(
-        run_sequence(
+        unstable::run_sequence(
             &model,
             &config,
             SequenceInputs {
@@ -346,7 +350,7 @@ fn unstable_entry_points_return_errors_for_inputs_their_types_allow() {
 
     let narrow_actions = Tensor::<3>::zeros([1, steps, config.n_actions + 1], &device);
     assert_eq!(
-        model_horizon_error(
+        unstable::model_horizon_error(
             &model,
             &config,
             &observations,
@@ -366,7 +370,7 @@ fn unstable_entry_points_return_errors_for_inputs_their_types_allow() {
     let mut rng = StdRng::seed_from_u64(9);
     let mut untouched = StdRng::seed_from_u64(9);
     assert_eq!(
-        run_sequence(
+        unstable::run_sequence(
             &model,
             &config,
             SequenceInputs {
@@ -448,7 +452,7 @@ fn run_sequence_draws_once_per_row_and_group_and_overshoot_draws_nothing() {
     let run = |seed: u64, warmup: usize| {
         let mut rng = StdRng::seed_from_u64(seed);
         let mut draws = 0usize;
-        let losses = run_sequence(
+        let losses: SeqLosses = unstable::run_sequence(
             &model,
             &config,
             SequenceInputs {
@@ -525,7 +529,7 @@ fn model_horizon_error_scores_each_horizon_against_its_own_step() {
         &device,
     );
     let curves = |values: Vec<f32>| {
-        model_horizon_error(
+        unstable::model_horizon_error(
             &model,
             &config,
             &observations(values),
@@ -630,7 +634,7 @@ fn async_straight_through_sampler_matches_the_synchronous_one() {
         let mut rng = StdRng::seed_from_u64(seed);
         let mut draws = 0usize;
         let result = {
-            let mut future = std::pin::pin!(straight_through_unimix_async(
+            let mut future = std::pin::pin!(unstable::straight_through_unimix_async(
                 logits.clone(),
                 || {
                     draws += 1;
@@ -653,11 +657,12 @@ fn async_straight_through_sampler_matches_the_synchronous_one() {
     assert_eq!(draws, 2 * 3);
     let mut rng = StdRng::seed_from_u64(5);
     let synchronous =
-        straight_through_unimix(logits.clone(), || rng.random::<f32>(), &device, 0.1).unwrap();
+        unstable::straight_through_unimix(logits.clone(), || rng.random::<f32>(), &device, 0.1)
+            .unwrap();
     assert_eq!(bits(sampled.unwrap()), bits(synchronous));
 
     let classless = Tensor::<3>::zeros([1, 2, 0], &device);
-    let mut future = std::pin::pin!(straight_through_unimix_async(
+    let mut future = std::pin::pin!(unstable::straight_through_unimix_async(
         classless,
         || unreachable!("no draw without classes"),
         &device,

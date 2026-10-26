@@ -89,6 +89,16 @@ pub(crate) fn validate_grid(bins: usize, range: f32) -> Result<(), TwohotError> 
 
 impl Twohot {
     /// Construct a codec over a representable, strictly increasing `f32` grid.
+    ///
+    /// `bins` must be in `2..=2^24`. `range` must be positive and finite, and the
+    /// resulting grid coordinates must be finite and strictly increasing. The
+    /// upper endpoint must have a finite inverse symlog.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TwohotError::InvalidBins`] when `bins` is outside `2..=2^24`.
+    /// Returns [`TwohotError::UnrepresentableGrid`] when `range` or the resulting
+    /// grid cannot be represented by the codec's `f32` arithmetic.
     pub fn try_new(bins: usize, range: f32) -> Result<Self, TwohotError> {
         validate_grid(bins, range)?;
         let lo = -range;
@@ -98,11 +108,18 @@ impl Twohot {
         Ok(Self { coords, lo, step })
     }
 
-    /// Construct a codec. Panics if the bin count or numeric grid is not representable.
+    /// Construct a codec over a representable, strictly increasing `f32` grid.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bins` is outside `2..=2^24`, or if `range` or the resulting
+    /// grid cannot be represented by the codec's `f32` arithmetic. See
+    /// [`Twohot::try_new`] for the fallible constructor.
     pub fn new(bins: usize, range: f32) -> Self {
         Self::try_new(bins, range).expect("two-hot grid must be representable")
     }
 
+    /// Return the number of bins in this codec's grid.
     pub fn bins(&self) -> usize {
         self.coords.len()
     }
@@ -142,9 +159,16 @@ impl Twohot {
 
     /// Decode a probability vector (softmax of the critic logits, length `bins`)
     /// back to a raw scalar value: `symexp(Σ p_i · coord_i)`. `probs` must be finite, have length
-    /// `bins`, and sum to one.
+    /// `bins`, and sum to one. The length is checked with a debug assertion; in
+    /// release builds, mismatched slices are zipped with the coordinates, so any
+    /// unmatched elements are ignored. This method does not validate finiteness or
+    /// normalization.
     pub fn decode(&self, probs: &[f32]) -> f32 {
-        debug_assert_eq!(probs.len(), self.coords.len());
+        debug_assert_eq!(
+            probs.len(),
+            self.coords.len(),
+            "probability vector length must match codec bin count"
+        );
         let expected_symlog: f32 = probs.iter().zip(&self.coords).map(|(p, c)| p * c).sum();
         symexp(expected_symlog)
     }

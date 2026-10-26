@@ -1,9 +1,18 @@
 use burn::tensor::{Device, Tensor};
 
+/// Opaque identity for one model weight state.
+///
+/// Model creation assigns a revision, and marking it updated assigns a fresh
+/// one. Carries and posteriors are accepted only by a model with the same
+/// revision, so a weight update invalidates recurrent state created before it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct WeightRevision(pub(crate) u128);
 
-/// Recurrent state tied to one model revision and device.
+/// Recurrent state bound to one model revision, configuration, and backend.
+///
+/// The binding includes the model's semantic identity and configuration digest,
+/// device, and autodiff mode. Model operations reject state when any binding
+/// differs, including after a weight revision changes.
 #[derive(Clone, Debug)]
 pub struct Carry {
     pub(crate) h: Tensor<2>,
@@ -45,7 +54,10 @@ impl Carry {
     }
 }
 
-/// Assimilated latent state after observing one observation.
+/// Assimilated latent state bound to the model that produced it.
+///
+/// It carries the same revision, configuration, and backend binding as
+/// [`Carry`], and model operations reject it if that binding no longer matches.
 #[derive(Clone, Debug)]
 pub struct Posterior {
     pub(crate) h: Tensor<2>,

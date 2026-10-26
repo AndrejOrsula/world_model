@@ -25,7 +25,7 @@
 use burn::module::Module;
 use burn::tensor::{Device, Tensor};
 
-use crate::distributions::{kl_balanced_unimix, soft_latent_unimix, straight_through_unimix};
+use crate::distributions;
 use crate::error::{ConfigError, ModelError};
 use crate::internal::nn::{ConvEncoder, GruCell, LatentEncoder, Mlp};
 use crate::twohot::{Twohot, TwohotError};
@@ -429,7 +429,7 @@ mod keyed_path_tests {
                 .map(|path| {
                     let values = (0..8)
                         .map(|index| {
-                            super::super::noise::parameter_uniform(
+                            crate::internal::random::parameter_uniform(
                                 key,
                                 stream,
                                 super::super::noise::parameter_path_id(path),
@@ -449,7 +449,7 @@ mod keyed_path_tests {
                 .map(|path| {
                     let values = (0..8)
                         .map(|index| {
-                            super::super::noise::parameter_uniform(
+                            crate::internal::random::parameter_uniform(
                                 key,
                                 stream,
                                 super::super::noise::parameter_path_id(path),
@@ -500,9 +500,9 @@ pub(crate) struct TeacherStep {
 /// from `h_0 = 0` and apply the GRU `steps - 1` times. Each variant keeps the operation order,
 /// and so the float association and draw order, that its recorded oracles pin.
 enum StepPolicy<'a> {
-    /// Legacy contract ([`teacher_forced`]): the mask is a loss weight, not padding. Nothing
-    /// resets the state, and every row, masked or not, feeds its caller feature to the posterior,
-    /// samples through [`straight_through_unimix`] with one `uniform` call per batch row and
+    /// Legacy contract ([`teacher_forced`]): the mask is a loss weight, not padding. Nothing resets
+    /// the state, and every row, masked or not, feeds its caller feature to the posterior, samples
+    /// through [`distributions::straight_through_unimix`] with one `uniform` call per batch row and
     /// latent group, and advances the GRU. `latent` is the checked `groups * classes`.
     LossWeight {
         uniform: &'a mut dyn FnMut() -> f32,
@@ -602,18 +602,18 @@ fn teacher_pass(
             .reshape([batch, config.groups, config.classes]);
 
         let z = match &mut policy {
-            StepPolicy::LossWeight { uniform, latent } => {
-                straight_through_unimix(post_logits.clone(), &mut **uniform, device, config.unimix)?
-                    .reshape([batch, *latent])
-            }
+            StepPolicy::LossWeight { uniform, latent } => distributions::straight_through_unimix(
+                post_logits.clone(),
+                &mut **uniform,
+                device,
+                config.unimix,
+            )?
+            .reshape([batch, *latent]),
             StepPolicy::Padding {
                 noise, draw_count, ..
             } => {
-                let probs = soft_latent_unimix(post_logits.clone(), config.unimix).reshape([
-                    batch,
-                    config.groups,
-                    config.classes,
-                ]);
+                let probs = distributions::soft_latent_unimix(post_logits.clone(), config.unimix)
+                    .reshape([batch, config.groups, config.classes]);
                 let step = u64::try_from(t).map_err(|_| ModelError::Limit {
                     what: "dynamics model categorical draw step",
                 })?;
@@ -626,7 +626,7 @@ fn teacher_pass(
                     device,
                 );
                 flatten_latent(
-                    crate::distributions::sample_categorical(probs.clone(), draws)
+                    distributions::sample_categorical(probs.clone(), draws)
                         + (probs.clone() - probs.detach()),
                 )
             }
@@ -643,7 +643,7 @@ fn teacher_pass(
             mask: mask_t.clone(),
         })?;
         kl = kl
-            + (kl_balanced_unimix(
+            + (distributions::kl_balanced_unimix(
                 post_logits,
                 prior_logits,
                 config.free_bits,

@@ -5,8 +5,6 @@
 //! `sin`/`exp` variants the same way. Each kernel rounds differently, so reports compare only
 //! within a floating-point class. A different class needs its own reviewed golden.
 
-use std::fmt::Write as _;
-
 /// The floating-point class of this build on this host.
 pub(crate) fn class() -> &'static str {
     #[cfg(target_arch = "x86_64")]
@@ -37,6 +35,8 @@ pub(crate) fn class() -> &'static str {
 /// mismatch; both print the full report so the run's log carries the values to record or compare.
 #[track_caller]
 pub(crate) fn assert_report(name: &str, report: &str, goldens: &[(&str, &str)]) {
+    use std::fmt::Write as _;
+
     let class = class();
     let Some((_, expected)) = goldens.iter().find(|(recorded, _)| *recorded == class) else {
         let mut known = String::new();

@@ -3,12 +3,12 @@
 #[cfg(feature = "training")]
 use crate::error::SnapshotError;
 #[cfg(feature = "training")]
+use burn::tensor::Bytes;
+#[cfg(feature = "training")]
 use std::collections::BTreeMap;
 
 #[cfg(all(feature = "checkpoint", feature = "training"))]
-pub(crate) fn inspect_optimizer_record(
-    bytes: burn::tensor::Bytes,
-) -> Result<(bool, usize), SnapshotError> {
+pub(crate) fn inspect_optimizer_record(bytes: Bytes) -> Result<(bool, usize), SnapshotError> {
     let reader = burn_pack::Reader::from_bytes(bytes).map_err(SnapshotError::BurnPack)?;
     let has_metadata = !reader.metadata().is_empty();
     let has_scalars = !reader.scalars().is_empty();
@@ -24,11 +24,13 @@ pub(crate) fn inspect_optimizer_record(
 /// The caller supplies the family-approved path-to-ID and path-to-shape maps.
 #[cfg(all(feature = "checkpoint", feature = "training"))]
 pub(crate) fn remap_optimizer_param_ids(
-    bytes: burn::tensor::Bytes,
+    bytes: Bytes,
     selected_ids: BTreeMap<String, u64>,
     parameter_shapes: &BTreeMap<String, Vec<usize>>,
-) -> Result<(burn::tensor::Bytes, usize), SnapshotError> {
-    let mut expected_ids = std::collections::BTreeSet::new();
+) -> Result<(Bytes, usize), SnapshotError> {
+    use std::collections::BTreeSet;
+
+    let mut expected_ids = BTreeSet::new();
     if selected_ids
         .values()
         .any(|new_id| !expected_ids.insert(*new_id))

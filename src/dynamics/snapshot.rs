@@ -1,17 +1,17 @@
 //! model-specific snapshot DTOs, strict codecs, and checkpoint validation.
 
+use crate::error::SnapshotError;
 #[cfg(feature = "checkpoint")]
 use crate::snapshot::ACCEPTED_INFERENCE_PRODUCERS;
 #[cfg(all(feature = "training", feature = "checkpoint"))]
 use crate::snapshot::BURN_VERSION;
+use crate::snapshot::{Checkpoint, SnapshotLimits};
 #[cfg(all(feature = "training", feature = "checkpoint"))]
 use crate::snapshot::{RngSnapshot, StreamCursor, TrainerCheckpoint, TrainerStream};
-use crate::{
-    error::SnapshotError,
-    snapshot::{Checkpoint, SnapshotLimits},
-};
 #[cfg(feature = "checkpoint")]
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
+#[cfg(feature = "checkpoint")]
+use serde::{Deserialize, Serialize};
 #[cfg(feature = "checkpoint")]
 use sha2::{Digest, Sha256};
 
@@ -38,9 +38,20 @@ impl Checkpoint {
     pub fn weights(&self) -> &[u8] {
         &self.weights
     }
+    /// Validates and constructs an inference checkpoint using [`SnapshotLimits::default`].
+    ///
+    /// Validation checks the manifest, `SafeTensors` payload, tensor metadata, and payload digest.
+    /// Returns [`SnapshotError`] for malformed or unsupported data, mismatched metadata or digest,
+    /// and configured or format safety limits, including the default weights byte limit.
     pub fn from_parts(manifest: String, weights: Vec<u8>) -> Result<Self, SnapshotError> {
         Self::from_parts_with_limits(manifest, weights, SnapshotLimits::default())
     }
+    /// Validates and constructs an inference checkpoint with caller-supplied limits.
+    ///
+    /// Validation checks the manifest, `SafeTensors` payload, tensor metadata, and payload digest.
+    /// Returns [`SnapshotError`] for malformed or unsupported data, mismatched metadata or digest,
+    /// and configured or format safety limits. `limits.max_weights_bytes` bounds the weights
+    /// payload; the manifest and tensor structure also have format-defined limits.
     pub fn from_parts_with_limits(
         manifest: String,
         weights: Vec<u8>,
@@ -62,6 +73,12 @@ impl TrainerCheckpoint {
     pub(crate) fn into_parts(self) -> (String, Vec<u8>) {
         (self.manifest, self.optimizer)
     }
+    /// Validates and constructs a trainer checkpoint using the supplied limits.
+    ///
+    /// Validation checks the manifest, optimizer payload length and digest, and supported trainer
+    /// format metadata. Returns [`SnapshotError`] for malformed or unsupported data, a payload
+    /// mismatch, or a configured safety limit. `limits.max_optimizer_bytes` bounds the optimizer
+    /// payload; the manifest also has a format-defined size limit.
     pub fn from_parts(
         manifest: String,
         optimizer: Vec<u8>,
@@ -1157,11 +1174,9 @@ mod tests {
         ActionSchemaV1, ActionV1, ArchitectureV1, ConfigV1, FORMAT_VERSION, INFERENCE_FORMAT,
         InferenceManifestV1, ObservationV1, Producer, digest, semantic_identity,
     };
-    use crate::{
-        dynamics::ConfigInput,
-        error::SnapshotError,
-        snapshot::{ACCEPTED_INFERENCE_PRODUCERS, BURN_VERSION, Checkpoint},
-    };
+    use crate::dynamics::ConfigInput;
+    use crate::error::SnapshotError;
+    use crate::snapshot::{ACCEPTED_INFERENCE_PRODUCERS, BURN_VERSION, Checkpoint};
     use burn::tensor::Device;
 
     /// A default-configuration model with keyed initialization, which leaves Flex's global RNG

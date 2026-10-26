@@ -4,12 +4,10 @@ use std::num::NonZeroUsize;
 
 use burn::tensor::{Device, Tensor, TensorData};
 use wasm_bindgen_test::{wasm_bindgen_test, wasm_bindgen_test_configure};
-use world_model::{
-    config::Field,
-    data::{DeviceTransitionBatchInput, ValidatedBatch},
-    dynamics::{
-        ConfigInput as DynamicsConfigInput, Init as DynamicsInit, Noise, NoiseKey, StreamId,
-    },
+use world_model::config::Field;
+use world_model::data::{DeviceTransitionBatchInput, ValidatedBatch};
+use world_model::dynamics::{
+    ConfigInput as DynamicsConfigInput, Init as DynamicsInit, Noise, NoiseKey, StreamId,
 };
 
 #[cfg(any(

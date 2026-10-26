@@ -8,14 +8,11 @@
 //! already outside the stable API, and a `legacy` feature would double the feature powerset that
 //! every gate checks. The recorded oracle below pins its random draw order, losses and gradients.
 
-use burn::tensor::activation::log_softmax;
+use burn::tensor::activation;
 use burn::tensor::{Device, Tensor, TensorData};
 
-use super::core::{
-    Dynamics, DynamicsConfig, StepInputs, check_sequence_shapes, encode_steps, latent_width,
-    mask_col, per_lane_mse, slice_step, teacher_forced,
-};
-use crate::distributions::{continue_bce, soft_latent_unimix};
+use super::core::{self, Dynamics, DynamicsConfig, StepInputs};
+use crate::distributions;
 use crate::error::ModelError;
 use crate::twohot::{Twohot, TwohotError};
 
@@ -121,14 +118,14 @@ fn run_sequence_inner(
         continues,
         mask,
     } = inputs;
-    let [batch, seq_len] = check_sequence_shapes(
+    let [batch, seq_len] = core::check_sequence_shapes(
         config,
         observations,
         actions,
         Some((rewards, continues, mask)),
         features,
     )?;
-    let latent = latent_width(config)?;
+    let latent = core::latent_width(config)?;
     let reward_codec = config
         .reward_twohot()
         .map_err(|_| ModelError::InvalidInput("reward two-hot grid is not representable"))?;
@@ -143,12 +140,12 @@ fn run_sequence_inner(
     let teacher_features = if let Some(features) = features {
         features
     } else {
-        encoded = encode_steps(model, observations.clone());
+        encoded = core::encode_steps(model, observations.clone());
         &encoded
     };
     let mut reward = Tensor::<1>::zeros([1], device);
     let mut continue_loss = Tensor::<1>::zeros([1], device);
-    let (recon, kl) = teacher_forced(
+    let (recon, kl) = core::teacher_forced(
         model,
         config,
         StepInputs {
@@ -163,16 +160,18 @@ fn run_sequence_inner(
         |step| {
             let (reward_hat, continue_logit) = model.reward_continue(step.state, step.action);
             let reward_loss = match &reward_two_hot {
-                None => per_lane_mse(reward_hat, slice_step(rewards, step.t, 1)),
+                None => core::per_lane_mse(reward_hat, core::slice_step(rewards, step.t, 1)),
                 Some(two_hot) => {
                     let bins = two_hot.dims()[2];
-                    two_hot_cross_entropy(reward_hat, slice_step(two_hot, step.t, bins))
+                    two_hot_cross_entropy(reward_hat, core::slice_step(two_hot, step.t, bins))
                 }
             };
-            let continue_t = slice_step(continues, step.t, 1);
+            let continue_t = core::slice_step(continues, step.t, 1);
             reward = reward.clone() + (reward_loss * step.mask.clone()).sum();
             continue_loss = continue_loss.clone()
-                + (continue_bce(continue_logit, continue_t, CONTINUE_POS_WEIGHT) * step.mask).sum();
+                + (distributions::continue_bce(continue_logit, continue_t, CONTINUE_POS_WEIGHT)
+                    * step.mask)
+                    .sum();
             Ok(())
         },
     )?;
@@ -195,33 +194,33 @@ fn run_sequence_inner(
                 || {
                     model
                         .encoder
-                        .forward(slice_step(observations, t, config.obs_dim))
+                        .forward(core::slice_step(observations, t, config.obs_dim))
                 },
-                |features| slice_step(features, t, features.dims()[2]),
+                |features| core::slice_step(features, t, features.dims()[2]),
             );
             let post_logits = model
                 .posterior
                 .forward(Tensor::cat(vec![h.clone(), feature], 1))
                 .reshape([batch, config.groups, config.classes]);
-            soft_latent_unimix(post_logits, config.unimix)
+            distributions::soft_latent_unimix(post_logits, config.unimix)
         } else {
             let prior_logits =
                 model
                     .prior
                     .forward(h.clone())
                     .reshape([batch, config.groups, config.classes]);
-            let z = soft_latent_unimix(prior_logits, config.unimix);
+            let z = distributions::soft_latent_unimix(prior_logits, config.unimix);
             let obs_hat = model
                 .decoder
                 .forward(Tensor::cat(vec![h.clone(), z.clone()], 1));
-            let obs_t = slice_step(observations, t, config.obs_dim);
-            let mask_t = mask_col(mask, t);
-            open_loop = open_loop + (per_lane_mse(obs_hat, obs_t) * mask_t).sum();
+            let obs_t = core::slice_step(observations, t, config.obs_dim);
+            let mask_t = core::mask_col(mask, t);
+            open_loop = open_loop + (core::per_lane_mse(obs_hat, obs_t) * mask_t).sum();
             z
         };
 
         if t + 1 < seq_len {
-            let gru_in = Tensor::cat(vec![z, slice_step(actions, t, config.n_actions)], 1);
+            let gru_in = Tensor::cat(vec![z, core::slice_step(actions, t, config.n_actions)], 1);
             h = model.gru.step(gru_in, h);
         }
     }
@@ -280,7 +279,7 @@ pub fn model_horizon_error(
             "model horizon warmup must be nonzero",
         ));
     }
-    let [batch, seq_len] = check_sequence_shapes(config, observations, actions, None, None)?;
+    let [batch, seq_len] = core::check_sequence_shapes(config, observations, actions, None, None)?;
     let dims = observations.dims();
     let steps = warmup
         .checked_add(horizon)
@@ -291,7 +290,7 @@ pub fn model_horizon_error(
             actual: dims.to_vec(),
         })?;
 
-    let features = encode_steps(
+    let features = core::encode_steps(
         model,
         observations
             .clone()
@@ -307,12 +306,12 @@ pub fn model_horizon_error(
     for t in 0..steps {
         let z = if t < warmup {
             // observe: posterior latent (soft/expected)
-            let feature = slice_step(&features, t, config.feature);
+            let feature = core::slice_step(&features, t, config.feature);
             let post_logits = model
                 .posterior
                 .forward(Tensor::cat(vec![h.clone(), feature], 1))
                 .reshape([batch, config.groups, config.classes]);
-            let z = soft_latent_unimix(post_logits, config.unimix);
+            let z = distributions::soft_latent_unimix(post_logits, config.unimix);
             if t == warmup - 1 {
                 frozen_pred = Some(
                     model
@@ -328,11 +327,11 @@ pub fn model_horizon_error(
                     .prior
                     .forward(h.clone())
                     .reshape([batch, config.groups, config.classes]);
-            let z = soft_latent_unimix(prior_logits, config.unimix);
+            let z = distributions::soft_latent_unimix(prior_logits, config.unimix);
             let obs_hat = model
                 .decoder
                 .forward(Tensor::cat(vec![h.clone(), z.clone()], 1));
-            let obs_t = slice_step(observations, t, config.obs_dim);
+            let obs_t = core::slice_step(observations, t, config.obs_dim);
             rolled[t - warmup] = scalar(mse(obs_hat, obs_t.clone()), "model horizon error")?;
             // `warmup >= 1` is checked above, so step `warmup - 1` captured the prediction.
             let frozen_hat = frozen_pred
@@ -346,7 +345,7 @@ pub fn model_horizon_error(
             // The diagnostic keeps the replay/action index unchanged: `a_t` is the action leaving
             // the state whose posterior/prior was read at step `t`, and advances the recursion to
             // `h_{t+1}`. Reward/continuation diagnostics, if added, must read this same `a_t`.
-            let action_t = slice_step(actions, t, config.n_actions);
+            let action_t = core::slice_step(actions, t, config.n_actions);
             let gru_in = Tensor::cat(vec![z, action_t], 1);
             h = model.gru.step(gru_in, h);
         }
@@ -398,7 +397,7 @@ fn two_hot_targets(
 /// `[batch, bins]` reward logits and their encoded targets.
 fn two_hot_cross_entropy(prediction: Tensor<2>, two_hot: Tensor<2>) -> Tensor<1> {
     let [batch, _] = prediction.dims();
-    (log_softmax(prediction, 1) * two_hot)
+    (activation::log_softmax(prediction, 1) * two_hot)
         .sum_dim(1)
         .neg()
         .reshape([batch])
@@ -432,7 +431,8 @@ fn mse<const D: usize>(prediction: Tensor<D>, target: Tensor<D>) -> Tensor<1> {
 mod legacy_sampling_oracle {
     use super::*;
     use burn::module::Module;
-    use rand::{RngExt, SeedableRng, rngs::StdRng};
+    use rand::rngs::StdRng;
+    use rand::{RngExt, SeedableRng};
     use std::fmt::Write as _;
 
     pub(super) fn fnv(hash: &mut u64, word: u32) {
@@ -827,7 +827,7 @@ mod legacy_sampling_oracle {
         let encoded = two_hot_targets(&rewards, &codec, &device).unwrap();
         assert_eq!(encoded.dims(), [batch, steps, 5]);
         for t in 0..steps {
-            let slice = bits(slice_step(&encoded, t, 5));
+            let slice = bits(core::slice_step(&encoded, t, 5));
             let mut expected = Vec::new();
             for b in 0..batch {
                 let mut out = vec![0.0f32; 5];

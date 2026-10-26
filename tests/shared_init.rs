@@ -1,4 +1,5 @@
-use world_model::{config::Init, dynamics};
+use world_model::config::Init;
+use world_model::dynamics;
 
 fn accepts_shared_init(_: Init) {}
 

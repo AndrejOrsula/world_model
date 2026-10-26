@@ -2,15 +2,11 @@
 
 mod common;
 
-use burn::{
-    module::{Module, ModuleVisitor, Param},
-    tensor::{Device, Tensor},
-};
+use burn::module::{Module, ModuleVisitor, Param};
+use burn::tensor::{Device, Tensor};
 use common::FlexRngGuard;
-use world_model::{
-    config::Field,
-    dynamics::{ConfigInput, Init},
-};
+use world_model::config::Field;
+use world_model::dynamics::{ConfigInput, Init};
 
 struct Values(Vec<Vec<f32>>);
 

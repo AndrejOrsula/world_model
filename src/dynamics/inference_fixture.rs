@@ -10,11 +10,10 @@
 //! goldens change when Burn does. [`write_inference_fixture`] wrote the files; the directory's
 //! `README.md` gives the command.
 
-use std::fmt::Write as _;
 use std::num::NonZeroUsize;
 
 use burn::tensor::{Device, Tensor, TensorData};
-use sha2::{Digest as _, Sha256};
+use sha2::Sha256;
 
 use super::config::{ConfigInput, ResolvedConfig};
 use super::model::{Init, Model};
@@ -68,6 +67,8 @@ fn fixture_config() -> ResolvedConfig {
 }
 
 fn sha256(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+
     Sha256::digest(bytes)
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -91,6 +92,8 @@ fn inputs(len: usize, offset: usize) -> Vec<f32> {
 
 /// Appends `tensor`'s dims, then its `f32` bits, one line per row of its last axis.
 fn push_bits<const D: usize>(out: &mut String, label: &str, tensor: Tensor<D>) {
+    use std::fmt::Write as _;
+
     let dims = tensor.dims();
     let width = dims[D - 1];
     writeln!(out, "{label} dims {dims:?}").unwrap();

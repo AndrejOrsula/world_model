@@ -15,6 +15,9 @@ include = [
     "LICENSE-MIT",
     "NOTICE",
     "src/**",
+    # Embedded by `src/dynamics/inference_fixture.rs`'s unit tests, so the archive's own tests build.
+    "/tests/fixtures/inference/*/manifest.json",
+    "/tests/fixtures/inference/*/weights.safetensors",
 ]
 
 [features]

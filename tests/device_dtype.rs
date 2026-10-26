@@ -21,11 +21,11 @@ fn builders_reject_a_device_without_f32_float_defaults() {
     };
 
     let dynamics = DynamicsConfigInput::resolve_layers(&[]).unwrap();
-    assert_eq!(dynamics.build_model(&device).err(), Some(expected.clone()));
+    assert_eq!(dynamics.build_model(&device).err(), Some(expected));
     assert_eq!(
         dynamics
             .build_model_with_init(&device, DynamicsInit::Keyed(NoiseKey::new(3)))
             .err(),
-        Some(expected.clone())
+        Some(expected)
     );
 }

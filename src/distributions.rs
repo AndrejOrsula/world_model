@@ -163,9 +163,16 @@ pub(crate) fn sample_categorical(probs: Tensor<3>, draws: Tensor<1>) -> Tensor<3
         .float()
 }
 
-/// KL(post‖prior) summed over groups (one budget for the latent) with KL
-/// balancing + free bits, returned PER LANE as `[batch]` so the caller can mask
-/// padded steps before reducing.
+/// Balanced KL between posteriors and priors with logits shaped
+/// `[batch, groups, classes]`. The caller must provide matching shapes and
+/// validate finite, nonnegative `free_bits` and finite `balance` in `[0, 1]`;
+/// this function does not validate these inputs. Burn may broadcast compatible
+/// tensor axes during elementwise operations, while incompatible shapes or an
+/// expanded result that cannot be reshaped to `[batch]` may panic. For each
+/// lane, this sums class KLs and then group KLs, clamps the resulting lane total
+/// to `free_bits` independently for the dynamics and representation terms,
+/// then weights them by `balance` and `1.0 - balance`, respectively. Returns
+/// `[batch]` so callers can mask padded steps before reducing.
 pub fn kl_balanced(
     post_logits: Tensor<3>,
     prior_logits: Tensor<3>,
@@ -177,11 +184,15 @@ pub fn kl_balanced(
     })
 }
 
-/// Unimix variant of [`kl_balanced`]: both sides are the `(1-u)·softmax + u/classes`
-/// categoricals the latent is sampled from ([`straight_through_unimix`]; a
-/// `OneHot(logits, unimix)`), so the KL measures the distributions actually in use. Detaching
-/// happens on the logits, before mixing. `unimix <= 0.0` short-circuits to
-/// [`kl_balanced`] VERBATIM (byte-identical).
+/// Unimix variant of [`kl_balanced`]. The caller must provide matching logits shapes
+/// `[batch, groups, classes]` and validate finite, nonnegative `free_bits`, finite `balance` in
+/// `[0, 1]`, and finite `unimix` in `[0, 1)`; these inputs are not validated here. Burn may
+/// broadcast compatible axes during elementwise operations; incompatible shapes or an expanded
+/// result that cannot be reshaped to `[batch]` may panic. Each distribution is
+/// `(1-u)·softmax + u/classes`, matching the categoricals used by [`straight_through_unimix`] and
+/// `OneHot(logits, unimix)`. It uses the same per-lane class and group sums, separate `free_bits`
+/// clamps, and `balance` weighting as [`kl_balanced`]. Detaching happens on the logits, before
+/// mixing. `unimix <= 0.0` short-circuits to [`kl_balanced`] VERBATIM (byte-identical).
 pub fn kl_balanced_unimix(
     post_logits: Tensor<3>,
     prior_logits: Tensor<3>,
@@ -228,8 +239,11 @@ fn balanced_kl(
 /// the many surviving steps.
 ///
 /// The caller must provide matching `[batch, width]` tensors, finite binary targets (`0.0` or
-/// `1.0`), and a finite nonnegative `pos_weight`. The class weight scales the whole BCE term, so a
-/// soft target is not a per-class weighting.
+/// `1.0`), and a finite nonnegative `pos_weight`; this function does not validate these inputs.
+/// Burn may broadcast compatible tensor axes during elementwise operations, while incompatible
+/// shapes or an expanded result that cannot be reshaped to `[batch]` may panic. The loss is
+/// averaged over the `width` axis, so each lane returns the mean over its continuation entries.
+/// The class weight scales the whole BCE term, so a soft target is not a per-class weighting.
 pub fn continue_bce(logit: Tensor<2>, target: Tensor<2>, pos_weight: f64) -> Tensor<1> {
     let [batch, _] = logit.dims();
     // bce = max(l,0) - l*t + log(1 + exp(-|l|))
@@ -246,15 +260,17 @@ pub fn continue_bce(logit: Tensor<2>, target: Tensor<2>, pos_weight: f64) -> Ten
 
 #[cfg(all(test, feature = "flex"))]
 mod soft_unimix_tests {
-    use super::*;
-    use burn::tensor::{Device, TensorData};
-    use rand::{Rng, RngExt, SeedableRng, rngs::StdRng};
-    use std::{
-        future::Future,
-        sync::Arc,
-        task::{Context, Poll, Wake, Waker},
-        thread,
+    use super::{
+        ModelError, categorical_probs, sample_categorical, soft_latent_unimix,
+        straight_through_unimix, straight_through_unimix_async,
     };
+    use burn::tensor::{Device, Tensor, TensorData};
+    use rand::rngs::StdRng;
+    use rand::{Rng, RngExt, SeedableRng};
+    use std::future::Future;
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Wake, Waker};
+    use std::thread;
 
     #[test]
     fn categorical_row_without_positive_mass_keeps_the_last_class() {
@@ -516,8 +532,8 @@ mod soft_unimix_tests {
 
 #[cfg(all(test, feature = "flex"))]
 mod categorical_boundary_tests {
-    use super::*;
-    use burn::tensor::{Device, TensorData};
+    use super::sample_categorical;
+    use burn::tensor::{Device, Tensor, TensorData};
 
     #[test]
     fn inverse_cdf_class_boundaries_select_the_following_class() {

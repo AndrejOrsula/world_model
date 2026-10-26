@@ -4,33 +4,63 @@
 //! the weights, the model revision and the optimizer parameter IDs, so each mutation, and so
 //! each accepted and rejected count, depends only on the seed and the enabled features.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
 
-use world_model::{
-    data::{
-        ActionSchema, BatchShape, ContinuationConvention, DataLimits, PackedTargetBlock,
-        TransitionBatchInput, TransitionDataInput, TransitionMetadata, ValidatedBatch,
-        ValidatedTransitionBatch,
-    },
-    error::DataError,
-};
+use world_model::data::ActionSchema;
+use world_model::data::BatchShape;
+use world_model::data::ContinuationConvention;
+use world_model::data::DataLimits;
+use world_model::data::PackedTargetBlock;
+use world_model::data::TransitionBatchInput;
+use world_model::data::TransitionDataInput;
+use world_model::data::TransitionMetadata;
+use world_model::data::ValidatedBatch;
+use world_model::data::ValidatedTransitionBatch;
+use world_model::error::DataError;
 
 #[cfg(all(feature = "checkpoint", feature = "flex"))]
 use burn::tensor::Device;
 #[cfg(all(feature = "checkpoint", feature = "flex"))]
-use serde_json::{Value, json};
+use serde_json::Value;
 #[cfg(all(feature = "checkpoint", feature = "flex"))]
-use world_model::{
-    config::Field,
-    dynamics::{ConfigInput, Init, Model, NoiseKey, ResolvedConfig},
-    error::SnapshotError,
-    snapshot::{ACCEPTED_INFERENCE_PRODUCERS, Checkpoint},
-};
+use serde_json::json;
+#[cfg(all(feature = "checkpoint", feature = "flex"))]
+use world_model::config::Field;
+#[cfg(all(feature = "checkpoint", feature = "flex"))]
+use world_model::dynamics::ConfigInput;
 #[cfg(all(feature = "flex", feature = "training", feature = "checkpoint"))]
-use world_model::{
-    dynamics::{Fitter, Noise, Recipe, StreamId},
-    snapshot::{RngSnapshot, SnapshotLimits, StreamCursor, TrainerCheckpoint, TrainerStream},
-};
+use world_model::dynamics::Fitter;
+#[cfg(all(feature = "checkpoint", feature = "flex"))]
+use world_model::dynamics::Init;
+#[cfg(all(feature = "checkpoint", feature = "flex"))]
+use world_model::dynamics::Model;
+#[cfg(all(feature = "flex", feature = "training", feature = "checkpoint"))]
+use world_model::dynamics::Noise;
+#[cfg(all(feature = "checkpoint", feature = "flex"))]
+use world_model::dynamics::NoiseKey;
+#[cfg(all(feature = "flex", feature = "training", feature = "checkpoint"))]
+use world_model::dynamics::Recipe;
+#[cfg(all(feature = "checkpoint", feature = "flex"))]
+use world_model::dynamics::ResolvedConfig;
+#[cfg(all(feature = "flex", feature = "training", feature = "checkpoint"))]
+use world_model::dynamics::StreamId;
+#[cfg(all(feature = "checkpoint", feature = "flex"))]
+use world_model::error::SnapshotError;
+#[cfg(all(feature = "checkpoint", feature = "flex"))]
+use world_model::snapshot::ACCEPTED_INFERENCE_PRODUCERS;
+#[cfg(all(feature = "checkpoint", feature = "flex"))]
+use world_model::snapshot::Checkpoint;
+#[cfg(all(feature = "flex", feature = "training", feature = "checkpoint"))]
+use world_model::snapshot::RngSnapshot;
+#[cfg(all(feature = "flex", feature = "training", feature = "checkpoint"))]
+use world_model::snapshot::SnapshotLimits;
+#[cfg(all(feature = "flex", feature = "training", feature = "checkpoint"))]
+use world_model::snapshot::StreamCursor;
+#[cfg(all(feature = "flex", feature = "training", feature = "checkpoint"))]
+use world_model::snapshot::TrainerCheckpoint;
+#[cfg(all(feature = "flex", feature = "training", feature = "checkpoint"))]
+use world_model::snapshot::TrainerStream;
 
 const SEED: u64 = 0x0054_5eed;
 
@@ -770,7 +800,8 @@ fn small_config(hidden: usize) -> ResolvedConfig {
 
 #[cfg(all(feature = "checkpoint", feature = "flex"))]
 fn digest(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
+    use sha2::Digest;
+    use sha2::Sha256;
     Sha256::digest(bytes)
         .iter()
         .fold(String::new(), |mut text, byte| {

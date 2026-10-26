@@ -4,11 +4,20 @@ use crate::internal::random::NoiseKey;
 #[derive(Clone, Debug, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
+/// One layer's operation for a configuration field.
+///
+/// Layers are applied in slice order. `Inherit` leaves the value and provenance from the
+/// previous layer unchanged; each other variant replaces both. The field's resolver determines
+/// whether `ResetDefault` and `Clear` are accepted and what value they produce.
 pub enum Field<T> {
+    /// Keep the value and provenance established by defaults or earlier layers.
     #[default]
     Inherit,
+    /// Set the field to this value.
     Set(T),
+    /// When accepted, restore the resolver-defined default, or unset a derived field.
     ResetDefault,
+    /// Remove an optional value; required fields reject this operation.
     Clear,
 }
 
@@ -22,26 +31,42 @@ pub enum Init {
     Keyed(NoiseKey),
 }
 
-/// Identifies where a resolved configuration value came from.
+/// Identifies the source of a field's final resolution operation.
+///
+/// `Default` means no layer supplied a non-inherited operation. `Layer` contains the
+/// zero-based index in the slice passed to the resolver; later non-inherited operations replace
+/// earlier ones and their provenance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ConfigOrigin {
+    /// The field's resolver-defined starting value remains in effect.
     Default,
+    /// A non-inherited operation from this zero-based configuration layer supplied the result.
     Layer(usize),
 }
 
-/// Describes the operation that supplied a resolved configuration value.
+/// Describes the final operation recorded for a resolved configuration field.
+///
+/// `Default` indicates that every layer inherited. Other variants identify the last
+/// non-inherited operation, even when `ResetDefault` or `Clear` leaves the field unset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FieldOperation {
+    /// No layer changed the resolver's starting value.
     Default,
+    /// A layer supplied a value with [`Field::Set`].
     Set,
+    /// A layer applied [`Field::ResetDefault`].
     ResetDefault,
-    /// Removed an optional value; required fields reject `Clear`.
+    /// A layer applied [`Field::Clear`], removing an optional value. Required fields reject it.
     Clear,
 }
 
-/// Provenance for one resolved configuration field.
+/// Provenance for one field processed by a configuration resolver.
+///
+/// An entry is recorded for every field reached on successful resolution, including fields
+/// whose resolved value is unset. Its origin and operation describe the final layer operation,
+/// or the resolver's starting value when all layers inherit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ResolutionEntry {
@@ -63,14 +88,17 @@ impl ResolutionEntry {
         }
     }
 
+    /// The resolver's name for this field.
     pub fn field(&self) -> &'static str {
         self.field
     }
 
+    /// The final non-inherited operation, or [`FieldOperation::Default`] if none was applied.
     pub fn operation(&self) -> FieldOperation {
         self.operation
     }
 
+    /// The source of the final operation; layer indices are zero-based.
     pub fn origin(&self) -> ConfigOrigin {
         self.origin
     }
@@ -81,7 +109,10 @@ impl ResolutionEntry {
     }
 }
 
-/// Generic provenance report for a resolved configuration.
+/// Provenance for the fields processed during a successful configuration resolution.
+///
+/// Entries follow the resolver's field declaration order. The report describes resolution
+/// operations, not field values: a field can have an entry even when its value is unset.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ResolutionReport {
@@ -105,19 +136,25 @@ impl ResolutionReport {
         self.entries.iter().find(|entry| entry.field == field)
     }
 
+    /// The source of `field`'s final operation, or `None` if the report has no such field.
     pub fn origin(&self, field: &str) -> Option<ConfigOrigin> {
         self.entry(field).map(ResolutionEntry::origin)
     }
 
+    /// The final operation for `field`, or `None` if the report has no such field.
     pub fn operation(&self, field: &str) -> Option<FieldOperation> {
         self.entry(field).map(ResolutionEntry::operation)
     }
 
-    /// Every entry, in the family's declaration order.
+    /// Every recorded field entry, in the family's declaration order.
     pub fn fields(&self) -> &[ResolutionEntry] {
         &self.entries
     }
 
+    /// Version label for the defaults and resolution contract used to build this report.
+    ///
+    /// The label is supplied by the resolving configuration family. It identifies that
+    /// family's defaults contract; it does not version this report's serialized form.
     pub const fn defaults_version(&self) -> &'static str {
         self.defaults_version
     }
@@ -129,12 +166,12 @@ enum Outcome<T> {
     Reject,
 }
 
-/// One family's layered resolution: fields resolve one at a time in the family's declaration
-/// order, and within a field the layers apply in order, each non-[`Field::Inherit`] operation
-/// replacing the value and its provenance. Every family resolves through these rules; families
-/// differ only in which rule each field declares, so an empty layer list simply leaves every
-/// field at its start value. The first rejected operation, in field order and then layer order,
-/// is the error.
+/// Resolves fields for one family over an ordered slice of configuration layers.
+///
+/// Fields resolve one at a time in the family's declaration order. For each field, layers are
+/// applied in slice order; each non-[`Field::Inherit`] operation replaces the value and its
+/// provenance. An empty layer slice leaves each field at its resolver-defined starting value.
+/// The first rejected operation, in field order and then layer order, is the error.
 pub(crate) struct LayeredResolution<'a, L> {
     layers: &'a [L],
     entries: Vec<ResolutionEntry>,
@@ -166,7 +203,7 @@ impl<'a, L> LayeredResolution<'a, L> {
         Ok(resolved.unwrap_or(default))
     }
 
-    /// An optional field: starts at, resets to and clears to `default`.
+    /// Resolve an optional field that starts at, resets to, and clears to `default`.
     pub(crate) fn optional<T: Clone>(
         &mut self,
         field: &'static str,
@@ -183,8 +220,11 @@ impl<'a, L> LayeredResolution<'a, L> {
         Ok(resolved.unwrap_or(default))
     }
 
-    /// A field the family derives when no layer sets it: starts unset, `ResetDefault` unsets it
-    /// again, and `Clear` is rejected because the derived value cannot be removed.
+    /// Resolve a field whose family derives a value when layers leave it unset.
+    ///
+    /// The field starts unset, `ResetDefault` unsets it again, and `Clear` is rejected because
+    /// the derived value cannot be removed. `None` on success means the family should derive it
+    /// after resolving the fields it depends on.
     pub(crate) fn derived<T: Clone>(
         &mut self,
         field: &'static str,

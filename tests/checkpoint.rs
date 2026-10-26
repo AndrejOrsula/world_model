@@ -3,14 +3,17 @@
 mod common;
 
 use burn::tensor::{Device, Tensor, TensorData};
-use common::bits;
-use world_model::{
-    config::Field,
-    dynamics::{ConfigInput, ResolvedConfig},
-    dynamics::{Init, Model, Noise, NoiseKey, StreamId},
-    error::SnapshotError,
-    snapshot::{Checkpoint, SnapshotLimits},
-};
+use world_model::config::Field;
+use world_model::dynamics::ConfigInput;
+use world_model::dynamics::Init;
+use world_model::dynamics::Model;
+use world_model::dynamics::Noise;
+use world_model::dynamics::NoiseKey;
+use world_model::dynamics::ResolvedConfig;
+use world_model::dynamics::StreamId;
+use world_model::error::SnapshotError;
+use world_model::snapshot::Checkpoint;
+use world_model::snapshot::SnapshotLimits;
 
 /// A model with keyed initialization, which leaves Flex's global RNG alone. Loading a checkpoint
 /// still draws from it (the load builds a compatibility-initialized model first), but no
@@ -83,12 +86,12 @@ fn action_free_checkpoint_roundtrips_exactly_and_forecasts_zero_width_actions() 
         .forecast_mean_field(&restored_posterior, actions.clone())
         .unwrap();
     assert_eq!(
-        bits(mean.future_observations),
-        bits(restored_mean.future_observations)
+        common::bits(mean.future_observations),
+        common::bits(restored_mean.future_observations)
     );
     assert_eq!(
-        bits(mean.future_latents),
-        bits(restored_mean.future_latents)
+        common::bits(mean.future_latents),
+        common::bits(restored_mean.future_latents)
     );
     let sampled = model
         .forecast_sampled(
@@ -107,12 +110,12 @@ fn action_free_checkpoint_roundtrips_exactly_and_forecasts_zero_width_actions() 
         )
         .unwrap();
     assert_eq!(
-        bits(sampled.future_observations),
-        bits(restored_sampled.future_observations)
+        common::bits(sampled.future_observations),
+        common::bits(restored_sampled.future_observations)
     );
     assert_eq!(
-        bits(sampled.future_latents),
-        bits(restored_sampled.future_latents)
+        common::bits(sampled.future_latents),
+        common::bits(restored_sampled.future_latents)
     );
 }
 
@@ -185,8 +188,14 @@ fn safetensors_checkpoint_roundtrips_weights_revision_and_forecast() {
     let b = restored
         .forecast_mean_field(&restored_posterior, actions)
         .unwrap();
-    assert_eq!(bits(a.future_observations), bits(b.future_observations));
-    assert_eq!(bits(a.future_latents), bits(b.future_latents));
+    assert_eq!(
+        common::bits(a.future_observations),
+        common::bits(b.future_observations)
+    );
+    assert_eq!(
+        common::bits(a.future_latents),
+        common::bits(b.future_latents)
+    );
 }
 
 #[test]
@@ -533,11 +542,15 @@ fn checkpoint_rejects_configuration_mismatch() {
 #[cfg(feature = "training")]
 #[test]
 fn trainer_ingress_rejects_bad_progress_optimizer_payload_and_rng_cursors() {
-    use world_model::{
-        dynamics::{Fitter, NoiseKey, Recipe, StreamId},
-        error::SnapshotError,
-        snapshot::{RngSnapshot, SnapshotLimits, StreamCursor, TrainerCheckpoint, TrainerStream},
-    };
+    use world_model::dynamics::Fitter;
+    use world_model::dynamics::NoiseKey;
+    use world_model::dynamics::Recipe;
+    use world_model::dynamics::StreamId;
+    use world_model::error::SnapshotError;
+    use world_model::snapshot::RngSnapshot;
+    use world_model::snapshot::StreamCursor;
+    use world_model::snapshot::TrainerCheckpoint;
+    use world_model::snapshot::TrainerStream;
 
     let device = Device::flex().autodiff();
     let config = ConfigInput::resolve_layers(&[]).unwrap();

@@ -42,6 +42,10 @@ pub enum SnapshotKind {
 }
 
 /// Stable format identity available even when serialization codecs are disabled.
+///
+/// A descriptor identifies a model family, payload kind, and format version. The fields are
+/// private so callers can use the supported constants without constructing unsupported
+/// combinations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct SnapshotDescriptor {
@@ -51,30 +55,39 @@ pub struct SnapshotDescriptor {
 }
 
 impl SnapshotDescriptor {
+    /// Version 1 inference snapshot descriptor for the dynamics model family.
     pub const DYNAMICS_INFERENCE_V1: Self = Self {
         family: SnapshotFamily::Dynamics,
         kind: SnapshotKind::Inference,
         version: 1,
     };
 
+    /// Version 1 trainer snapshot descriptor for the dynamics model family.
     pub const DYNAMICS_TRAINER_V1: Self = Self {
         family: SnapshotFamily::Dynamics,
         kind: SnapshotKind::Trainer,
         version: 1,
     };
 
+    /// Model family identified by this descriptor.
     pub const fn family(self) -> SnapshotFamily {
         self.family
     }
 
+    /// Payload role identified by this descriptor.
     pub const fn kind(self) -> SnapshotKind {
         self.kind
     }
 
+    /// Snapshot format version identified by this descriptor.
     pub const fn version(self) -> u32 {
         self.version
     }
 
+    /// Stable format name associated with this payload kind.
+    ///
+    /// Returns `world_model.inference` for inference snapshots and `world_model.trainer` for
+    /// trainer snapshots. The family and version are separate descriptor fields.
     pub const fn format_name(self) -> &'static str {
         match self.kind {
             SnapshotKind::Inference => "world_model.inference",
@@ -84,6 +97,11 @@ impl SnapshotDescriptor {
 }
 
 #[cfg(feature = "checkpoint")]
+/// Validated inference snapshot manifest and weights payload.
+///
+/// The manifest is JSON and the weights are the opaque serialized model payload. Public
+/// ingestion validates the manifest, payload metadata, digest, and configured byte limit before
+/// constructing this container.
 #[derive(Clone, Debug)]
 pub struct Checkpoint {
     pub(crate) manifest: String,
@@ -92,6 +110,11 @@ pub struct Checkpoint {
 
 #[derive(Clone, Debug)]
 #[cfg(all(feature = "training", feature = "checkpoint"))]
+/// Validated trainer snapshot manifest and optimizer payload.
+///
+/// The manifest is JSON and the optimizer bytes contain the serialized trainer state. Public
+/// ingestion validates the manifest, payload length and digest, and configured byte limit before
+/// constructing this container.
 pub struct TrainerCheckpoint {
     pub(crate) manifest: String,
     pub(crate) optimizer: Vec<u8>,
@@ -99,12 +122,20 @@ pub struct TrainerCheckpoint {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
+/// Maximum payload sizes accepted when loading snapshots.
+///
+/// Both values are byte counts: `max_weights_bytes` applies to inference weights and
+/// `max_optimizer_bytes` applies to trainer optimizer data. Defaults are 1 GiB and 3 GiB,
+/// respectively. These limits do not change snapshot contents or serialized formats.
 pub struct SnapshotLimits {
+    /// Maximum inference weights payload size, in bytes.
     pub max_weights_bytes: usize,
+    /// Maximum trainer optimizer payload size, in bytes.
     pub max_optimizer_bytes: usize,
 }
 
 impl Default for SnapshotLimits {
+    /// Returns limits of 1 GiB for inference weights and 3 GiB for trainer optimizer data.
     fn default() -> Self {
         Self {
             max_weights_bytes: DEFAULT_MAX_WEIGHTS_BYTES,
@@ -114,12 +145,14 @@ impl Default for SnapshotLimits {
 }
 
 impl SnapshotLimits {
+    /// Sets the maximum inference weights payload size, in bytes.
     #[must_use]
     pub const fn with_max_weights_bytes(mut self, max_weights_bytes: usize) -> Self {
         self.max_weights_bytes = max_weights_bytes;
         self
     }
 
+    /// Sets the maximum trainer optimizer payload size, in bytes.
     #[must_use]
     pub const fn with_max_optimizer_bytes(mut self, max_optimizer_bytes: usize) -> Self {
         self.max_optimizer_bytes = max_optimizer_bytes;
@@ -140,6 +173,10 @@ pub struct RngSnapshot {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg(all(feature = "training", feature = "checkpoint"))]
+/// Position of one keyed random stream in a trainer checkpoint.
+///
+/// The stream and stream ID select the random substream; `next_counter` records the counter to
+/// use for its next draw when training resumes.
 pub struct StreamCursor {
     pub(crate) stream: TrainerStream,
     pub(crate) id: crate::internal::random::StreamId,

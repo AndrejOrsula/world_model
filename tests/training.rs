@@ -2,17 +2,16 @@
 
 mod common;
 
-use burn::tensor::Device;
-use common::block_on;
-use world_model::{
-    config::Field,
-    data::{
-        ActionSchema, BatchShape, PackedTargetBlock, TransitionBatchInput, TransitionDataInput,
-        TransitionMetadata, ValidatedTransitionBatch,
-    },
-    dynamics::{ConfigInput, Fitter, Init, Noise, NoiseKey, Objective, Recipe, StreamId},
-    error::{FitError, ModelError},
+use burn::tensor::{Device, Tensor};
+use world_model::config::Field;
+use world_model::data::{
+    ActionSchema, BatchShape, PackedTargetBlock, TransitionBatchInput, TransitionDataInput,
+    TransitionMetadata, ValidatedTransitionBatch,
 };
+use world_model::dynamics::{
+    ConfigInput, Fitter, Init, Noise, NoiseKey, Objective, Recipe, StreamId,
+};
+use world_model::error::{FitError, ModelError};
 
 fn layers() -> ConfigInput {
     let mut layer = ConfigInput::default();
@@ -257,7 +256,7 @@ fn one_step_updates_revision_and_emits_finite_async_report() {
     assert_eq!(fitter.fit_steps(), 1);
     assert_ne!(previous_revision, outcome.revision);
     assert_eq!(outcome.revision, fitter.model().revision());
-    let report = block_on(outcome.loss_report()).unwrap();
+    let report = common::block_on(outcome.loss_report()).unwrap();
     assert!(report.reconstruction.is_finite());
     assert!(report.kl.is_finite());
     assert!(report.reconstruction >= 0.0);
@@ -357,7 +356,7 @@ fn step_changes_active_weights_and_leaves_excluded_heads_unchanged() {
     assert!(saw_continue, "continuation head weights were not inspected");
 }
 
-fn tensor_bits(tensor: burn::tensor::Tensor<1>) -> Vec<u32> {
+fn tensor_bits(tensor: Tensor<1>) -> Vec<u32> {
     tensor
         .into_data()
         .try_to_vec::<f32>()
@@ -745,8 +744,8 @@ fn overflowing_finite_batch_is_rejected_without_mutation() {
             0 => fitter.step(&huge, noise(1)),
             1 => fitter.step_checked(&huge, noise(1)),
             2 => fitter.step_prepared(&prepared, noise(1)),
-            3 => block_on(fitter.step_checked_async(&huge, noise(1))),
-            _ => block_on(fitter.step_prepared_checked_async(&prepared, noise(1))),
+            3 => common::block_on(fitter.step_checked_async(&huge, noise(1))),
+            _ => common::block_on(fitter.step_prepared_checked_async(&prepared, noise(1))),
         };
         assert!(
             matches!(result, Err(FitError::NonFiniteTotal)),
@@ -781,14 +780,15 @@ fn checked_async_and_prepared_updates_match_sync() {
     for stream in 0..3 {
         let previous = asynchronous.model().revision();
         let a = sync.step_checked(&data, noise(stream)).unwrap();
-        let b = block_on(asynchronous.step_checked_async(&data, noise(stream))).unwrap();
-        let c = block_on(prepared.step_prepared_checked_async(&uploaded, noise(stream))).unwrap();
+        let b = common::block_on(asynchronous.step_checked_async(&data, noise(stream))).unwrap();
+        let c = common::block_on(prepared.step_prepared_checked_async(&uploaded, noise(stream)))
+            .unwrap();
         assert_ne!(previous, b.revision);
         assert_eq!(asynchronous.model().revision(), b.revision);
         assert_eq!(asynchronous.fit_steps(), stream + 1);
-        let report = block_on(a.loss_report()).unwrap();
-        assert_eq!(report, block_on(b.loss_report()).unwrap());
-        assert_eq!(report, block_on(c.loss_report()).unwrap());
+        let report = common::block_on(a.loss_report()).unwrap();
+        assert_eq!(report, common::block_on(b.loss_report()).unwrap());
+        assert_eq!(report, common::block_on(c.loss_report()).unwrap());
         #[cfg(feature = "checkpoint")]
         {
             let weights = sync.model().save_checkpoint().unwrap();

@@ -3,7 +3,7 @@ use burn::module::Module;
 use burn::module::Param;
 use burn::nn::conv::{Conv2d, Conv2dConfig};
 use burn::nn::{Linear, LinearConfig, PaddingConfig2d};
-use burn::tensor::activation::{relu, sigmoid, tanh};
+use burn::tensor::activation;
 use burn::tensor::{Device, Tensor};
 
 /// Two-layer MLP head (`ReLU` hidden).
@@ -58,8 +58,13 @@ impl Mlp {
             fc2: keyed_linear(hidden, d_out, device, key, stream, &format!("{path}.fc2")),
         }
     }
+    /// Maps `x:[batch, d_in]` to `[batch, d_out]`, with a `ReLU` hidden layer.
+    ///
+    /// The configured layer widths determine the expected input and output widths.
+    /// This method does not validate tensor dimensions; incompatible shapes may
+    /// panic in Burn's tensor operations.
     pub fn forward(&self, x: Tensor<2>) -> Tensor<2> {
-        self.fc2.forward(relu(self.fc1.forward(x)))
+        self.fc2.forward(activation::relu(self.fc1.forward(x)))
     }
 }
 
@@ -188,8 +193,8 @@ impl ConvEncoder {
 
     /// `img:[batch, channels, height, width] -> [batch, latent]` (pre-activation).
     pub fn forward(&self, img: Tensor<4>) -> Tensor<2> {
-        let x = relu(self.conv1.forward(img));
-        let x = relu(self.conv2.forward(x));
+        let x = activation::relu(self.conv1.forward(img));
+        let x = activation::relu(self.conv2.forward(x));
         let [b, c, h, w] = x.dims();
         self.head.forward(x.reshape([b, c * h * w]))
     }
@@ -211,6 +216,12 @@ pub enum LatentEncoder {
     Mixed(MixedEncoder),
 }
 impl LatentEncoder {
+    /// Encodes `obs:[batch, input_width]` to `[batch, latent]`.
+    ///
+    /// `input_width` is the configured MLP width for `Vector`, the configured
+    /// `channels * height * width` for `Pixel`, or the packed flat width for
+    /// `Mixed`. This method does not validate tensor dimensions; incompatible
+    /// shapes may panic in Burn's tensor operations.
     pub fn forward(&self, obs: Tensor<2>) -> Tensor<2> {
         match self {
             Self::Vector(mlp) => mlp.forward(obs),
@@ -401,7 +412,13 @@ impl MixedEncoder {
         })
     }
 
-    /// `obs:[batch, flat_dim] -> [batch, latent]`.
+    /// Encodes the packed observation `obs:[batch, flat_dim]` to `[batch, latent]`.
+    ///
+    /// Components occupy contiguous ranges in `parts` order. The compatibility
+    /// constructor validates those ranges; callers constructing an encoder
+    /// directly must preserve them. This method does not validate the runtime
+    /// observation width, and incompatible shapes may panic in Burn's slicing or
+    /// tensor operations.
     pub fn forward(&self, obs: Tensor<2>) -> Tensor<2> {
         let batch = obs.dims()[0];
         let features = self
@@ -479,12 +496,15 @@ impl GruCell {
         }
     }
     /// `x:[B,d_in], h:[B,d_hidden] -> h':[B,d_hidden]`.
+    ///
+    /// This method does not validate input widths or matching batch sizes;
+    /// incompatible shapes may panic in Burn's tensor operations.
     pub fn step(&self, x: Tensor<2>, h: Tensor<2>) -> Tensor<2> {
         let xh = Tensor::cat(vec![x.clone(), h.clone()], 1);
-        let z = sigmoid(self.update.forward(xh.clone()));
-        let r = sigmoid(self.reset.forward(xh));
+        let z = activation::sigmoid(self.update.forward(xh.clone()));
+        let r = activation::sigmoid(self.reset.forward(xh));
         let xr = Tensor::cat(vec![x, r.mul(h.clone())], 1);
-        let n = tanh(self.candidate.forward(xr));
+        let n = activation::tanh(self.candidate.forward(xr));
         // h' = (1 - z) * n + z * h
         z.clone().neg().add_scalar(1.0).mul(n) + z.mul(h)
     }

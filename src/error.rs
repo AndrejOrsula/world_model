@@ -1,6 +1,7 @@
 use thiserror::Error;
 
-#[derive(Debug, Error, Clone, PartialEq, Eq)]
+/// Errors raised while validating or resolving model configuration.
+#[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ConfigError {
     #[error("configuration field {field} has invalid value: {reason}")]
@@ -14,7 +15,8 @@ pub enum ConfigError {
     ClearRequired { field: &'static str },
 }
 
-#[derive(Debug, Error, Clone, PartialEq, Eq)]
+/// Errors raised while validating objective configuration or computing its terms.
+#[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ObjectiveError {
     #[error("objective field {field} has invalid value: {reason}")]
@@ -25,7 +27,8 @@ pub enum ObjectiveError {
 }
 
 #[cfg(feature = "training")]
-#[derive(Debug, Error, Clone, PartialEq)]
+/// Errors raised while validating a training recipe.
+#[derive(Debug, Error, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub enum RecipeError {
     #[error("recipe field {field} must be finite and nonnegative")]
@@ -34,6 +37,7 @@ pub enum RecipeError {
     InvalidLearningRate,
 }
 
+/// Errors raised while validating input data and tensor readbacks.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DataError {
@@ -55,17 +59,22 @@ pub enum DataError {
     TensorReadback { field: &'static str },
 }
 
+/// Errors raised by model operations, including incompatible inputs and recurrent state.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ModelError {
+    /// A carry or posterior was created before the model's weights changed.
     #[error("carry belongs to a different model weight revision")]
     StaleCarry,
+    /// A carry or posterior's configuration digest differs from the current model's digest.
     #[error(
         "state configuration digest {actual:#034x} does not match model configuration {expected:#034x}"
     )]
     ConfigMismatch { expected: u128, actual: u128 },
+    /// A carry or posterior's semantic configuration identity differs from the model's.
     #[error("state configuration identity does not match the model configuration")]
     SemanticIdentityMismatch,
+    /// An input tensor or recurrent state is on a different device or autodiff mode.
     #[error("carry belongs to a different device")]
     DeviceMismatch,
     #[error("invalid model input: {0}")]
@@ -83,6 +92,7 @@ pub enum ModelError {
 }
 
 #[cfg(feature = "checkpoint")]
+/// Errors raised while reading, validating, or writing model and trainer checkpoints.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum SnapshotError {
@@ -114,6 +124,7 @@ pub enum SnapshotError {
     Optimizer { reason: String },
     #[error("trainer checkpoint is missing optimizer state for parameter {path:?}")]
     MissingOptimizerState { path: String },
+    /// The optimizer record's presence disagrees with whether any fit steps were completed.
     #[error("optimizer state has {state_tensors} tensors at fit step {fit_steps}")]
     OptimizerProgressMismatch {
         fit_steps: u64,
@@ -121,6 +132,7 @@ pub enum SnapshotError {
     },
     #[error("duplicate trainer RNG stream {stream:?}")]
     #[cfg(feature = "training")]
+    /// An RNG snapshot contains more than one cursor for the same trainer stream.
     DuplicateRngStream {
         stream: crate::snapshot::TrainerStream,
     },
@@ -137,6 +149,7 @@ pub enum SnapshotError {
 }
 
 #[cfg(feature = "training")]
+/// Errors raised while validating or applying a training step.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum FitError {

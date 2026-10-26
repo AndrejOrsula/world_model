@@ -1,10 +1,13 @@
 use crate::config::{Field, LayeredResolution, ResolutionReport};
-use crate::{
-    data::{ActionSchema, TransitionBatchInput, ValidatedBatch},
-    dynamics::{core::DynamicsConfig, losses::Objective},
-    error::ConfigError,
-};
+use crate::data::{ActionSchema, TransitionBatchInput, ValidatedBatch};
+use crate::dynamics::core::DynamicsConfig;
+use crate::dynamics::losses::Objective;
+use crate::error::ConfigError;
 
+/// Identifier for the built-in dynamics model defaults used when resolving configuration layers.
+///
+/// Changing these defaults requires a new version so resolution reports can identify the
+/// defaults that produced a configuration.
 pub const DYNAMICS_DEFAULTS_VERSION: &str = "dynamics-defaults-v1";
 
 /// Sparse dynamics model configuration layer.
@@ -36,6 +39,13 @@ pub(crate) struct RequestedConfig {
     action_schema: Option<ActionSchema>,
 }
 
+/// A validated dynamics model configuration ready for model construction.
+///
+/// Resolution guarantees positive hidden, group, class, feature, and observation dimensions;
+/// representable derived dimensions and parameter storage size; a valid optional pixel shape;
+/// valid reward-head settings; and an action schema whose width matches `n_actions`. Its
+/// `latent_dim` is the checked product of `groups` and `classes`. The resolution report records
+/// the field sources and defaults version used to produce these values.
 #[derive(Clone, Debug)]
 pub struct ResolvedConfig {
     pub(crate) raw: DynamicsConfig,
@@ -70,8 +80,11 @@ impl ConfigInput {
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError::ClearRequired`] for a `Clear` of a required field or of
-    /// `action_schema`, and the validation errors of the merged configuration.
+    /// Returns [`ConfigError::ClearRequired`] if a layer clears a required field or
+    /// `action_schema`. Returns [`ConfigError::Invalid`] for invalid dimensions, `unimix`,
+    /// pixel shape, reward settings, or action schema. Returns
+    /// [`ConfigError::DimensionOverflow`] if a derived dimension or model parameter size cannot
+    /// be represented.
     pub fn resolve_layers(layers: &[Self]) -> Result<ResolvedConfig, ConfigError> {
         let defaults = DynamicsConfig::default();
         let mut layered = LayeredResolution::new(layers);
@@ -325,6 +338,14 @@ fn parameter_count(
 
 impl ResolvedConfig {
     /// Validate a legacy-compatible batch against this resolved dynamics model's dimensions.
+    ///
+    /// The returned batch has already passed general batch validation and has observation and
+    /// action widths matching this configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`crate::error::DataError`] if the input batch is malformed or its observation
+    /// or action width differs from this configuration.
     pub fn validate_batch(
         &self,
         input: TransitionBatchInput,

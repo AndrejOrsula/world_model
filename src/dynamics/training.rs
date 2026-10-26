@@ -1,18 +1,12 @@
-use crate::{
-    data::ValidatedTransitionBatch,
-    dynamics::config::ResolvedConfig,
-    dynamics::{
-        carry::WeightRevision,
-        losses::{DynamicsLosses, Objective},
-        model::{Init, Model, PreparedTransitions},
-        noise::Noise,
-    },
-    error::{FitError, RecipeError},
-};
-use burn::{
-    optim::{AdamConfig, GradientsParams},
-    tensor::{Device, Tensor, TensorData},
-};
+use crate::data::ValidatedTransitionBatch;
+use crate::dynamics::carry::WeightRevision;
+use crate::dynamics::config::ResolvedConfig;
+use crate::dynamics::losses::{DynamicsLosses, Objective};
+use crate::dynamics::model::{Init, Model, PreparedTransitions};
+use crate::dynamics::noise::Noise;
+use crate::error::{FitError, RecipeError};
+use burn::optim::{AdamConfig, GradientsParams};
+use burn::tensor::{Device, Tensor, TensorData};
 
 const RECIPE_NAME: &str = "dynamics_controlled_reconstruction_kl_v1";
 const RECIPE_VERSION: u32 = 1;
@@ -22,6 +16,10 @@ const OPTIMIZER_ID: &str = "burn_adam";
 const OPTIMIZER_VERSION: u32 = 1;
 
 /// Versionable training choices kept separate from inference configuration.
+///
+/// A recipe combines an [`Objective`] with a reconstruction weight and learning rate. The
+/// default recipe uses [`Objective::default`], reconstruction weight `1.0`, and learning rate
+/// `0.001`.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Recipe {
@@ -31,6 +29,9 @@ pub struct Recipe {
 }
 
 impl Recipe {
+    /// Create a recipe with the given objective and default scalar settings.
+    ///
+    /// The reconstruction weight defaults to `1.0`; the learning rate defaults to `0.001`.
     pub fn new(objective: Objective) -> Self {
         Self {
             objective,
@@ -38,9 +39,20 @@ impl Recipe {
             learning_rate: 0.001,
         }
     }
+    /// Create the version 1 controlled reconstruction and KL recipe.
+    ///
+    /// This currently has the same defaults as [`Self::new`]. Its stable recipe name and version
+    /// identify the training choices in trainer checkpoints.
     pub fn controlled_reconstruction_kl_v1(objective: Objective) -> Self {
         Self::new(objective)
     }
+    /// Set the reconstruction loss multiplier.
+    ///
+    /// Zero disables the reconstruction term. The value must be finite and nonnegative.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RecipeError::InvalidWeight`] if the value is negative or non-finite.
     pub fn with_reconstruction_weight(
         mut self,
         reconstruction_weight: f32,
@@ -53,6 +65,13 @@ impl Recipe {
         self.reconstruction_weight = reconstruction_weight;
         Ok(self)
     }
+    /// Set the optimizer learning rate.
+    ///
+    /// The value must be finite and strictly positive.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RecipeError::InvalidLearningRate`] if the value is zero, negative, or non-finite.
     pub fn with_learning_rate(mut self, learning_rate: f64) -> Result<Self, RecipeError> {
         if !learning_rate.is_finite() || learning_rate <= 0.0 {
             return Err(RecipeError::InvalidLearningRate);
@@ -60,12 +79,15 @@ impl Recipe {
         self.learning_rate = learning_rate;
         Ok(self)
     }
+    /// Return the objective used to compute the KL term.
     pub fn objective(&self) -> Objective {
         self.objective
     }
+    /// Return the stable recipe name used by trainer checkpoints.
     pub fn recipe_name(&self) -> &'static str {
         RECIPE_NAME
     }
+    /// Return the recipe format version used by trainer checkpoints.
     pub fn recipe_version(&self) -> u32 {
         RECIPE_VERSION
     }
@@ -114,12 +136,17 @@ impl Recipe {
 }
 
 impl Default for Recipe {
+    /// Build the default recipe from [`Objective::default`] and default scalar settings.
     fn default() -> Self {
         Self::new(Objective::default())
     }
 }
 
-/// Standalone dynamics model optimizer owner. Recipe and objective stay outside model identity.
+/// Owns a dynamics model, its optimizer, the training [`Recipe`], and successful-step count.
+///
+/// Recipe and objective stay outside model identity. Construct a fitter with an autodiff device;
+/// inspect its inference model through [`Self::model`] and completed optimizer steps through
+/// [`Self::fit_steps`]. [`Self::into_parts`] transfers the model and opaque optimizer state out.
 pub struct Fitter {
     model: Model,
     recipe: Recipe,
@@ -240,10 +267,27 @@ impl std::fmt::Debug for FitState {
 }
 
 impl Fitter {
+    /// Create a fitter using compatibility initialization.
+    ///
+    /// The fitter owns the newly initialized model and optimizer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the device is not an autodiff device, the recipe enables no loss terms,
+    /// or model construction fails.
     pub fn new(config: ResolvedConfig, recipe: Recipe, device: &Device) -> Result<Self, FitError> {
         Self::new_with_init(config, recipe, device, Init::Compat)
     }
 
+    /// Create a fitter with the requested model initialization strategy.
+    ///
+    /// The fitter owns the newly initialized model and optimizer. `recipe` is retained as the
+    /// training configuration and is separate from model identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the device is not an autodiff device, the recipe enables no loss terms,
+    /// or model construction fails.
     pub fn new_with_init(
         config: ResolvedConfig,
         recipe: Recipe,
@@ -269,10 +313,11 @@ impl Fitter {
             fit_steps: 0,
         })
     }
+    /// Borrow the inference model owned by this fitter.
     pub fn model(&self) -> &Model {
         &self.model
     }
-    /// Number of successful optimizer steps completed by this fitter.
+    /// Return the number of successful optimizer steps completed by this fitter.
     pub fn fit_steps(&self) -> u64 {
         self.fit_steps
     }
@@ -417,6 +462,7 @@ impl Fitter {
             .checked_add(1)
             .ok_or(FitError::StepCounterOverflow)
     }
+    /// Consume the fitter and transfer out its model and opaque optimizer state.
     pub fn into_parts(self) -> (Model, FitState) {
         (
             self.model,
@@ -638,11 +684,9 @@ fn active_optimizer_path(path: &str, recipe: &Recipe) -> bool {
 #[cfg(all(test, feature = "checkpoint", feature = "flex"))]
 mod optimizer_record_tests {
     use super::*;
-    use crate::{
-        config::Field,
-        data::{ActionSchema, BatchShape, TransitionDataInput, TransitionMetadata},
-        dynamics::noise::{NoiseKey, StreamId},
-    };
+    use crate::config::Field;
+    use crate::data::{ActionSchema, BatchShape, TransitionDataInput, TransitionMetadata};
+    use crate::dynamics::noise::{NoiseKey, StreamId};
 
     #[test]
     fn optimizer_restore_rejects_bad_ids_and_inactive_head_paths() {
@@ -785,17 +829,13 @@ mod optimizer_record_tests {
 #[cfg(all(test, feature = "checkpoint", feature = "flex"))]
 mod checked_readback_tests {
     use super::*;
-    use crate::{
-        config::Field,
-        data::{BatchShape, TransitionDataInput, TransitionMetadata},
-        dynamics::{ConfigInput, NoiseKey, StreamId},
-    };
+    use crate::config::Field;
+    use crate::data::{BatchShape, TransitionDataInput, TransitionMetadata};
+    use crate::dynamics::{ConfigInput, NoiseKey, StreamId};
     use burn::backend::ExecutionError;
-    use std::{
-        cell::Cell,
-        future::{poll_fn, ready},
-        task::{Context, Poll, Waker},
-    };
+    use std::cell::Cell;
+    use std::future::{poll_fn, ready};
+    use std::task::{Context, Poll, Waker};
 
     fn setup() -> (Fitter, PreparedTransitions) {
         let device = Device::flex().autodiff();

@@ -5,15 +5,15 @@
     not(target_family = "wasm")
 ))]
 
-use burn::tensor::{DType, Device, DeviceKind, Tensor, TensorData, try_read_sync};
-use world_model::{
-    config::Field,
-    data::{BatchShape, TransitionDataInput, TransitionMetadata, ValidatedTransitionBatch},
-    dynamics::{ConfigInput as DynamicsConfigInput, Init as DynamicsInit, NoiseKey},
+use burn::tensor::{DType, Device, DeviceKind, Tensor, TensorData};
+use world_model::config::Field;
+use world_model::data::{
+    BatchShape, TransitionDataInput, TransitionMetadata, ValidatedTransitionBatch,
 };
+use world_model::dynamics::{ConfigInput as DynamicsConfigInput, Init as DynamicsInit, NoiseKey};
 
 fn read_f32<const D: usize>(tensor: Tensor<D>) -> Vec<f32> {
-    try_read_sync(tensor.into_data_async())
+    burn::tensor::try_read_sync(tensor.into_data_async())
         .expect("synchronous WGPU readback is supported")
         .expect("WGPU tensor readback")
         .try_to_vec::<f32>()

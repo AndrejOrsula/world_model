@@ -1,7 +1,10 @@
-use super::{carry::Posterior, model::Model, noise::Noise};
+use super::carry::Posterior;
+use super::model::Model;
+use super::noise::Noise;
 use crate::error::ModelError;
 use burn::tensor::Tensor;
 use std::mem::size_of;
+use std::num::NonZeroUsize;
 
 /// Caller-supplied admission limits for forecast outputs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,6 +20,11 @@ pub struct ForecastLimits {
 }
 
 impl ForecastLimits {
+    /// Creates limits for the forecast horizon, particle count, and combined output size in bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError::InvalidInput`] if any limit is zero.
     pub fn new(
         max_steps: usize,
         max_particles: usize,
@@ -46,19 +54,25 @@ impl ForecastLimits {
     }
 }
 
+/// Mean-field forecast outputs, with dimensions `[batch, horizon, width]`.
 #[must_use]
 #[non_exhaustive]
 #[derive(Debug)]
 pub struct Forecast {
+    /// Predicted observations, where `width` is the model observation size.
     pub future_observations: Tensor<3>,
+    /// Flattened latent probabilities, where `width` is `groups * classes`.
     pub future_latents: Tensor<3>,
 }
 
+/// Sampled forecast outputs, with dimensions `[batch, particles, horizon, width]`.
 #[must_use]
 #[non_exhaustive]
 #[derive(Debug)]
 pub struct SampledForecast {
+    /// Predicted observations, where `width` is the model observation size.
     pub future_observations: Tensor<4>,
+    /// Flattened one-hot latent samples, where `width` is `groups * classes`.
     pub future_latents: Tensor<4>,
 }
 
@@ -133,7 +147,7 @@ pub(super) fn forecast_sampled(
     model: &Model,
     from: &Posterior,
     actions: Tensor<3>,
-    particles: std::num::NonZeroUsize,
+    particles: NonZeroUsize,
     noise: Noise,
     limits: ForecastLimits,
 ) -> Result<SampledForecast, ModelError> {
@@ -396,9 +410,7 @@ mod tests {
         let obs = Tensor::from_data(TensorData::new(vec![0.1, -0.2, 0.3, 0.4], [1, 4]), &device);
         let posterior = model
             .observe(
-                &model
-                    .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
-                    .unwrap(),
+                &model.initial_carry(NonZeroUsize::new(1).unwrap()).unwrap(),
                 obs,
                 Noise::Keyed {
                     key: super::super::noise::NoiseKey::new(0xfeed),
@@ -478,9 +490,7 @@ mod tests {
             key: super::super::noise::NoiseKey::new(77),
             stream: super::super::noise::StreamId::new(3),
         };
-        let carry = model
-            .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
-            .unwrap();
+        let carry = model.initial_carry(NonZeroUsize::new(1).unwrap()).unwrap();
         let observation =
             Tensor::from_data(TensorData::new(vec![0.1, -0.2, 0.3, 0.4], [1, 4]), &device);
         let feature = model.inner().encoder.forward(observation.clone());
@@ -551,12 +561,7 @@ mod tests {
             }),
         );
         let sampled = model
-            .forecast_sampled(
-                &posterior,
-                actions,
-                std::num::NonZeroUsize::new(1).unwrap(),
-                noise,
-            )
+            .forecast_sampled(&posterior, actions, NonZeroUsize::new(1).unwrap(), noise)
             .unwrap();
         assert_eq!(bits(sampled.future_latents), expected_sample);
     }
@@ -566,9 +571,7 @@ mod tests {
         let device = Device::flex();
         let config = ConfigInput::resolve_layers(&[]).unwrap();
         let model = keyed_model(&config, &device, 0x0e);
-        let carry = model
-            .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
-            .unwrap();
+        let carry = model.initial_carry(NonZeroUsize::new(1).unwrap()).unwrap();
         let posterior = model
             .observe(
                 &carry,
@@ -588,7 +591,7 @@ mod tests {
                 .forecast_sampled(
                     &posterior,
                     actions,
-                    std::num::NonZeroUsize::new(1).unwrap(),
+                    NonZeroUsize::new(1).unwrap(),
                     Noise::Compat,
                 )
                 .map(|_| ()),

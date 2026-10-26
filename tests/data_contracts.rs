@@ -366,6 +366,77 @@ fn device_ingress_is_async_and_uses_the_same_host_validation() {
 
 #[cfg(feature = "flex")]
 #[test]
+fn device_ingress_preserves_zero_width_actions_like_host_ingress() {
+    use burn::tensor::{Device, Tensor, TensorData};
+    use world_model::data::{
+        DeviceTransitionBatchInput, DeviceTransitionDataInput, TransitionBatchInput, ValidatedBatch,
+    };
+
+    let device = Device::flex();
+    let observations = vec![0.1, 0.2, 0.3, 0.4];
+    let empty_schema = || ActionSchema::Continuous {
+        lower_bounds: vec![],
+        upper_bounds: vec![],
+        units: vec![],
+        preprocessing: "identity".to_owned(),
+    };
+    let actions = Tensor::<3>::from_data(TensorData::new(Vec::<f32>::new(), [1, 2, 0]), &device);
+    assert_eq!(actions.dims(), [1, 2, 0]);
+    let input = DeviceTransitionDataInput::new(
+        Tensor::from_data(TensorData::new(observations.clone(), [1, 2, 2]), &device),
+        actions.clone(),
+        Tensor::from_data(TensorData::new(vec![1.0, 1.0], [1, 2]), &device),
+        Some(empty_schema()),
+        None,
+        None,
+        None,
+        None,
+        TransitionMetadata::default(),
+    );
+    let device_batch = block_on(ValidatedTransitionBatch::try_from_device(input)).unwrap();
+    let host_batch = ValidatedTransitionBatch::try_from(TransitionDataInput::new(
+        BatchShape::new(1, 2, 2, 0),
+        observations.clone(),
+        vec![],
+        vec![true, true],
+        Some(empty_schema()),
+        None,
+        None,
+        None,
+        None,
+        TransitionMetadata::default(),
+    ))
+    .unwrap();
+    assert_eq!(device_batch.shape(), BatchShape::new(1, 2, 2, 0));
+    assert_eq!(device_batch.shape(), host_batch.shape());
+    assert_eq!(device_batch.actions(), &[] as &[f32]);
+    assert_eq!(device_batch.observations(), host_batch.observations());
+
+    let legacy = DeviceTransitionBatchInput::new(
+        Tensor::from_data(TensorData::new(observations.clone(), [1, 2, 2]), &device),
+        actions,
+        Tensor::from_data(TensorData::new(vec![0.0, 0.0], [1, 2, 1]), &device),
+        Tensor::from_data(TensorData::new(vec![1.0, 1.0], [1, 2, 1]), &device),
+        Tensor::from_data(TensorData::new(vec![1.0, 1.0], [1, 2]), &device),
+    );
+    let legacy_device = block_on(ValidatedBatch::try_from_device(legacy)).unwrap();
+    let legacy_host = ValidatedBatch::try_from(TransitionBatchInput::new(
+        BatchShape::new(1, 2, 2, 0),
+        observations,
+        vec![],
+        vec![0.0, 0.0],
+        vec![1.0, 1.0],
+        vec![1.0, 1.0],
+    ))
+    .unwrap();
+    assert_eq!(legacy_device.action_dim(), 0);
+    assert_eq!(legacy_device.actions(), &[] as &[f32]);
+    assert_eq!(legacy_device.batch_size(), legacy_host.batch_size());
+    assert_eq!(legacy_device.observations(), legacy_host.observations());
+}
+
+#[cfg(feature = "flex")]
+#[test]
 fn configured_device_limit_rejects_before_async_readback() {
     use burn::tensor::{Device, Tensor, TensorData};
     use world_model::data::DeviceTransitionDataInput;
