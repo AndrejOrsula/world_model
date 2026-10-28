@@ -350,8 +350,8 @@ impl TryFrom<TransitionBatchInput> for ValidatedBatch {
                 actual: vec![b.min(t)],
             });
         }
-        // Continuation targets are binary, as `dynamics::legacy::SequenceInputs` documents and the
-        // transition path checks; the mask is binary loss weights.
+        // Continuation targets are binary, as `dynamics::sequence_objective::SequenceInputs`
+        // documents and the transition path checks; the mask is binary loss weights.
         for (field, values) in [("continues", &input.continues), ("mask", &input.mask)] {
             if let Some(index) = values.iter().position(|x| *x != 0.0 && *x != 1.0) {
                 return Err(DataError::InvalidValue { field, index });

@@ -240,10 +240,10 @@ fn report(device: &Device) -> String {
                 Tensor::<2>::from_data(TensorData::new(vec![1.0; rows], [lanes, steps]), device);
             let mut draw = 0u32;
             let (rewards, continues) = (sequence(ramp(rows, 0.9), 1), sequence(vec![1.0; rows], 1));
-            let losses = super::legacy::run_sequence(
+            let losses = super::sequence_objective::run_sequence(
                 model.inner(),
                 &legacy_config,
-                super::legacy::SequenceInputs {
+                super::sequence_objective::SequenceInputs {
                     observations: &observations,
                     actions: &actions,
                     rewards: &rewards,
@@ -270,7 +270,7 @@ fn report(device: &Device) -> String {
                 "{name} B={lanes} run_sequence {} draws={draw}\n",
                 terms.join(" ")
             ));
-            let (rolled, frozen) = super::legacy::model_horizon_error(
+            let (rolled, frozen) = super::sequence_objective::model_horizon_error(
                 model.inner(),
                 &legacy_config,
                 &observations,

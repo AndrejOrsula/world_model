@@ -1,0 +1,34 @@
+[package]
+name = "world_model_fuzz"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Detached from the root workspace, with its own lockfile: fuzzed by `cargo fuzz` on nightly; CI
+# checks it on stable.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+world_model = { path = "..", default-features = false, features = ["flex", "training", "checkpoint"] }
+burn = { version = "=0.22.1", default-features = false, features = ["std"] }
+serde_json = "1.0.154"
+sha2 = "0.11.1"
+
+[[bin]]
+name = "snapshot_load"
+path = "fuzz_targets/snapshot_load.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "trainer_restore"
+path = "fuzz_targets/trainer_restore.rs"
+test = false
+doc = false
+bench = false

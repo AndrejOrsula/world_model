@@ -91,6 +91,32 @@ pub struct DynamicsLosses {
     /// Aggregate KL loss after the objective's KL shaping.
     pub kl: Tensor<1>,
 }
+
+/// Normalized terms from the full dynamics model sequence objective.
+///
+/// Each field is a one-element tensor attached to the model's graph. Reconstruction, reward,
+/// KL, and continuation are normalized by the mask sum (at least one); open-loop reconstruction
+/// is normalized by the mask sum over predicted steps (at least one).
+#[must_use]
+#[non_exhaustive]
+#[derive(Debug)]
+pub struct SequenceObjectiveLosses {
+    /// Feature-mean squared reconstruction error, divided by the mask sum (at least one).
+    pub reconstruction: Tensor<1>,
+    /// Reward loss over `[h_t, z_t, a_t]`: squared error for the scalar head, symlog two-hot
+    /// cross-entropy for the categorical head; normalized like `reconstruction`.
+    pub reward: Tensor<1>,
+    /// Balanced posterior-prior KL with the summed free-bits floor; normalized like
+    /// `reconstruction`.
+    pub kl: Tensor<1>,
+    /// Free-running (latent-overshooting) reconstruction: warmup on the posterior, then roll
+    /// the prior and reconstruct against truth; normalized by predicted valid rows.
+    pub open_loop: Tensor<1>,
+    /// Continuation binary-cross-entropy (predict survival vs. the fall), the control signal;
+    /// normalized like `reconstruction`.
+    pub continuation: Tensor<1>,
+}
+
 impl DynamicsLosses {
     /// Combine reconstruction and KL terms as `reconstruction + kl * kl_scale`.
     ///

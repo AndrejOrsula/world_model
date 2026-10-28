@@ -172,6 +172,29 @@ test("client rejects a worker whose WASM protocol schema differs", async () => {
   client.dispose();
 });
 
+test("an overlapping teach request is rejected as busy and posts no second update run", async () => {
+  const { client, fake } = fakeClient();
+  const teachCalls = () => fake.sent.filter((message) => message.type === "teach");
+  const first = client.teach({ steps: 2 });
+  await assert.rejects(client.teach({ steps: 2 }), { code: "busy" });
+  await Promise.resolve();
+  assert.equal(teachCalls().length, 1);
+  const call = teachCalls()[0];
+  await assert.rejects(client.teach({ steps: 1 }), { code: "busy" });
+  assert.equal(teachCalls().length, 1);
+  fake.emit({ schema: 1, id: call.id, generation: call.generation, ok: true, result: { trained: true, updates: 6 } });
+  assert.deepEqual(await first, { trained: true, updates: 6 });
+
+  const second = client.teach({ steps: 1 });
+  await Promise.resolve();
+  assert.equal(teachCalls().length, 2);
+  const next = teachCalls()[1];
+  assert.notEqual(next.id, call.id);
+  fake.emit({ schema: 1, id: next.id, generation: next.generation, ok: true, result: { trained: true, updates: 7 } });
+  assert.deepEqual(await second, { trained: true, updates: 7 });
+  client.dispose();
+});
+
 test("cancel before a teaching request is posted prevents the update run", async () => {
   const { client, fake } = fakeClient();
   const teaching = client.teach({ steps: 2 });

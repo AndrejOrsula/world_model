@@ -6,7 +6,7 @@
 //! posterior from `h` and the encoded observation), with a decoder and action-conditioned reward
 //! and continuation heads. [`teacher_forced`] is the legacy-batch posterior pass, whose mask only
 //! weights losses: the v1 model's sequence loss takes reconstruction and KL from it through
-//! [`sequence_reconstruction_kl`], and the legacy adapter in `super::legacy` adds the reward and
+//! [`sequence_reconstruction_kl`], and `super::sequence_objective` adds the reward and
 //! continuation heads per step and its overshoot pass. [`reconstruction_kl`] is the v1
 //! transition objective, whose mask marks padding, with episode resets and device sampling. Both
 //! run one step body, `teacher_pass`, under a `StepPolicy` that names each contract.
@@ -521,13 +521,13 @@ enum StepPolicy<'a> {
     },
 }
 
-/// The teacher-forced pass shared by `legacy::run_sequence` and [`sequence_reconstruction_kl`]:
-/// posterior every step from `h_0 = 0`, one straight-through sample per step, and the GRU
-/// advanced `steps - 1` times, every row included; the mask weights the losses only (see
-/// [`StepPolicy::LossWeight`]). Returns the masked reconstruction and KL sums. After each step's
-/// reconstruction and before its KL, `on_step` sees the step's state, action and mask, so a
-/// caller can add heads without a second pass; the core itself passes `|_| Ok(())`. `latent` is
-/// the checked `groups * classes`; shapes are the caller's to check.
+/// The teacher-forced pass shared by `sequence_objective::run_sequence` and
+/// [`sequence_reconstruction_kl`]: posterior every step from `h_0 = 0`, one straight-through
+/// sample per step, and the GRU advanced `steps - 1` times, every row included; the mask weights
+/// the losses only (see [`StepPolicy::LossWeight`]). Returns the masked reconstruction and KL
+/// sums. After each step's reconstruction and before its KL, `on_step` sees the step's state,
+/// action and mask, so a caller can add heads without a second pass; the core itself passes
+/// `|_| Ok(())`. `latent` is the checked `groups * classes`; shapes are the caller's to check.
 pub(crate) fn teacher_forced(
     model: &Dynamics,
     config: &DynamicsConfig,
@@ -672,14 +672,15 @@ fn teacher_pass(
 }
 
 /// Reconstruction and KL of the legacy sequence objective, valid-step normalised: the
-/// teacher-forced pass of `legacy::run_sequence` without the reward and continuation heads, and
-/// without the overshoot pass, which predicts nothing when its warmup covers every step.
+/// teacher-forced pass of `sequence_objective::run_sequence` without the reward and continuation
+/// heads, and without the overshoot pass, which predicts nothing when its warmup covers every
+/// step.
 ///
-/// Draws exactly as `legacy::run_sequence`: one `uniform` call per batch row and latent group at
-/// every step, masked rows included, so the caller's random stream is unchanged. `valid` is the
-/// mask's sum, at least 1, held by the caller on the host; a binary mask sums exactly in any
-/// order, so it equals the device sum the legacy adapter reads back. This uses the legacy
-/// loss-weight recurrence, which carries state through every row; callers must provide
+/// Draws exactly as `sequence_objective::run_sequence`: one `uniform` call per batch row and
+/// latent group at every step, masked rows included, so the caller's random stream is unchanged.
+/// `valid` is the mask's sum, at least 1, held by the caller on the host; a binary mask sums
+/// exactly in any order, so it equals the device sum the sequence objective reads back. This uses
+/// the legacy loss-weight recurrence, which carries state through every row; callers must provide
 /// single-episode windows.
 ///
 /// # Errors

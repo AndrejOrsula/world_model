@@ -27,7 +27,7 @@ pub mod unstable {
         continue_bce, soft_latent_unimix, straight_through_unimix, straight_through_unimix_async,
     };
     pub use crate::dynamics::core::{Dynamics, DynamicsConfig};
-    pub use crate::dynamics::legacy::{
+    pub use crate::dynamics::sequence_objective::{
         SeqLosses, SequenceInputs, model_horizon_error, run_sequence,
     };
     pub use crate::internal::nn::{

@@ -10,7 +10,7 @@ use burn::backend::wgpu::{RuntimeOptions, WgpuDevice, try_init_setup};
 use burn::tensor::{DType, Device, Tensor, TensorData};
 use world_model::config::Field;
 use world_model::data::{
-    BatchShape, TransitionDataInput, TransitionMetadata, ValidatedTransitionBatch,
+    ActionSchema, BatchShape, TransitionDataInput, TransitionMetadata, ValidatedTransitionBatch,
 };
 use world_model::dynamics::{ConfigInput as DynamicsConfigInput, Init as DynamicsInit, NoiseKey};
 
@@ -294,6 +294,77 @@ fn discrete_wgpu_predictor_checkpoint_and_gradient_smoke() {
         &forecast_latents,
         "dynamics model latents",
     );
+
+    let mut action_free_layer = DynamicsConfigInput::default();
+    action_free_layer.hidden = Field::Set(8);
+    action_free_layer.groups = Field::Set(2);
+    action_free_layer.classes = Field::Set(3);
+    action_free_layer.feature = Field::Set(8);
+    action_free_layer.obs_dim = Field::Set(4);
+    action_free_layer.n_actions = Field::Set(0);
+    let action_free_config = DynamicsConfigInput::resolve_layers(&[action_free_layer])
+        .expect("valid action-free dynamics model config");
+    assert_eq!(action_free_config.action_dim(), 0);
+    let action_free = action_free_config
+        .build_model_with_init(&device, DynamicsInit::Keyed(NoiseKey::new(0xacf0)))
+        .expect("build action-free dynamics model on WGPU");
+    let action_free_posterior = action_free
+        .observe_mean_field(
+            &action_free
+                .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+                .unwrap(),
+            tensor(vec![0.1, -0.2, 0.3, 0.4], [1, 4], &device),
+        )
+        .expect("action-free dynamics model observation on WGPU");
+    let action_free_forecast = action_free
+        .forecast_mean_field(
+            &action_free_posterior,
+            tensor(Vec::new(), [1, 3, 0], &device),
+        )
+        .expect("action-free dynamics model forecast on WGPU");
+    assert_eq!(action_free_forecast.future_observations.dims(), [1, 3, 4]);
+    assert_eq!(action_free_forecast.future_latents.dims(), [1, 3, 6]);
+    assert_finite_and_nonzero(
+        &read_f32(action_free_forecast.future_observations),
+        "action-free dynamics model forecast observations",
+    );
+    assert_finite_and_nonzero(
+        &read_f32(action_free_forecast.future_latents),
+        "action-free dynamics model forecast latents",
+    );
+    let action_free_batch = ValidatedTransitionBatch::try_from(TransitionDataInput::new(
+        BatchShape::new(1, 2, 4, 0),
+        vec![0.1, 0.2, 0.3, 0.4, 0.2, 0.3, 0.4, 0.5],
+        Vec::new(),
+        vec![true; 2],
+        Some(ActionSchema::Continuous {
+            lower_bounds: Vec::new(),
+            upper_bounds: Vec::new(),
+            units: Vec::new(),
+            preprocessing: "identity".into(),
+        }),
+        None,
+        None,
+        None,
+        None,
+        TransitionMetadata::default(),
+    ))
+    .expect("valid action-free WGPU batch");
+    let action_free_losses = action_free
+        .losses_transitions(
+            &action_free_batch,
+            &world_model::dynamics::Objective::default(),
+            world_model::dynamics::Noise::Keyed {
+                key: NoiseKey::new(0xacf1),
+                stream: world_model::dynamics::StreamId::new(3),
+            },
+        )
+        .expect("action-free dynamics model losses on WGPU");
+    assert_eq!(action_free_losses.reconstruction.dims(), [1]);
+    assert_eq!(action_free_losses.kl.dims(), [1]);
+    assert!(read_f32(action_free_losses.reconstruction)[0].is_finite());
+    assert!(read_f32(action_free_losses.kl)[0].is_finite());
+    println!("WORLD_MODEL_WGPU_ACTION_FREE ok");
 
     let autodiff_device = device.clone().autodiff();
     let trainable_dynamics = dynamics_config

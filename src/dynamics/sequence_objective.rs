@@ -1,12 +1,12 @@
-//! The legacy dynamics model sequence objective, kept as a thin adapter over [`super::core`].
+//! The full dynamics model sequence objective, implemented over [`super::core`].
 //!
 //! [`run_sequence`] is Oniro's five-term training loss over aligned `T`-row windows: the shared
 //! teacher-forced pass with reward and continuation heads added per step, then a free-running
-//! overshoot pass. [`model_horizon_error`] is its open-loop diagnostic. Both are reached only
-//! through [`crate::unstable`], for Oniro's migration stages that still train on legacy windows;
-//! the v1 model never calls them. They are neither feature-gated nor deprecated: the module is
-//! already outside the stable API, and a `legacy` feature would double the feature powerset that
-//! every gate checks. The recorded oracle below pins its random draw order, losses and gradients.
+//! overshoot pass. [`run_sequence`] remains available through [`crate::unstable`] as an adapter
+//! for callers that provide raw tensors. The stable
+//! [`super::model::Model::sequence_objective_losses`] method uses this implementation;
+//! [`model_horizon_error`] remains an unstable open-loop diagnostic. The recorded oracle below
+//! pins the implementation's random draw order, losses and gradients.
 
 use burn::tensor::activation;
 use burn::tensor::{Device, Tensor, TensorData};

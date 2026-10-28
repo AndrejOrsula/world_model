@@ -212,25 +212,66 @@ class DistributionTests(unittest.TestCase):
         self.assertEqual(environment["CARGO_INCREMENTAL"], "0")
         self.assertEqual(environment["CARGO_BUILD_JOBS"], "2")
 
-    def test_wasm_build_remaps_cargo_home_and_checkout_paths(self):
-        environment = build._wasm_build_environment({"CARGO_HOME": "/srv/cargo-home", "RUSTFLAGS": ""})
+    def test_wasm_build_remaps_cargo_home_and_staged_workspace_paths(self):
+        workspace = Path("/srv/stage/workspace")
+        environment = build._wasm_build_environment(
+            {"CARGO_HOME": "/srv/cargo-home", "RUSTFLAGS": ""}, workspace
+        )
         self.assertEqual(environment["CARGO_ENCODED_RUSTFLAGS"].split("\x1f"), [
             f"--remap-path-prefix={Path('/srv/cargo-home').resolve()}=/cargo",
-            f"--remap-path-prefix={build.ROOT.resolve()}=/world_model",
+            "--remap-path-prefix=/srv/stage/workspace=/world_model/web/model",
+            "--remap-path-prefix=/srv/stage/workspace/world_model=/world_model",
         ])
         self.assertEqual(environment["RUSTFLAGS"], "")
         with patch.dict(os.environ, {"HOME": "/srv/home"}, clear=False):
-            fallback = build._wasm_build_environment({})
+            fallback = build._wasm_build_environment({}, workspace)
         self.assertIn(f"--remap-path-prefix={Path('/srv/home/.cargo').resolve()}=/cargo",
                       fallback["CARGO_ENCODED_RUSTFLAGS"].split("\x1f"))
 
+    def test_staged_workspace_holds_world_model_inside_its_root(self):
+        inputs = build.source_inputs()
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary) / "workspace"
+            manifest = build.stage_cargo_workspace(inputs, workspace)
+            self.assertEqual(manifest, workspace / "Cargo.toml")
+            text = manifest.read_text(encoding="utf-8")
+            self.assertIn('world_model = { path = "world_model", ', text)
+            self.assertIn('\n[workspace]\nexclude = ["world_model"]\n', text)
+            self.assertNotIn('"../.."', text)
+            original = inputs["web/model/Cargo.toml"].read_text(encoding="utf-8")
+            self.assertEqual(text.replace('\nexclude = ["world_model"]', "").replace(
+                'path = "world_model"', 'path = "../.."'), original)
+            expected = {"Cargo.toml", "Cargo.lock", "world_model/Cargo.toml"}
+            expected.update(name.removeprefix("web/model/") for name in inputs
+                            if name.startswith("web/model/src/"))
+            expected.update(f"world_model/{name}" for name in inputs if name.startswith("src/"))
+            staged = {path.relative_to(workspace).as_posix()
+                      for path in workspace.rglob("*") if path.is_file()}
+            self.assertEqual(staged, expected)
+            for name in ("Cargo.lock", "world_model/Cargo.toml", "world_model/src/lib.rs"):
+                source = {"Cargo.lock": "web/model/Cargo.lock",
+                          "world_model/Cargo.toml": "Cargo.toml"}.get(name, "src/lib.rs")
+                self.assertEqual((workspace / name).read_bytes(), inputs[source].read_bytes())
+
+    def test_staged_workspace_refuses_an_unexpected_model_manifest(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest = root / "Cargo.toml"
+            inputs = {"web/model/Cargo.toml": manifest}
+            for text in ('[package]\n\n[dependencies]\nworld_model = { path = "../..", x = 1 }\n',
+                         '[workspace]\n\n[dependencies]\nworld_model = { path = "../../..", x = 1 }\n'):
+                manifest.write_text(text, encoding="utf-8")
+                with self.assertRaisesRegex(build.BuildError, "exactly once"):
+                    build.stage_cargo_workspace(inputs, root / "workspace")
+            self.assertFalse((root / "workspace").exists())
+
     def test_wasm_commands_select_library_and_suppress_typescript(self):
         target_dir = Path("/tmp/wasm-target")
-        cargo = build._cargo_wasm_command(target_dir)
+        cargo = build._cargo_wasm_command(Path("/tmp/stage/Cargo.toml"), target_dir)
         self.assertEqual(cargo[:6], ["cargo", "build", "--locked", "--release", "--lib", "--target"])
         self.assertIn(build.WASM_TARGET, cargo)
-        self.assertIn("--manifest-path", cargo)
-        self.assertIn("--target-dir", cargo)
+        self.assertEqual(cargo[cargo.index("--manifest-path") + 1], "/tmp/stage/Cargo.toml")
+        self.assertEqual(cargo[cargo.index("--target-dir") + 1], "/tmp/wasm-target")
 
         bindgen = build._wasm_bindgen_command(
             Path("/tools/wasm-bindgen"), Path("/tmp/pkg"), Path("/tmp/model.wasm")

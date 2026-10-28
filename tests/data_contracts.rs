@@ -366,6 +366,239 @@ fn device_ingress_is_async_and_uses_the_same_host_validation() {
 
 #[cfg(feature = "flex")]
 #[test]
+fn device_packed_targets_match_host_round_trip_for_all_target_kinds() {
+    use burn::tensor::{Device, Tensor, TensorData};
+    use world_model::data::{DevicePackedTargetBlock, DeviceTransitionDataInput};
+
+    let device = Device::flex();
+    let successors = PackedTargetBlock::new(vec![0], 2, vec![10.0, 11.0]);
+    let rewards = PackedTargetBlock::new(vec![1], 1, vec![2.5]);
+    let continuations = PackedTargetBlock::new(vec![0], 1, vec![1.0]);
+    let host = ValidatedTransitionBatch::try_from(TransitionDataInput::new(
+        BatchShape::new(1, 3, 2, 1),
+        vec![0.0; 6],
+        vec![0.0; 3],
+        vec![true, true, false],
+        Some(schema()),
+        Some(successors),
+        Some(rewards),
+        Some(continuations),
+        Some(ContinuationConvention::BootstrapAtTruncation),
+        TransitionMetadata::default(),
+    ))
+    .unwrap();
+
+    let device_input = DeviceTransitionDataInput::new(
+        Tensor::from_data(TensorData::new(vec![0.0; 6], [1, 3, 2]), &device),
+        Tensor::from_data(TensorData::new(vec![0.0; 3], [1, 3, 1]), &device),
+        Tensor::from_data(TensorData::new(vec![1.0, 1.0, 0.0], [1, 3]), &device),
+        Some(schema()),
+        Some(DevicePackedTargetBlock::new(
+            vec![0],
+            2,
+            Tensor::from_data(TensorData::new(vec![10.0, 11.0], [1, 2]), &device),
+        )),
+        Some(DevicePackedTargetBlock::new(
+            vec![1],
+            1,
+            Tensor::from_data(TensorData::new(vec![2.5], [1, 1]), &device),
+        )),
+        Some(DevicePackedTargetBlock::new(
+            vec![0],
+            1,
+            Tensor::from_data(TensorData::new(vec![1.0], [1, 1]), &device),
+        )),
+        Some(ContinuationConvention::BootstrapAtTruncation),
+        TransitionMetadata::default(),
+    );
+    let device_batch = block_on(ValidatedTransitionBatch::try_from_device(device_input)).unwrap();
+
+    assert_eq!(
+        device_batch.successors().unwrap().indices(),
+        host.successors().unwrap().indices()
+    );
+    assert_eq!(
+        device_batch.successors().unwrap().width(),
+        host.successors().unwrap().width()
+    );
+    assert_eq!(
+        device_batch.successors().unwrap().values(),
+        host.successors().unwrap().values()
+    );
+    assert_eq!(
+        device_batch.rewards().unwrap().indices(),
+        host.rewards().unwrap().indices()
+    );
+    assert_eq!(
+        device_batch.rewards().unwrap().values(),
+        host.rewards().unwrap().values()
+    );
+    assert_eq!(
+        device_batch.continuations().unwrap().indices(),
+        host.continuations().unwrap().indices()
+    );
+    assert_eq!(
+        device_batch.continuations().unwrap().values(),
+        host.continuations().unwrap().values()
+    );
+}
+
+#[cfg(feature = "flex")]
+#[test]
+fn device_packed_target_shape_and_indices_are_checked_before_value_readback() {
+    use burn::tensor::{Device, Tensor, TensorData};
+    use world_model::data::{DevicePackedTargetBlock, DeviceTransitionDataInput};
+
+    let device = Device::flex();
+    let make_input = |successors| {
+        DeviceTransitionDataInput::new(
+            Tensor::from_data(TensorData::new(vec![0.0; 6], [1, 3, 2]), &device),
+            Tensor::from_data(TensorData::new(vec![0.0; 3], [1, 3, 1]), &device),
+            Tensor::from_data(TensorData::new(vec![1.0, 1.0, 0.0], [1, 3]), &device),
+            Some(schema()),
+            successors,
+            None,
+            None,
+            None,
+            TransitionMetadata::default(),
+        )
+    };
+
+    let wrong_width = DevicePackedTargetBlock::new(
+        vec![0],
+        1,
+        Tensor::from_data(TensorData::new(vec![f32::NAN], [1, 1]), &device),
+    );
+    assert_eq!(
+        block_on(ValidatedTransitionBatch::try_from_device(make_input(Some(
+            wrong_width
+        ))))
+        .err(),
+        Some(DataError::Shape {
+            field: "successors",
+            expected: vec![2],
+            actual: vec![1],
+        })
+    );
+
+    let wrong_shape = DevicePackedTargetBlock::new(
+        vec![0],
+        2,
+        Tensor::from_data(TensorData::new(vec![f32::NAN], [1, 1]), &device),
+    );
+    assert_eq!(
+        block_on(ValidatedTransitionBatch::try_from_device(make_input(Some(
+            wrong_shape
+        ))))
+        .err(),
+        Some(DataError::Shape {
+            field: "successors",
+            expected: vec![1, 2],
+            actual: vec![1, 1],
+        })
+    );
+
+    for (indices, expected_index) in [(vec![2, 0], 1), (vec![1, 1], 1), (vec![3], 0)] {
+        let target_rows = indices.len();
+        let invalid_indices = DevicePackedTargetBlock::new(
+            indices,
+            2,
+            Tensor::from_data(
+                TensorData::new(vec![f32::NAN; target_rows * 2], [target_rows, 2]),
+                &device,
+            ),
+        );
+        assert_eq!(
+            block_on(ValidatedTransitionBatch::try_from_device(make_input(Some(
+                invalid_indices
+            ))))
+            .err(),
+            Some(DataError::InvalidValue {
+                field: "packed_target.indices_sorted_unique_in_range",
+                index: expected_index,
+            })
+        );
+    }
+}
+
+#[cfg(feature = "flex")]
+#[test]
+fn device_packed_target_values_report_exact_non_finite_and_valid_row_errors() {
+    use burn::tensor::{Device, Tensor, TensorData};
+    use world_model::data::{DevicePackedTargetBlock, DeviceTransitionDataInput};
+
+    let device = Device::flex();
+    let make_input = |successors, rewards, continuations| {
+        DeviceTransitionDataInput::new(
+            Tensor::from_data(TensorData::new(vec![0.0; 6], [1, 3, 2]), &device),
+            Tensor::from_data(TensorData::new(vec![0.0; 3], [1, 3, 1]), &device),
+            Tensor::from_data(TensorData::new(vec![1.0, 1.0, 0.0], [1, 3]), &device),
+            Some(schema()),
+            successors,
+            rewards,
+            continuations,
+            Some(ContinuationConvention::BootstrapAtTruncation),
+            TransitionMetadata::default(),
+        )
+    };
+    let block = |values: Vec<f32>, width| {
+        DevicePackedTargetBlock::new(
+            vec![0],
+            width,
+            Tensor::from_data(TensorData::new(values, [1, width]), &device),
+        )
+    };
+
+    for (input, error) in [
+        (
+            make_input(Some(block(vec![0.0, f32::NAN], 2)), None, None),
+            DataError::NonFinite {
+                field: "successors",
+                index: 1,
+            },
+        ),
+        (
+            make_input(None, Some(block(vec![f32::INFINITY], 1)), None),
+            DataError::NonFinite {
+                field: "rewards",
+                index: 0,
+            },
+        ),
+        (
+            make_input(None, None, Some(block(vec![f32::NAN], 1))),
+            DataError::NonFinite {
+                field: "continuations",
+                index: 0,
+            },
+        ),
+    ] {
+        assert_eq!(
+            block_on(ValidatedTransitionBatch::try_from_device(input)).err(),
+            Some(error)
+        );
+    }
+
+    let padded = DevicePackedTargetBlock::new(
+        vec![2],
+        2,
+        Tensor::from_data(TensorData::new(vec![0.0, 1.0], [1, 2]), &device),
+    );
+    assert_eq!(
+        block_on(ValidatedTransitionBatch::try_from_device(make_input(
+            Some(padded),
+            None,
+            None
+        )))
+        .err(),
+        Some(DataError::InvalidValue {
+            field: "packed_target.index_on_valid_transition",
+            index: 0,
+        })
+    );
+}
+
+#[cfg(feature = "flex")]
+#[test]
 fn device_ingress_preserves_zero_width_actions_like_host_ingress() {
     use burn::tensor::{Device, Tensor, TensorData};
     use world_model::data::{

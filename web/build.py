@@ -347,22 +347,67 @@ def _declared_environment() -> dict[str, str]:
     return env
 
 
-def _wasm_build_environment(env: dict[str, str]) -> dict[str, str]:
+# `web/model/Cargo.toml` text the staged workspace rewrites; each must occur exactly once.
+MODEL_DEPENDENCY = 'world_model = { path = "../..", '
+MODEL_WORKSPACE = "\n[workspace]\n"
+
+
+def stage_cargo_workspace(inputs: dict[str, Path], workspace: Path) -> Path:
+    """Copy the WASM crate and ``world_model`` from ``inputs`` into one Cargo workspace.
+
+    Cargo mixes a path dependency's source path into ``-C metadata``: relative to the workspace
+    root when the dependency lies inside it, absolute otherwise. ``web/model`` depends on the
+    repository root, outside its own workspace, so the WASM bytes followed the checkout path even
+    with every path remapped. The staged workspace keeps ``world_model`` at
+    ``world_model/``, excluded from membership, so any checkout path builds the same bytes.
+    Returns the staged manifest.
+    """
+    text = inputs["web/model/Cargo.toml"].read_text(encoding="utf-8")
+    for marker in (MODEL_DEPENDENCY, MODEL_WORKSPACE):
+        if text.count(marker) != 1:
+            raise BuildError(f"web/model/Cargo.toml must contain {marker.strip()!r} exactly once")
+    text = text.replace(MODEL_DEPENDENCY, 'world_model = { path = "world_model", ').replace(
+        MODEL_WORKSPACE, '\n[workspace]\nexclude = ["world_model"]\n'
+    )
+    copies = {"Cargo.lock": inputs["web/model/Cargo.lock"],
+              "world_model/Cargo.toml": inputs["Cargo.toml"]}
+    for name, path in inputs.items():
+        if name.startswith("web/model/src/"):
+            copies[name.removeprefix("web/model/")] = path
+        elif name.startswith("src/"):
+            copies[f"world_model/{name}"] = path
+    workspace.mkdir()
+    (workspace / "Cargo.toml").write_text(text, encoding="utf-8")
+    for name, path in sorted(copies.items()):
+        destination = workspace / _safe_relative(name)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(safe_regular_file(path, label="Rust build input"), destination)
+    return workspace / "Cargo.toml"
+
+
+def _wasm_build_environment(env: dict[str, str], workspace: Path) -> dict[str, str]:
     """``env`` with host paths remapped out of the WASM, so every host builds the same bytes.
 
-    Panic locations embed source paths; without remapping, the public artifact would carry the
-    builder's Cargo home and checkout paths and differ between CI and a local build. Only the
-    WASM target sees these flags: with ``--target``, Cargo does not pass them to build scripts.
+    Panic locations embed source paths. Cargo passes workspace-relative paths for the staged
+    crates (``src/…``, ``world_model/src/…``) and absolute ones for registry crates, so without
+    remapping the public artifact would carry the builder's Cargo home. The workspace prefixes
+    catch any absolute staged path rustc still embeds; rustc applies the last matching prefix,
+    so ``world_model/`` comes after its parent. Only the WASM target sees these flags: with
+    ``--target``, Cargo does not pass them to build scripts.
     """
     cargo_home = Path(env.get("CARGO_HOME") or Path.home() / ".cargo").expanduser().resolve()
-    flags = [f"--remap-path-prefix={cargo_home}=/cargo", f"--remap-path-prefix={ROOT.resolve()}=/world_model"]
+    flags = [
+        f"--remap-path-prefix={cargo_home}=/cargo",
+        f"--remap-path-prefix={workspace}=/world_model/web/model",
+        f"--remap-path-prefix={workspace / 'world_model'}=/world_model",
+    ]
     return {**env, "CARGO_ENCODED_RUSTFLAGS": "\x1f".join(flags)}
 
 
-def _cargo_wasm_command(target_dir: Path) -> list[str]:
+def _cargo_wasm_command(manifest: Path, target_dir: Path) -> list[str]:
     return [
         "cargo", "build", "--locked", "--release", "--lib", "--target", WASM_TARGET,
-        "--manifest-path", str(MODEL / "Cargo.toml"), "--target-dir", str(target_dir),
+        "--manifest-path", str(manifest), "--target-dir", str(target_dir),
     ]
 
 
@@ -659,11 +704,15 @@ def build(out_dir: Path, *, wasm_bindgen: Path | None = None, allow_download: bo
             raise BuildError(f"wasm-bindgen path is not the pinned {WASM_BINDGEN_VERSION} executable: {wasm_bindgen}")
         tool_origin = "explicit"
     stage = Path(tempfile.mkdtemp(prefix=".world-model-web-stage-", dir=out_dir.parent))
+    sources = None
     target_dir = Path(os.environ.get("CARGO_TARGET_DIR", "/tmp/world-model-web-target")).expanduser().absolute()
     try:
-        command = _cargo_wasm_command(target_dir)
+        sources = Path(tempfile.mkdtemp(prefix="world-model-web-sources-")).resolve()
+        workspace = sources / "workspace"
+        command = _cargo_wasm_command(stage_cargo_workspace(inputs, workspace), target_dir)
         print("Building locked production WASM with two Cargo jobs", flush=True)
-        subprocess.run(command, cwd=ROOT, env=_wasm_build_environment(env), check=True)
+        # The checkout stays the working directory, so its toolchain file and Cargo config apply.
+        subprocess.run(command, cwd=ROOT, env=_wasm_build_environment(env, workspace), check=True)
         wasm = target_dir / WASM_TARGET / "release/world_model_web.wasm"
         safe_regular_file(wasm, label="release WASM artifact")
         pkg = stage / "pkg"
@@ -683,6 +732,8 @@ def build(out_dir: Path, *, wasm_bindgen: Path | None = None, allow_download: bo
         _promote(stage, out_dir, all_outputs)
     finally:
         shutil.rmtree(stage, ignore_errors=True)
+        if sources is not None:
+            shutil.rmtree(sources, ignore_errors=True)
     return validate_distribution(out_dir)
 
 
