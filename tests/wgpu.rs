@@ -5,7 +5,9 @@
     not(target_family = "wasm")
 ))]
 
-use burn::tensor::{DType, Device, DeviceKind, Tensor, TensorData};
+use burn::backend::wgpu::graphics::AutoGraphicsApi;
+use burn::backend::wgpu::{RuntimeOptions, WgpuDevice, try_init_setup};
+use burn::tensor::{DType, Device, Tensor, TensorData};
 use world_model::config::Field;
 use world_model::data::{
     BatchShape, TransitionDataInput, TransitionMetadata, ValidatedTransitionBatch,
@@ -206,11 +208,26 @@ fn flex_mixed_lane_reset_controls_match_per_lane_gradients() {
 #[test]
 #[ignore = "requires a real discrete WGPU adapter; run explicitly on a qualified host"]
 fn discrete_wgpu_predictor_checkpoint_and_gradient_smoke() {
-    let device = Device::wgpu_options()
-        .device_kind(DeviceKind::DiscreteGpu(0))
-        .init()
+    // The guard sets CUBECL_WGPU_DEFAULT_DEVICE=DiscreteGpu(0); this setup path honors it.
+    let selector = WgpuDevice::default();
+    let setup = try_init_setup::<AutoGraphicsApi>(&selector, RuntimeOptions::default())
         .expect("initialize discrete WGPU adapter");
-    eprintln!("WGPU device: {device:?}");
+    let info = setup.adapter.get_info();
+    assert_eq!(format!("{:?}", info.device_type), "DiscreteGpu");
+    let adapter = serde_json::json!({
+        "name": info.name,
+        "backend": format!("{:?}", info.backend),
+        "device_type": format!("{:?}", info.device_type),
+        "vendor": info.vendor,
+        "device": info.device,
+        "driver": info.driver,
+        "driver_info": info.driver_info,
+    });
+    println!("WORLD_MODEL_WGPU_ADAPTER {adapter}");
+    let device = Device::wgpu_options()
+        .setup(setup)
+        .init()
+        .expect("register selected discrete WGPU adapter with Burn");
 
     let mut layer = DynamicsConfigInput::new(4, 2);
     layer.hidden = Field::Set(8);

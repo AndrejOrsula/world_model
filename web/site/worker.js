@@ -15,6 +15,8 @@ let activeTeach = false;
 let queuedTeach = null;
 let resetQueued = false;
 let serial = Promise.resolve();
+// The loaded WASM model's protocol schema; every status after it is known carries it.
+let protocolSchema;
 
 function reply(message, payload = {}) {
   scope.postMessage({ schema: SCHEMA, id: message.id, generation: message.generation, ...payload });
@@ -25,7 +27,8 @@ function errorReply(message, error) {
 }
 
 function status(state, message, error) {
-  scope.postMessage({ schema: SCHEMA, type: "status", state, message, trained, updates, ...(error ? { error } : {}) });
+  scope.postMessage({ schema: SCHEMA, type: "status", state, message, trained, updates,
+    ...(protocolSchema === undefined ? {} : { protocolSchema }), ...(error ? { error } : {}) });
 }
 
 function parseJSON(value) {
@@ -59,6 +62,10 @@ async function createLab(loadStarter = true) {
   if (typeof wasm.default === "function") {
     await wasm.default(new URL("./pkg/world_model_web_bg.wasm", import.meta.url));
   }
+  if (typeof wasm.protocol_schema !== "function" || wasm.protocol_schema() !== SCHEMA) {
+    throw new Error("WASM model protocol schema does not match the browser worker");
+  }
+  protocolSchema = wasm.protocol_schema();
   if (typeof wasm.Lab !== "function") throw new Error("WASM module does not export Lab");
   const next = new wasm.Lab(1);
   if (loadStarter) {

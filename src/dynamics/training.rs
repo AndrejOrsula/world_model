@@ -7,6 +7,7 @@ use crate::dynamics::noise::Noise;
 use crate::error::{FitError, RecipeError};
 use burn::optim::{AdamConfig, GradientsParams};
 use burn::tensor::{Device, Tensor, TensorData};
+use std::future::Future;
 
 const RECIPE_NAME: &str = "dynamics_controlled_reconstruction_kl_v1";
 const RECIPE_VERSION: u32 = 1;
@@ -182,45 +183,63 @@ pub struct FitLossReport {
 }
 
 impl FitOutcome {
-    /// Read the one-element loss tensors asynchronously and reject malformed or non-finite data.
-    pub async fn loss_report(&self) -> Result<FitLossReport, crate::error::DataError> {
-        async fn read_loss(
-            field: &'static str,
-            tensor: Tensor<1>,
-        ) -> Result<f32, crate::error::DataError> {
+    /// Read loss tensors asynchronously and reject malformed or non-finite data.
+    ///
+    /// Backend readback failures return [`FitError::Readback`] with Burn's typed source;
+    /// malformed loss data returns [`FitError::Data`].
+    pub async fn loss_report(&self) -> Result<FitLossReport, FitError> {
+        async fn read_tensor_loss(field: &'static str, tensor: Tensor<1>) -> Result<f32, FitError> {
             if tensor.dims() != [1] {
                 return Err(crate::error::DataError::Shape {
                     field,
                     expected: vec![1],
                     actual: tensor.dims().to_vec(),
-                });
+                }
+                .into());
             }
-            let values = tensor
-                .into_data_async()
-                .await
-                .map_err(|_| crate::error::DataError::TensorReadback { field })?
-                .try_to_vec::<f32>()
-                .map_err(|_| crate::error::DataError::TensorReadback { field })?;
-            if values.len() != 1 {
-                return Err(crate::error::DataError::Shape {
-                    field,
-                    expected: vec![1],
-                    actual: vec![values.len()],
-                });
-            }
-            let value = values[0];
-            if !value.is_finite() {
-                return Err(crate::error::DataError::NonFinite { field, index: 0 });
-            }
-            Ok(value)
+            read_loss_data(field, tensor.into_data_async()).await
         }
 
         Ok(FitLossReport {
-            reconstruction: read_loss("reconstruction loss", self.losses.reconstruction.clone())
-                .await?,
-            kl: read_loss("KL loss", self.losses.kl.clone()).await?,
+            reconstruction: read_tensor_loss(
+                "reconstruction loss",
+                self.losses.reconstruction.clone(),
+            )
+            .await?,
+            kl: read_tensor_loss("KL loss", self.losses.kl.clone()).await?,
         })
     }
+}
+
+async fn read_loss_data<F>(field: &'static str, readback: F) -> Result<f32, FitError>
+where
+    F: Future<Output = Result<TensorData, burn::backend::ExecutionError>>,
+{
+    let data = readback.await.map_err(FitError::Readback)?;
+    if data.shape().as_slice() != [1] {
+        return Err(crate::error::DataError::Shape {
+            field,
+            expected: vec![1],
+            actual: data.shape().to_vec(),
+        }
+        .into());
+    }
+    let values = data
+        .try_to_vec::<f32>()
+        .map_err(|_| crate::error::DataError::TensorReadback { field })?;
+    if values.len() != 1 {
+        return Err(crate::error::DataError::Shape {
+            field,
+            expected: vec![1],
+            actual: vec![values.len()],
+        }
+        .into());
+    }
+    let value = values[0];
+    if !value.is_finite() {
+        return Err(crate::error::DataError::NonFinite { field, index: 0 }.into());
+    }
+    Ok(value)
 }
 
 fn total_readback_error() -> crate::error::DataError {
@@ -896,6 +915,19 @@ mod checked_readback_tests {
             fitter.model().revision(),
             fitter.fit_steps(),
         )
+    }
+
+    #[test]
+    fn loss_report_readback_preserves_burn_execution_error() {
+        let mut context = Context::from_waker(Waker::noop());
+        let error = ExecutionError::generic("loss readback failed");
+        let mut future = Box::pin(read_loss_data("reconstruction loss", ready(Err(error))));
+        let Poll::Ready(Err(error)) = future.as_mut().poll(&mut context) else {
+            panic!("failed loss readback must return an error");
+        };
+        assert!(matches!(error, FitError::Readback(_)));
+        let source = std::error::Error::source(&error).expect("Burn readback source preserved");
+        assert!(source.downcast_ref::<ExecutionError>().is_some());
     }
 
     #[test]

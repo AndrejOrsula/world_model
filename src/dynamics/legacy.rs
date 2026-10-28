@@ -20,6 +20,10 @@ use crate::twohot::{Twohot, TwohotError};
 const CONTINUE_POS_WEIGHT: f64 = 15.0;
 
 /// The `[batch, steps, ·]` batch [`run_sequence`] trains on, all on one device.
+/// Each batch row must describe a single episode. The mask weights losses only; it does not reset
+/// recurrent state or skip computation. If `continues` is zero before the final step, every later
+/// step in that row must have a zero mask. A continuation target of zero marks the transition at
+/// that row as terminal.
 #[derive(Clone, Copy, Debug)]
 pub struct SequenceInputs<'a> {
     /// `[batch, steps, obs_dim]` observations.
@@ -32,7 +36,7 @@ pub struct SequenceInputs<'a> {
     /// `[batch, steps, 1]` continuation targets: `0` where the episode ends at that row, `1`
     /// where it continues.
     pub continues: &'a Tensor<3>,
-    /// `[batch, steps]` binary loss weights.
+    /// `[batch, steps]` binary loss weights. Zero-weight rows still advance recurrent state.
     pub mask: &'a Tensor<2>,
 }
 
@@ -55,7 +59,7 @@ pub struct SeqLosses {
     pub continue_loss: Tensor<1>,
 }
 
-/// Run the dynamics model over one batch of (padded) sequences and accumulate the masked,
+/// Run the dynamics model over one batch of single-episode sequences and accumulate the masked,
 /// valid-step-normalised losses. Two passes share the model params:
 /// 1. **teacher-forced** (posterior every step): recon + reward + KL — learns the
 ///    representation and the 1-step dynamics.
@@ -72,12 +76,17 @@ pub struct SeqLosses {
 /// [`straight_through_unimix`](crate::unstable::straight_through_unimix); the overshoot pass
 /// draws nothing. A caller holding a `rand` generator passes `|| rng.random::<f32>()`, so this
 /// API does not depend on the caller's `rand` version. The mask weights the losses only: every
-/// row is computed, sampled and advanced, and no right-padding is required.
+/// row is computed, sampled and advanced. A zero continuation target marks the transition at that
+/// step as terminal. If it occurs before the final step, all later rows in that batch row must have
+/// zero mask; a terminal at the final step is valid. Zero-weight rows after a terminal are
+/// permitted, but still advance recurrent state.
 ///
 /// # Errors
 ///
 /// Returns [`ModelError::Shape`] when a tensor disagrees with `config` or with the
 /// observations' batch and step counts, checked from metadata before any draw;
+/// [`ModelError::InvalidInput`] when a row crosses an episode boundary before a later nonzero
+/// mask row, checked before any draw;
 /// [`ModelError::InvalidInput`] when the categorical reward head meets a non-finite reward target
 /// in any row, masked rows included, checked before any draw; [`ModelError::Limit`] when its
 /// two-hot targets would not fit `usize`; and [`ModelError::TensorReadback`] when a host readback
@@ -125,6 +134,7 @@ fn run_sequence_inner(
         Some((rewards, continues, mask)),
         features,
     )?;
+    validate_single_episode_window(continues, mask)?;
     let latent = core::latent_width(config)?;
     let reward_codec = config
         .reward_twohot()
@@ -240,6 +250,42 @@ fn run_sequence_inner(
         open_loop,
         continue_loss,
     })
+}
+
+/// Reject a window that computes a loss after a terminal transition. The legacy mask weights
+/// losses but does not stop the recurrent update, so those later states would include a terminal
+/// episode's state.
+fn validate_single_episode_window(
+    continues: &Tensor<3>,
+    mask: &Tensor<2>,
+) -> Result<(), ModelError> {
+    let [batch, steps, _] = continues.dims();
+    let continues = continues
+        .clone()
+        .into_data()
+        .try_to_vec::<f32>()
+        .map_err(|_| ModelError::TensorReadback("continuation targets"))?;
+    let mask = mask
+        .clone()
+        .into_data()
+        .try_to_vec::<f32>()
+        .map_err(|_| ModelError::TensorReadback("sequence mask"))?;
+
+    for row in 0..batch {
+        let offset = row * steps;
+        let mut ended = false;
+        for step in 0..steps {
+            if ended && mask[offset + step] != 0.0 {
+                return Err(ModelError::InvalidInput(
+                    "legacy sequence window crosses an episode boundary",
+                ));
+            }
+            if step + 1 < steps && continues[offset + step] == 0.0 {
+                ended = true;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Open-loop dynamics evaluation. `warmup` posterior steps (observing), then for
@@ -811,6 +857,90 @@ mod legacy_sampling_oracle {
                 "{target}: {result:?}"
             );
             assert!(recorder.draws.is_empty(), "{target}: drew before failing");
+        }
+    }
+
+    #[test]
+    fn episode_boundary_with_later_weighted_row_fails_before_any_draw() {
+        let device = Device::flex();
+        let case = cases()
+            .into_iter()
+            .find(|case| case.name == "t2-overshoot")
+            .expect("the oracle has a two-step case");
+        let model = model(&case, &device);
+        let mut inputs = inputs(&case, &device, false);
+        inputs.continues = Tensor::from_data(
+            TensorData::new(vec![0.0, 1.0, 1.0, 0.0], [case.batch, case.steps, 1]),
+            &device,
+        );
+        let mut recorder = Recorder::new(case.seed);
+        let result = run_sequence_inner(
+            &model,
+            &case.config,
+            SequenceInputs {
+                observations: &inputs.observations,
+                actions: &inputs.actions,
+                rewards: &inputs.rewards,
+                continues: &inputs.continues,
+                mask: &inputs.mask,
+            },
+            None,
+            case.warmup,
+            || recorder.uniform(),
+            &device,
+        );
+        assert!(
+            matches!(
+                result,
+                Err(ModelError::InvalidInput(
+                    "legacy sequence window crosses an episode boundary"
+                ))
+            ),
+            "{result:?}"
+        );
+        assert!(recorder.draws.is_empty(), "drew before failing");
+    }
+
+    #[test]
+    fn terminal_last_step_and_masked_later_rows_are_valid() {
+        let device = Device::flex();
+        let case = cases()
+            .into_iter()
+            .find(|case| case.name == "t2-overshoot")
+            .expect("the oracle has a two-step case");
+        let model = model(&case, &device);
+        for (continues, mask) in [
+            (vec![1.0, 0.0, 1.0, 0.0], case.mask.clone()),
+            (vec![0.0, 1.0, 1.0, 0.0], vec![1.0, 0.0, 1.0, 1.0]),
+        ] {
+            let mut inputs = inputs(&case, &device, false);
+            inputs.continues = Tensor::from_data(
+                TensorData::new(continues, [case.batch, case.steps, 1]),
+                &device,
+            );
+            inputs.mask =
+                Tensor::from_data(TensorData::new(mask, [case.batch, case.steps]), &device);
+            let mut recorder = Recorder::new(case.seed);
+            run_sequence_inner(
+                &model,
+                &case.config,
+                SequenceInputs {
+                    observations: &inputs.observations,
+                    actions: &inputs.actions,
+                    rewards: &inputs.rewards,
+                    continues: &inputs.continues,
+                    mask: &inputs.mask,
+                },
+                None,
+                case.warmup,
+                || recorder.uniform(),
+                &device,
+            )
+            .expect("terminal end and masked later row are valid");
+            assert_eq!(
+                recorder.draws.len(),
+                case.steps * case.batch * case.config.groups
+            );
         }
     }
 

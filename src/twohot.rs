@@ -19,8 +19,12 @@ pub fn symlog(x: f32) -> f32 {
 }
 
 /// Inverse of [`symlog`]: `symexp(x) = sign(x) * (exp(|x|) - 1)`.
+///
+/// The magnitude saturates at `symexp(88.0)` for inputs whose absolute value exceeds `88.0`,
+/// keeping the result finite in `f32`.
 pub fn symexp(x: f32) -> f32 {
-    x.signum() * x.abs().exp_m1()
+    const MAX_FINITE_INPUT: f32 = 88.0;
+    x.signum() * x.abs().min(MAX_FINITE_INPUT).exp_m1()
 }
 
 /// A two-hot codec over `bins` evenly-spaced coordinates in symlog space spanning
@@ -202,6 +206,15 @@ mod tests {
         assert!((encoded[2] - 0.768_950_94).abs() < 1.0e-6);
         assert!((encoded[3] - 0.231_049_06).abs() < 1.0e-6);
         assert_eq!(codec.decode(&[0.0, 0.0, 1.0, 0.0, 0.0]), 0.0);
+    }
+
+    #[test]
+    fn symexp_saturates_large_finite_inputs() {
+        for input in [89.0, f32::MAX, -89.0, -f32::MAX] {
+            let output = symexp(input);
+            assert!(output.is_finite(), "input={input}, output={output}");
+            assert_eq!(output, symexp(input.signum() * 88.0));
+        }
     }
 
     #[test]

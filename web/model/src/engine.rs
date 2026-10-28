@@ -6,6 +6,7 @@ use burn::tensor::{Device, Tensor, TensorData};
 use serde::{Deserialize, Serialize};
 use world_model::dynamics::{Fitter, Init, Noise, NoiseKey, Objective, Recipe, StreamId};
 
+use crate::PROTOCOL_SCHEMA;
 use crate::simulator::{
     ACTION_LIMIT, GliderState, POSITION_LIMIT, VELOCITY_LIMIT, step as simulator_step,
 };
@@ -96,6 +97,12 @@ pub struct TrainReport {
     pub updates: u64,
     pub reconstruction_loss: f32,
     pub kl_loss: f32,
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn protocol_schema() -> u32 {
+    crate::PROTOCOL_SCHEMA
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
@@ -277,7 +284,7 @@ impl Lab {
             });
         }
         Ok(ForecastResponse {
-            schema: 1,
+            schema: PROTOCOL_SCHEMA,
             backend: "flex",
             trained: self.fitter.fit_steps() > 0,
             updates: self.fitter.fit_steps(),
@@ -357,7 +364,7 @@ fn parse_request(request_json: &str) -> Result<ForecastRequest, Box<dyn std::err
 }
 
 pub fn validate_request(request: &ForecastRequest) -> Result<(), &'static str> {
-    if request.schema != 1 {
+    if request.schema != PROTOCOL_SCHEMA {
         return Err("unsupported forecast schema");
     }
     if !(1..=24).contains(&request.horizon) {
@@ -508,7 +515,7 @@ mod tests {
 
     fn request() -> ForecastRequest {
         ForecastRequest {
-            schema: 1,
+            schema: PROTOCOL_SCHEMA,
             seed: 3,
             start: [0.1, -0.2, 0.3, -0.4],
             horizon: 8,

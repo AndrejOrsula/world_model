@@ -66,9 +66,8 @@ impl UniformSource for SequenceRng {
 pub(crate) struct PhiloxSequence {
     key: NoiseKey,
     stream: StreamId,
-    // `block` is the next counter after `words`; it advances when a block is fetched. It wraps
-    // only after 2^64 blocks of four words from one sequence, about 584 years at one block per
-    // nanosecond, so the wrap is unreachable and draws stay infallible.
+    // `block` is the next counter after `words`; it advances when a block is fetched. Exhausting
+    // all 2^64 blocks panics because rand's TryRng interface here is intentionally infallible.
     block: u64,
     words: [u32; 4],
     // Index of the next word in `words`; 4 means the next draw fetches a block.
@@ -89,7 +88,10 @@ impl PhiloxSequence {
     fn next_u32(&mut self) -> u32 {
         if self.next == 4 {
             self.words = self.key.sequence_block(self.stream, self.block);
-            self.block = self.block.wrapping_add(1);
+            self.block = self
+                .block
+                .checked_add(1)
+                .expect("keyed noise sequence block counter exhausted");
             self.next = 0;
         }
         let word = self.words[self.next];
@@ -322,6 +324,14 @@ mod tests {
         assert_eq!((sequence.block, sequence.next), (1, 4));
         sequence.next_u32();
         assert_eq!((sequence.block, sequence.next), (2, 1));
+    }
+
+    #[test]
+    #[should_panic(expected = "keyed noise sequence block counter exhausted")]
+    fn keyed_sequence_counter_exhaustion_panics_instead_of_wrapping() {
+        let mut sequence = PhiloxSequence::new(NoiseKey::new(17), StreamId::new(23));
+        sequence.block = u64::MAX;
+        sequence.next_u32();
     }
 
     #[test]

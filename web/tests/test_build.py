@@ -25,7 +25,8 @@ class DistributionTests(unittest.TestCase):
             path = root / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             if relative == "index.html":
-                content = b'<script type="module" src="./app.js"></script><link href="./styles.css">'
+                content = (f'<meta http-equiv="Content-Security-Policy" content="{build.CSP}">'
+                           '<script type="module" src="./app.js"></script><link href="./styles.css">').encode()
             elif relative == "styles.css":
                 content = b"body { color: #123; }"
             elif relative == "demo-kit/tokens.css":
@@ -139,11 +140,22 @@ class DistributionTests(unittest.TestCase):
     def test_static_local_assets_must_be_relative(self):
         with tempfile.TemporaryDirectory() as temporary:
             site = Path(temporary)
-            (site / "index.html").write_text('<script src="/app.js"></script>', encoding="utf-8")
+            (site / "index.html").write_text(
+                f'<meta http-equiv="Content-Security-Policy" content="{build.CSP}"><script src="/app.js"></script>',
+                encoding="utf-8")
             (site / "styles.css").write_text("body {}", encoding="utf-8")
             (site / "demo-kit").mkdir()
             (site / "demo-kit/tokens.css").write_text("body {}", encoding="utf-8")
             with self.assertRaisesRegex(build.BuildError, "root-relative"):
+                build._validate_relative_runtime_refs(site)
+
+    def test_static_shell_requires_csp_and_external_code(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            site = Path(temporary)
+            (site / "index.html").write_text(
+                '<meta http-equiv="Content-Security-Policy" content="default-src \'self\'">',
+                encoding="utf-8")
+            with self.assertRaisesRegex(build.BuildError, "required Content-Security-Policy"):
                 build._validate_relative_runtime_refs(site)
 
     def test_demo_kit_manifest_binds_assets_and_font_license(self):
@@ -199,6 +211,18 @@ class DistributionTests(unittest.TestCase):
         self.assertEqual(environment["RUSTC_WORKSPACE_WRAPPER"], "")
         self.assertEqual(environment["CARGO_INCREMENTAL"], "0")
         self.assertEqual(environment["CARGO_BUILD_JOBS"], "2")
+
+    def test_wasm_build_remaps_cargo_home_and_checkout_paths(self):
+        environment = build._wasm_build_environment({"CARGO_HOME": "/srv/cargo-home", "RUSTFLAGS": ""})
+        self.assertEqual(environment["CARGO_ENCODED_RUSTFLAGS"].split("\x1f"), [
+            f"--remap-path-prefix={Path('/srv/cargo-home').resolve()}=/cargo",
+            f"--remap-path-prefix={build.ROOT.resolve()}=/world_model",
+        ])
+        self.assertEqual(environment["RUSTFLAGS"], "")
+        with patch.dict(os.environ, {"HOME": "/srv/home"}, clear=False):
+            fallback = build._wasm_build_environment({})
+        self.assertIn(f"--remap-path-prefix={Path('/srv/home/.cargo').resolve()}=/cargo",
+                      fallback["CARGO_ENCODED_RUSTFLAGS"].split("\x1f"))
 
     def test_wasm_commands_select_library_and_suppress_typescript(self):
         target_dir = Path("/tmp/wasm-target")

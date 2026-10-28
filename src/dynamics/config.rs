@@ -4,6 +4,10 @@ use crate::dynamics::core::DynamicsConfig;
 use crate::dynamics::losses::Objective;
 use crate::error::ConfigError;
 
+// Bound total resolution allocations to the inference snapshot resource limit (1 GiB).
+const MAX_MODEL_PARAMETER_ELEMENTS: usize = 256 * 1024 * 1024;
+const MAX_RESOLUTION_ALLOCATION_BYTES: usize = 1024 * 1024 * 1024;
+
 /// Identifier for the built-in dynamics model defaults used when resolving configuration layers.
 ///
 /// Changing these defaults requires a new version so resolution reports can identify the
@@ -42,10 +46,11 @@ pub(crate) struct RequestedConfig {
 /// A validated dynamics model configuration ready for model construction.
 ///
 /// Resolution guarantees positive hidden, group, class, feature, and observation dimensions;
-/// representable derived dimensions and parameter storage size; a valid optional pixel shape;
-/// valid reward-head settings; and an action schema whose width matches `n_actions`. Its
-/// `latent_dim` is the checked product of `groups` and `classes`. The resolution report records
-/// the field sources and defaults version used to produce these values.
+/// representable derived dimensions and resolution allocations capped at 256 Mi f32 model
+/// parameters and 1 GiB total; a valid optional pixel shape; valid reward-head settings; and an
+/// action schema whose width matches `n_actions`. Its `latent_dim` is the checked product of
+/// `groups` and `classes`. The resolution report records the field sources and defaults version
+/// used to produce these values.
 #[derive(Clone, Debug)]
 pub struct ResolvedConfig {
     pub(crate) raw: DynamicsConfig,
@@ -83,8 +88,8 @@ impl ConfigInput {
     /// Returns [`ConfigError::ClearRequired`] if a layer clears a required field or
     /// `action_schema`. Returns [`ConfigError::Invalid`] for invalid dimensions, `unimix`,
     /// pixel shape, reward settings, or action schema. Returns
-    /// [`ConfigError::DimensionOverflow`] if a derived dimension or model parameter size cannot
-    /// be represented.
+    /// [`ConfigError::DimensionOverflow`] if a derived dimension or allocation size cannot be
+    /// represented, or resolution allocations exceed the 256 Mi-element / 1 GiB ceilings.
     pub fn resolve_layers(layers: &[Self]) -> Result<ResolvedConfig, ConfigError> {
         let defaults = DynamicsConfig::default();
         let mut layered = LayeredResolution::new(layers);
@@ -175,12 +180,6 @@ impl RequestedConfig {
             posterior_input,
             decoder_input,
         )?;
-        model_parameter_count
-            .checked_mul(size_of::<f32>())
-            .filter(|bytes| isize::try_from(*bytes).is_ok())
-            .ok_or(ConfigError::DimensionOverflow {
-                field: "model_parameters",
-            })?;
         if let Some((channels, height, width)) = c.pixel {
             let pixels = channels
                 .checked_mul(height)
@@ -212,14 +211,29 @@ impl RequestedConfig {
                 reason: "is ignored by the scalar reward head and must use its default",
             });
         }
-        let action_schema = self
-            .action_schema
-            .unwrap_or_else(|| ActionSchema::Continuous {
-                lower_bounds: vec![f32::MIN; c.n_actions],
-                upper_bounds: vec![f32::MAX; c.n_actions],
-                units: vec!["unitless".to_owned(); c.n_actions],
-                preprocessing: "identity".to_owned(),
-            });
+        let model_parameter_bytes = model_parameter_count
+            .checked_mul(size_of::<f32>())
+            .filter(|_| model_parameter_count <= MAX_MODEL_PARAMETER_ELEMENTS)
+            .ok_or(ConfigError::DimensionOverflow {
+                field: "model_parameters",
+            })?;
+        let schema_bytes = if self.action_schema.is_none() {
+            default_action_schema_allocation_bytes(c.n_actions)?
+        } else {
+            0
+        };
+        model_parameter_bytes
+            .checked_add(schema_bytes)
+            .filter(|bytes| {
+                *bytes <= MAX_RESOLUTION_ALLOCATION_BYTES && isize::try_from(*bytes).is_ok()
+            })
+            .ok_or(ConfigError::DimensionOverflow {
+                field: "model_parameters",
+            })?;
+        let action_schema = match self.action_schema {
+            Some(schema) => schema,
+            None => default_action_schema(c.n_actions)?,
+        };
         if action_schema.width() != c.n_actions {
             return Err(ConfigError::Invalid {
                 field: "action_schema",
@@ -258,6 +272,54 @@ impl RequestedConfig {
             action_schema,
         })
     }
+}
+
+fn default_action_schema(n_actions: usize) -> Result<ActionSchema, ConfigError> {
+    let allocation_error = || ConfigError::Invalid {
+        field: "n_actions",
+        reason: "default action schema allocation failed",
+    };
+    let mut lower_bounds = Vec::new();
+    lower_bounds
+        .try_reserve_exact(n_actions)
+        .map_err(|_| allocation_error())?;
+    lower_bounds.resize(n_actions, f32::MIN);
+
+    let mut upper_bounds = Vec::new();
+    upper_bounds
+        .try_reserve_exact(n_actions)
+        .map_err(|_| allocation_error())?;
+    upper_bounds.resize(n_actions, f32::MAX);
+
+    let mut units = Vec::new();
+    units
+        .try_reserve_exact(n_actions)
+        .map_err(|_| allocation_error())?;
+    for _ in 0..n_actions {
+        let mut unit = String::new();
+        unit.try_reserve_exact("unitless".len())
+            .map_err(|_| allocation_error())?;
+        unit.push_str("unitless");
+        units.push(unit);
+    }
+
+    Ok(ActionSchema::Continuous {
+        lower_bounds,
+        upper_bounds,
+        units,
+        preprocessing: "identity".to_owned(),
+    })
+}
+
+fn default_action_schema_allocation_bytes(n_actions: usize) -> Result<usize, ConfigError> {
+    // Two f32 bound buffers, one String header per unit, each unit's 8-byte buffer,
+    // and the preprocessing string's 8-byte buffer.
+    n_actions
+        .checked_mul(2 * size_of::<f32>() + size_of::<String>() + "unitless".len())
+        .and_then(|bytes| bytes.checked_add("identity".len()))
+        .ok_or(ConfigError::DimensionOverflow {
+            field: "model_parameters",
+        })
 }
 
 fn parameter_count(
@@ -502,6 +564,64 @@ mod clear_tests {
                 Err(ConfigError::DimensionOverflow { .. })
             ));
         }
+    }
+
+    #[test]
+    fn config_rejects_resource_excess_before_default_action_schema_allocation() {
+        for input in [
+            ConfigInput {
+                n_actions: Field::Set(10_000_000),
+                ..Default::default()
+            },
+            ConfigInput {
+                obs_dim: Field::Set(10_000_000),
+                ..Default::default()
+            },
+        ] {
+            assert!(matches!(
+                ConfigInput::resolve_layers(&[input]),
+                Err(ConfigError::DimensionOverflow {
+                    field: "model_parameters"
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn default_action_schema_allocation_counts_toward_resolution_ceiling() {
+        let input = ConfigInput {
+            hidden: Field::Set(1),
+            groups: Field::Set(1),
+            classes: Field::Set(1),
+            feature: Field::Set(1),
+            obs_dim: Field::Set(1),
+            n_actions: Field::Set(40_000_000),
+            ..Default::default()
+        };
+        assert!(matches!(
+            ConfigInput::resolve_layers(&[input]),
+            Err(ConfigError::DimensionOverflow {
+                field: "model_parameters"
+            })
+        ));
+    }
+
+    #[test]
+    fn default_config_keeps_its_action_schema() {
+        let config = ConfigInput::resolve_layers(&[]).unwrap();
+        assert_eq!(config.action_dim(), 2);
+        assert!(matches!(
+            config.action_schema(),
+            ActionSchema::Continuous {
+                lower_bounds,
+                upper_bounds,
+                units,
+                preprocessing,
+            } if lower_bounds == &[f32::MIN; 2]
+                && upper_bounds == &[f32::MAX; 2]
+                && units == &["unitless", "unitless"]
+                && preprocessing == "identity"
+        ));
     }
 
     #[test]

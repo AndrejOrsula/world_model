@@ -501,9 +501,10 @@ pub(crate) struct TeacherStep {
 /// and so the float association and draw order, that its recorded oracles pin.
 enum StepPolicy<'a> {
     /// Legacy contract ([`teacher_forced`]): the mask is a loss weight, not padding. Nothing resets
-    /// the state, and every row, masked or not, feeds its caller feature to the posterior, samples
-    /// through [`distributions::straight_through_unimix`] with one `uniform` call per batch row and
-    /// latent group, and advances the GRU. `latent` is the checked `groups * classes`.
+    /// the state, so callers must supply single-episode windows; every row, masked or not, feeds
+    /// its caller feature to the posterior, samples through
+    /// [`distributions::straight_through_unimix`] with one `uniform` call per batch row and latent
+    /// group, and advances the GRU. `latent` is the checked `groups * classes`.
     LossWeight {
         uniform: &'a mut dyn FnMut() -> f32,
         latent: usize,
@@ -677,7 +678,9 @@ fn teacher_pass(
 /// Draws exactly as `legacy::run_sequence`: one `uniform` call per batch row and latent group at
 /// every step, masked rows included, so the caller's random stream is unchanged. `valid` is the
 /// mask's sum, at least 1, held by the caller on the host; a binary mask sums exactly in any
-/// order, so it equals the device sum the legacy adapter reads back.
+/// order, so it equals the device sum the legacy adapter reads back. This uses the legacy
+/// loss-weight recurrence, which carries state through every row; callers must provide
+/// single-episode windows.
 ///
 /// # Errors
 ///

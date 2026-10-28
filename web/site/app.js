@@ -1,4 +1,5 @@
 import { drawArena, drawErrorChart } from "./render.js";
+import { SCHEMA, validateForecastResult } from "./protocol.js";
 
 const MAX_SEED = 0xffff_ffff;
 const MIN_HORIZON = 1;
@@ -54,7 +55,7 @@ function scenario() {
   const tx = el.thrustX * magnitude;
   const ty = el.thrustY * magnitude;
   return {
-    schema: 1,
+    schema: SCHEMA,
     seed: seedValue,
     start: [clamp(asNumber(el.x, -0.2), -2, 2), clamp(asNumber(el.y, 0.1), -2, 2), clamp(asNumber(el.vx, 0.68), -1.5, 1.5), clamp(asNumber(el.vy, 0.34), -1.5, 1.5)],
     horizon,
@@ -81,30 +82,6 @@ function applySeededState(seed, velocityLimit = 0.85) {
   el.x.value = String(start.x); el.y.value = String(start.y);
   el.vx.value = String(start.vx); el.vy.value = String(start.vy);
   updateValues();
-}
-
-function validateResponse(data, request) {
-  const row = (value) => Array.isArray(value) && value.length === 4 && value.every(Number.isFinite);
-  if (!data || data.schema !== 1 || typeof data.backend !== "string" || typeof data.trained !== "boolean"
-      || !Number.isSafeInteger(data.updates) || data.updates < 0 || data.horizon !== request.horizon
-      || data.seed !== request.seed || !Array.isArray(data.history) || !data.history.every(row)
-      || !row(data.initial) || !Array.isArray(data.branches) || data.branches.length !== 3) {
-    throw new TypeError("The model worker returned an invalid forecast response.");
-  }
-  const ids = new Set();
-  for (const branch of data.branches) {
-    if (!branch || !["coast", "thrust", "brake"].includes(branch.id) || ids.has(branch.id)
-        || !Array.isArray(branch.actions) || branch.actions.length !== request.horizon || !branch.actions.every((action) => Array.isArray(action) && action.length === 2 && action.every(Number.isFinite))
-        || !Array.isArray(branch.predicted) || branch.predicted.length !== request.horizon + 1 || !branch.predicted.every(row)
-        || !Array.isArray(branch.truth) || branch.truth.length !== request.horizon + 1 || !branch.truth.every(row)
-        || !Array.isArray(branch.error) || branch.error.length !== request.horizon || !branch.error.every(Number.isFinite)
-        || !Number.isFinite(branch.rmse) || branch.rmse < 0 || !Number.isFinite(branch.persistenceRmse) || branch.persistenceRmse < 0) {
-      throw new TypeError("The model worker returned an invalid forecast branch.");
-    }
-    ids.add(branch.id);
-  }
-  if (!["coast", "thrust", "brake"].every((id) => ids.has(id))) throw new TypeError("The model worker omitted a forecast branch.");
-  return data;
 }
 
 function setStatus(state, message) {
@@ -216,6 +193,12 @@ function applyStatus(status) {
 
 async function connect() {
   const myGeneration = ++generation;
+  busy = false;
+  el.cancel.hidden = true;
+  el.cancel.disabled = false;
+  el.cancel.textContent = "Cancel";
+  cancelCompletion = null;
+  cancelStatusWaiter = null;
   clearTrainingProgress();
   if (client) client.dispose();
   client = null;
@@ -266,7 +249,7 @@ async function requestForecast() {
     const result = await client.forecast(request);
     if (myGeneration !== generation) return;
     if (myRevision !== scenarioRevision) return;
-    forecastResult = validateResponse(result, request);
+    forecastResult = validateForecastResult(result, request);
     currentStep = 0;
     el.arenaEmpty.hidden = true;
     setStatus("ready", forecastResult.trained ? "Trained world model ready. Futures share the same observed state." : "Untrained model loaded. Results shown are real, but not evidence of learned forecasts.");
@@ -298,13 +281,13 @@ function showProgress(progress) {
   const total = Number.isFinite(progress.total) ? progress.total : 0;
   const fraction = total > 0 ? clamp(step / total, 0, 1) : 0;
   el.progress.hidden = false;
-  el.progressFill.style.width = `${Math.round(fraction * 100)}%`;
+  el.progressFill.value = Math.round(fraction * 100);
   el.progressCopy.textContent = progress.message || (total ? `Update ${Math.min(step, total)} of ${total}` : "Updating model…");
 }
 
 function clearTrainingProgress() {
   el.progress.hidden = true;
-  el.progressFill.style.width = "0%";
+  el.progressFill.value = 0;
   el.progressCopy.textContent = "Ready when you are";
 }
 
@@ -329,8 +312,7 @@ function updateValues() {
   byId("drag-value").value = format(asNumber(el.drag, 0.9), 2);
   byId("thrust-value").value = format(asNumber(el.magnitude, 0.35), 2);
   const angle = Math.atan2(-el.thrustY, el.thrustX);
-  const scale = Math.hypot(el.thrustX, el.thrustY) * 0.9;
-  el.padVector.style.transform = `rotate(${angle}rad) scaleX(${scale})`;
+  el.padVector.setAttribute("transform", `rotate(${angle * 180 / Math.PI} 50 50)`);
   el.thrustDirectionValue.value = `${el.thrustX >= 0 ? "+" : ""}${format(el.thrustX, 2)} x, ${el.thrustY >= 0 ? "+" : ""}${format(el.thrustY, 2)} y`;
 }
 
@@ -439,7 +421,7 @@ async function copyShare() {
 
 function exportForecast() {
   if (!forecastResult) return;
-  const documentData = { schema: 1, scenario: scenario(), forecast: forecastResult };
+  const documentData = { schema: SCHEMA, scenario: scenario(), forecast: forecastResult };
   const blob = new Blob([`${JSON.stringify(documentData, null, 2)}\n`], { type: "application/json" });
   const link = document.createElement("a");
   const objectUrl = URL.createObjectURL(blob);
@@ -450,49 +432,57 @@ function exportForecast() {
 
 async function teach() {
   if (!client || busy) return;
+  const myGeneration = generation;
   busy = true;
   stopPlayback();
   setReady(false);
   el.cancel.hidden = false;
   el.progress.hidden = false;
-  el.progressFill.style.width = "0%";
+  el.progressFill.value = 0;
   el.progressCopy.textContent = "Starting real optimizer updates…";
   setStatus("training", "Training the dynamics model with synthetic glider experience…");
   try {
     const steps = clamp(Math.trunc(asNumber(el.teachSteps, 10)), 1, 20);
     const outcome = await client.teach({ steps });
+    if (myGeneration !== generation) return;
     if (outcome && Number.isSafeInteger(outcome.updates) && outcome.updates >= 0) el.updates.textContent = outcome.updates.toLocaleString();
-    el.progressFill.style.width = "100%";
+    el.progressFill.value = 100;
     el.progressCopy.textContent = "Training complete. Forecasting the same scenario…";
     lastStatus = null;
     setStatus("ready", "Training finished. Comparing the updated model…");
     busy = false;
     await requestForecast();
+    if (myGeneration !== generation) return;
     el.trainNote.textContent = "Training outcome and update count came from the worker.";
   } catch (error) {
     if (error?.canceled || error?.name === "AbortError") {
       if (error?.canceled && cancelCompletion) {
         await cancelCompletion;
+        if (myGeneration !== generation) return;
         busy = false;
         await requestForecast();
+        if (myGeneration !== generation) return;
       }
       if (el.status.dataset.state !== "error") {
         setStatus("ready", "Training cancelled. Completed updates remain in the model.");
       }
       el.progressCopy.textContent = "Cancelled. Completed updates are kept.";
     } else {
+      if (myGeneration !== generation) return;
       console.error("world_model training failed", error);
       setStatus("error", "Training stopped before completion. Try again or restore the starter.");
       el.progressCopy.textContent = error?.message || "Training failed.";
     }
   } finally {
-    busy = false;
-    el.cancel.hidden = true;
-    el.cancel.disabled = false;
-    el.cancel.textContent = "Cancel";
-    cancelCompletion = null;
-    cancelStatusWaiter = null;
-    setReady(Boolean(client) && el.status.dataset.state !== "error");
+    if (myGeneration === generation) {
+      busy = false;
+      el.cancel.hidden = true;
+      el.cancel.disabled = false;
+      el.cancel.textContent = "Cancel";
+      cancelCompletion = null;
+      cancelStatusWaiter = null;
+      setReady(Boolean(client) && el.status.dataset.state !== "error");
+    }
   }
 }
 
@@ -506,7 +496,7 @@ async function resetModel(trained) {
     await client.resetModel({ trained });
     clearTrainingProgress();
     const result = await client.forecast(scenario());
-    forecastResult = validateResponse(result, scenario());
+    forecastResult = validateForecastResult(result, scenario());
     currentStep = 0;
     setStatus("ready", trained ? "Trained starter restored." : "Model reset. This model is untrained.");
     render();

@@ -65,12 +65,13 @@ export function validateTeachSteps(steps) {
   return steps;
 }
 
-export function validateForecastResult(result) {
+export function validateForecastResult(result, request) {
   if (!result || typeof result !== "object" || Array.isArray(result) || result.schema !== SCHEMA) {
     throw protocolError("forecast result schema must be 1", "invalid_response");
   }
   const { branches, horizon } = result;
   if (!Number.isInteger(horizon) || horizon < 1 || horizon > LIMITS.maxHorizon ||
+      (request && (horizon !== request.horizon || result.seed !== request.seed)) ||
       typeof result.backend !== "string" || !Number.isInteger(result.seed) ||
       typeof result.trained !== "boolean" || !Number.isInteger(result.updates) ||
       result.seed < 0 || result.seed > 0xffff_ffff || result.updates < 0 ||
@@ -89,13 +90,17 @@ export function validateForecastResult(result) {
         !Array.isArray(branch.predicted) || !Array.isArray(branch.truth) ||
         !Array.isArray(branch.error) || branch.predicted.length !== horizon + 1 ||
         branch.truth.length !== horizon + 1 || branch.error.length !== horizon ||
-        ![branch.rmse, branch.persistenceRmse].every(finite) ||
+        ![branch.rmse, branch.persistenceRmse].every((value) => finite(value) && value >= 0) ||
         !Array.from(branch.predicted).every((row) => finiteVector(row, 4)) ||
         !Array.from(branch.truth).every((row) => finiteVector(row, 4)) ||
         !Array.from(branch.error).every(finite)) {
       throw protocolError("forecast result contains invalid or non-finite branch data", "invalid_response");
     }
     branchIds.add(branch.id);
+  }
+  if (!branches.every((branch) => ["coast", "thrust", "brake"].includes(branch.id)) ||
+      !["coast", "thrust", "brake"].every((id) => branchIds.has(id))) {
+    throw protocolError("forecast result omits a required branch", "invalid_response");
   }
   return result;
 }

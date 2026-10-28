@@ -27,6 +27,8 @@ LOCK = MODEL / "Cargo.lock"
 SCHEMA = "world-model-web-build-v1"
 STARTER_GENERATOR_VERSION = 2
 STARTER_RECIPE = "dynamics_controlled_reconstruction_kl_v1_relative_position_free_bits_0.1_balance_1.0_scale_0.2"
+CSP = ("default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; "
+       "img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'")
 MODEL_FILES = (
     "manifest.json",
     "weights.bin",
@@ -312,6 +314,15 @@ def validate_starter(directory: Path = STARTER) -> dict[str, str]:
 def _validate_relative_runtime_refs(site: Path = SITE) -> None:
     """Reject root-relative local script/style/font/worker references in the static shell."""
     html = (site / "index.html").read_text(encoding="utf-8")
+    csp = re.findall(r'<meta\s+http-equiv=["\']Content-Security-Policy["\']\s+content="([^"]+)',
+                     html, flags=re.IGNORECASE)
+    if csp != [CSP]:
+        raise BuildError("static shell must contain the required Content-Security-Policy meta")
+    if re.search(r"<(?:script|style)(?:\s[^>]*)?>\s*[^\s<][\s\S]*?</(?:script|style)",
+                 html, flags=re.IGNORECASE):
+        raise BuildError("static shell must not contain inline script or style blocks")
+    if re.search(r"\sstyle\s*=|\son[a-z]+\s*=", html, flags=re.IGNORECASE):
+        raise BuildError("static shell must not contain inline styles or event handlers")
     css = (site / "styles.css").read_text(encoding="utf-8")
     kit_css = (site / "demo-kit/tokens.css").read_text(encoding="utf-8")
     refs = re.findall(r"(?:src|href)=[\"']([^\"']+)[\"']", html, flags=re.IGNORECASE)
@@ -334,6 +345,18 @@ def _declared_environment() -> dict[str, str]:
     env = declared_environment()
     env["CARGO_BUILD_JOBS"] = "2"
     return env
+
+
+def _wasm_build_environment(env: dict[str, str]) -> dict[str, str]:
+    """``env`` with host paths remapped out of the WASM, so every host builds the same bytes.
+
+    Panic locations embed source paths; without remapping, the public artifact would carry the
+    builder's Cargo home and checkout paths and differ between CI and a local build. Only the
+    WASM target sees these flags: with ``--target``, Cargo does not pass them to build scripts.
+    """
+    cargo_home = Path(env.get("CARGO_HOME") or Path.home() / ".cargo").expanduser().resolve()
+    flags = [f"--remap-path-prefix={cargo_home}=/cargo", f"--remap-path-prefix={ROOT.resolve()}=/world_model"]
+    return {**env, "CARGO_ENCODED_RUSTFLAGS": "\x1f".join(flags)}
 
 
 def _cargo_wasm_command(target_dir: Path) -> list[str]:
@@ -640,7 +663,7 @@ def build(out_dir: Path, *, wasm_bindgen: Path | None = None, allow_download: bo
     try:
         command = _cargo_wasm_command(target_dir)
         print("Building locked production WASM with two Cargo jobs", flush=True)
-        subprocess.run(command, cwd=ROOT, env=env, check=True)
+        subprocess.run(command, cwd=ROOT, env=_wasm_build_environment(env), check=True)
         wasm = target_dir / WASM_TARGET / "release/world_model_web.wasm"
         safe_regular_file(wasm, label="release WASM artifact")
         pkg = stage / "pkg"

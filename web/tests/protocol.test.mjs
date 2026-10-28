@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 
 import { createClient } from "../site/client.js";
 import {
@@ -11,6 +12,7 @@ import {
 } from "../site/protocol.js";
 
 const request = () => ({ schema: 1, seed: 2, start: [0, 0, 0, 0], horizon: 2, thrust: [0.5, -0.5], drag: 0.9 });
+const fixture = JSON.parse(readFileSync(new URL("./fixtures/protocol-v1.json", import.meta.url), "utf8"));
 const result = () => ({
   schema: 1, backend: "flex", trained: true, updates: 4, seed: 2, horizon: 2,
   history: [[0, 0, 0, 0]], initial: [0, 0, 0, 0], model: { family: "dynamics", trained: true, updates: 4 },
@@ -28,7 +30,7 @@ class FakeWorker {
   postMessage(message) { this.sent.push(message); }
   terminate() { this.terminated = true; }
   emit(data) { this.listeners.get("message")?.({ data }); }
-  emitReady() { this.emit({ schema: 1, type: "status", state: "ready", trained: true, updates: 4 }); }
+  emitReady() { this.emit({ schema: 1, protocolSchema: 1, type: "status", state: "ready", trained: true, updates: 4 }); }
 }
 
 function fakeClient(options = {}) {
@@ -58,6 +60,11 @@ test("validates finite bounded forecast and teaching inputs", () => {
   }
   assert.equal(validateTeachSteps(1), 1);
   assert.throws(() => validateTeachSteps(201));
+});
+
+test("shared Rust and JavaScript protocol fixture satisfies both contracts", () => {
+  assert.equal(validateForecastRequest(fixture.request), fixture.request);
+  assert.equal(validateForecastResult(fixture.response, fixture.request), fixture.response);
 });
 
 test("rejects malformed and non-finite model output", () => {
@@ -152,6 +159,16 @@ test("worker failure terminates transport and rejects pending work", async () =>
   await assert.rejects(forecast, /simulated worker crash/);
   assert.equal(fake.terminated, true);
   await assert.rejects(client.resetModel({ trained: true }), /Worker stopped/);
+  client.dispose();
+});
+
+test("client rejects a worker whose WASM protocol schema differs", async () => {
+  const fake = new FakeWorker();
+  const client = createClient({ workerFactory: () => fake });
+  const ready = assert.rejects(client.ready, /protocol schemas do not match/);
+  fake.emit({ schema: 1, protocolSchema: 2, type: "status", state: "ready", trained: false, updates: 0 });
+  await ready;
+  assert.equal(fake.terminated, true);
   client.dispose();
 });
 

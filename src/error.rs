@@ -163,7 +163,7 @@ pub enum FitError {
     Objective(#[from] ObjectiveError),
     #[error(transparent)]
     Recipe(#[from] RecipeError),
-    #[error("weighted-total readback failed")]
+    #[error("training loss readback failed")]
     Readback(#[source] burn::backend::ExecutionError),
     #[error("recipe-weighted total is non-finite")]
     NonFiniteTotal,

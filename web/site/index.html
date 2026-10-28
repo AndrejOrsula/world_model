@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
   <meta name="theme-color" content="#1f1f1f">
   <meta name="description" content="Fork a drifting glider's future. Compare a learned world model with its simulator.">
   <title>Fork the future · world_model</title>
@@ -102,7 +103,7 @@
           </fieldset>
           <fieldset class="control-fieldset thrust-field"><legend>Thrust direction <span class="legend-unit">drag or use arrows</span></legend>
             <div class="thrust-control-row"><div id="thrust-pad" class="thrust-pad" role="application" tabindex="0" aria-label="Two-dimensional thrust direction pad. Drag to aim; use arrow keys to change direction.">
-                <span class="pad-cross cross-h" aria-hidden="true"></span><span class="pad-cross cross-v" aria-hidden="true"></span><span class="pad-ring" aria-hidden="true"></span><span class="pad-vector" id="pad-vector" aria-hidden="true"><i></i></span><span class="pad-origin" aria-hidden="true"></span><span class="pad-words pad-left" aria-hidden="true">−X</span><span class="pad-words pad-right" aria-hidden="true">+X</span><span class="pad-words pad-up" aria-hidden="true">+Y</span><span class="pad-words pad-down" aria-hidden="true">−Y</span>
+                <span class="pad-cross cross-h" aria-hidden="true"></span><span class="pad-cross cross-v" aria-hidden="true"></span><span class="pad-ring" aria-hidden="true"></span><svg class="pad-vector" aria-hidden="true" viewBox="0 0 100 100"><g id="pad-vector"><path d="M50 50H81M75 45L81 50L75 55"></path></g></svg><span class="pad-origin" aria-hidden="true"></span><span class="pad-words pad-left" aria-hidden="true">−X</span><span class="pad-words pad-right" aria-hidden="true">+X</span><span class="pad-words pad-up" aria-hidden="true">+Y</span><span class="pad-words pad-down" aria-hidden="true">−Y</span>
               </div><div class="thrust-magnitude"><label for="thrust-magnitude"><span>Magnitude</span><output id="thrust-value">0.35</output></label><input id="thrust-magnitude" type="range" min="0" max="0.8" step="0.01" value="0.35"><p class="control-hint">Direction <output id="thrust-direction-value">+0.86 x, +0.51 y</output></p></div></div>
             <p class="sr-only" id="thrust-announcement" aria-live="polite"></p>
           </fieldset>
@@ -121,7 +122,7 @@
 
         <section class="panel teaching-panel" aria-labelledby="teaching-title"><div class="teach-top"><div><p class="eyebrow">OPTIONAL / HANDS ON</p><h2 id="teaching-title">Teach the model.</h2></div><span class="teach-spark" aria-hidden="true">✳</span></div><p class="teach-copy">Run a short burst of optimizer updates, then compare the next forecast.</p>
           <div class="teach-actions"><label class="teach-count" for="teach-steps">Updates <select id="teach-steps"><option value="5">5</option><option value="10" selected>10</option><option value="20">20</option></select></label><button type="button" id="teach-button" class="secondary-button" disabled>Train model <span aria-hidden="true">↗</span></button><button type="button" id="cancel-train" class="quiet-button" hidden>Cancel</button></div>
-          <div id="training-progress" class="training-progress" hidden><div class="progress-track"><span id="progress-fill"></span></div><span id="progress-copy">Ready when you are</span></div>
+          <div id="training-progress" class="training-progress" hidden><progress class="progress-track" id="progress-fill" max="100" value="0" aria-label="Training progress"></progress><span id="progress-copy">Ready when you are</span></div>
           <div class="starter-actions"><button type="button" id="restore-starter" class="text-button" disabled>Restore trained starter</button><button type="button" id="reset-untrained" class="text-button" disabled>Reset untrained</button></div><p class="train-note" id="train-note">The starter’s training status will be reported by the model.</p>
         </section>
       </aside>

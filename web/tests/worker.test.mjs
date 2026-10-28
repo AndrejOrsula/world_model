@@ -54,3 +54,20 @@ test("starter loader rejects failed HTTP responses", async () => {
     /Starter model fetch failed \(503\)/,
   );
 });
+
+test("every worker status after the WASM model loads carries its protocol schema", () => {
+  const statusSource = workerSource.match(/function status\(state, message, error\) \{[\s\S]*?\n\}/)?.[0];
+  assert.ok(statusSource, "worker exposes its status implementation");
+  assert.match(workerSource, /protocolSchema = wasm\.protocol_schema\(\);[\s\S]*status\("ready", "Starter model ready"\)/,
+    "worker records the WASM protocol schema before its first ready status");
+  const posted = [];
+  const context = { scope: { postMessage: (message) => posted.push(message) }, SCHEMA: 1, trained: true, updates: 3,
+    protocolSchema: undefined };
+  const status = runInNewContext(`(${statusSource})`, context);
+  status("loading", "Loading the browser model");
+  context.protocolSchema = 1;
+  status("ready", "Teaching complete");
+  status("ready", "Teaching canceled");
+  assert.equal("protocolSchema" in posted[0], false);
+  assert.deepEqual(posted.slice(1).map((message) => message.protocolSchema), [1, 1]);
+});

@@ -88,6 +88,10 @@ export function createClient({ onStatus = () => {}, onProgress = () => {}, worke
     const message = event.data;
     if (!message || message.schema !== SCHEMA) return;
     if (message.type === "status") {
+      if (message.state === "ready" && message.protocolSchema !== SCHEMA) {
+        failWorker("Worker and WASM protocol schemas do not match");
+        return;
+      }
       report(message);
       if (message.state === "ready" && !bootSettled) {
         clearTimeout(bootTimer);

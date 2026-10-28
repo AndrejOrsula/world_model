@@ -4,6 +4,9 @@ pub mod engine;
 mod simulator;
 pub mod training_data;
 
+/// Version of the JSON protocol shared by the browser worker and model.
+pub const PROTOCOL_SCHEMA: u32 = 1;
+
 pub use engine::{ForecastRequest, ForecastResponse, Lab, LabDescription};
 pub use simulator::{GliderState, step as simulator_step};
 pub use training_data::{generate_batch, training_config};

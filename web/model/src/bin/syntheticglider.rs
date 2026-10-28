@@ -175,7 +175,7 @@ fn verify_replay_and_snapshot(
     Box<dyn std::error::Error>,
 > {
     let request = ForecastRequest {
-        schema: 1,
+        schema: world_model_web::PROTOCOL_SCHEMA,
         seed: 741,
         start: [0.25, -0.15, 0.2, -0.1],
         horizon: 8,
@@ -253,7 +253,7 @@ fn evaluate(lab: &Lab, seed: u64) -> Result<Metrics, Box<dyn std::error::Error>>
             if episode % 3 == 0 { -0.8 } else { 0.8 },
         ];
         let response = world_model_web::block_on(lab.forecast(ForecastRequest {
-            schema: 1,
+            schema: world_model_web::PROTOCOL_SCHEMA,
             seed: episode as u32,
             start,
             horizon: 24,
