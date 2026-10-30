@@ -5,28 +5,33 @@ use crate::error::SnapshotError;
 use crate::snapshot::ACCEPTED_INFERENCE_PRODUCERS;
 #[cfg(all(feature = "training", feature = "checkpoint"))]
 use crate::snapshot::BURN_VERSION;
+#[cfg(feature = "checkpoint")]
+pub(crate) use crate::snapshot::codec::ProducerInput;
 use crate::snapshot::{Checkpoint, SnapshotLimits};
 #[cfg(all(feature = "training", feature = "checkpoint"))]
 use crate::snapshot::{RngSnapshot, StreamCursor, TrainerCheckpoint, TrainerStream};
-#[cfg(feature = "checkpoint")]
-use serde::de::DeserializeOwned;
 #[cfg(feature = "checkpoint")]
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "checkpoint")]
 use sha2::{Digest, Sha256};
 
+#[cfg(feature = "checkpoint")]
+use crate::config::ObservationPart;
+#[cfg(all(test, feature = "checkpoint", feature = "flex"))]
+use crate::snapshot::codec::WEIGHT_PARSES;
+#[cfg(feature = "checkpoint")]
+use crate::snapshot::codec::{
+    ActionSchemaV1, ActionV1, ObservationPartV1, ObservationV1, Producer, WeightSpec, digest,
+    f32_weight_specs, hex, is_json_exact_integer, parse_json, present_option, required_option,
+    validate_hex, validate_manifest_size, validate_weights,
+};
+#[cfg(all(feature = "training", feature = "checkpoint"))]
+use crate::snapshot::codec::{MAX_JSON_EXACT_INTEGER, MAX_TENSOR_COUNT};
+
 const INFERENCE_FORMAT: &str = "world_model.inference";
 #[cfg(all(feature = "training", feature = "checkpoint"))]
 const TRAINER_FORMAT: &str = "world_model.trainer";
 const FORMAT_VERSION: u32 = 1;
-const MAX_MANIFEST_BYTES: usize = 64 * 1024;
-const MAX_SAFE_TENSORS_HEADER: usize = 1024 * 1024;
-const MAX_TENSOR_COUNT: usize = 100_000;
-const MAX_TENSOR_RANK: usize = 8;
-const MAX_TENSOR_ELEMENTS: usize = 256 * 1024 * 1024;
-#[cfg(feature = "checkpoint")]
-const MAX_JSON_EXACT_INTEGER: u64 = (1_u64 << 53) - 1;
-
 #[cfg(feature = "checkpoint")]
 impl Checkpoint {
     pub(crate) fn into_weights(self) -> Vec<u8> {
@@ -134,68 +139,17 @@ pub(crate) struct ConfigV1 {
     action_schema: ActionSchemaV1,
     #[serde(deserialize_with = "required_option")]
     pixel: Option<(usize, usize, usize)>,
+    /// Omitted for the vector and pixel encoders, so their manifests keep their bytes; when
+    /// present it must be a non-empty array (`null` is rejected: one canonical form).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_option"
+    )]
+    mixed: Option<Vec<ObservationPartV1>>,
     unimix: f32,
     reward_bins: usize,
     reward_symlog_range: f32,
-}
-
-#[cfg(feature = "checkpoint")]
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum ActionSchemaV1 {
-    DiscreteOneHot {
-        cardinality: usize,
-    },
-    Continuous {
-        lower_bounds: Vec<f32>,
-        upper_bounds: Vec<f32>,
-        units: Vec<String>,
-        preprocessing: String,
-    },
-}
-
-#[cfg(feature = "checkpoint")]
-impl From<&crate::data::ActionSchema> for ActionSchemaV1 {
-    fn from(schema: &crate::data::ActionSchema) -> Self {
-        match schema {
-            crate::data::ActionSchema::DiscreteOneHot { cardinality } => Self::DiscreteOneHot {
-                cardinality: *cardinality,
-            },
-            crate::data::ActionSchema::Continuous {
-                lower_bounds,
-                upper_bounds,
-                units,
-                preprocessing,
-            } => Self::Continuous {
-                lower_bounds: lower_bounds.clone(),
-                upper_bounds: upper_bounds.clone(),
-                units: units.clone(),
-                preprocessing: preprocessing.clone(),
-            },
-        }
-    }
-}
-
-#[cfg(feature = "checkpoint")]
-impl From<&ActionSchemaV1> for crate::data::ActionSchema {
-    fn from(schema: &ActionSchemaV1) -> Self {
-        match schema {
-            ActionSchemaV1::DiscreteOneHot { cardinality } => Self::DiscreteOneHot {
-                cardinality: *cardinality,
-            },
-            ActionSchemaV1::Continuous {
-                lower_bounds,
-                upper_bounds,
-                units,
-                preprocessing,
-            } => Self::Continuous {
-                lower_bounds: lower_bounds.clone(),
-                upper_bounds: upper_bounds.clone(),
-                units: units.clone(),
-                preprocessing: preprocessing.clone(),
-            },
-        }
-    }
 }
 
 #[cfg(feature = "checkpoint")]
@@ -221,43 +175,6 @@ pub(crate) struct ArchitectureV1 {
     pub(crate) semantic_identity: String,
     pub(crate) resolved_config: ConfigV1,
     output_meaning: String,
-}
-
-#[cfg(feature = "checkpoint")]
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ObservationV1 {
-    pub(crate) dim: usize,
-    dtype: String,
-    preprocessing: String,
-}
-
-#[cfg(feature = "checkpoint")]
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ActionV1 {
-    pub(crate) dim: usize,
-    dtype: String,
-    encoding: String,
-}
-
-#[cfg(feature = "checkpoint")]
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct WeightSpec {
-    pub(crate) name: String,
-    pub(crate) shape: Vec<usize>,
-    pub(crate) dtype: String,
-}
-
-#[cfg(feature = "checkpoint")]
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Producer {
-    package_version: String,
-    burn_version: String,
-    features: Vec<String>,
-    backend_device: String,
 }
 
 #[cfg(all(feature = "training", feature = "checkpoint"))]
@@ -500,6 +417,10 @@ pub(crate) fn config_v1(config: &crate::dynamics::ResolvedConfig) -> ConfigV1 {
         n_actions: raw.n_actions,
         action_schema: config.action_schema().into(),
         pixel: raw.pixel,
+        mixed: raw
+            .mixed
+            .as_ref()
+            .map(|parts| parts.iter().map(ObservationPartV1::from).collect()),
         unimix: raw.unimix,
         reward_bins: raw.reward_bins,
         reward_symlog_range: raw.reward_symlog_range,
@@ -511,6 +432,10 @@ pub(crate) fn config_v1(config: &crate::dynamics::ResolvedConfig) -> ConfigV1 {
 #[cfg(feature = "checkpoint")]
 pub(crate) fn semantic_identity(config: &ConfigV1) -> String {
     let action_schema = crate::data::ActionSchema::from(&config.action_schema);
+    let mixed = config
+        .mixed
+        .as_ref()
+        .map(|parts| parts.iter().map(ObservationPart::from).collect::<Vec<_>>());
     let fields = super::identity::SemanticFields {
         hidden: config.hidden,
         groups: config.groups,
@@ -520,6 +445,7 @@ pub(crate) fn semantic_identity(config: &ConfigV1) -> String {
         n_actions: config.n_actions,
         action_schema: &action_schema,
         pixel: config.pixel,
+        mixed: mixed.as_deref(),
         unimix: config.unimix,
         reward_bins: config.reward_bins,
         reward_symlog_range: config.reward_symlog_range,
@@ -590,14 +516,6 @@ fn encode_inference_manifest(
     let text = serde_json::to_string(&dto)?;
     validate_manifest_size(&text)?;
     Ok(text)
-}
-
-#[cfg(feature = "checkpoint")]
-pub(crate) struct ProducerInput {
-    pub package_version: String,
-    pub burn_version: String,
-    pub features: Vec<String>,
-    pub backend_device: String,
 }
 
 #[cfg(feature = "checkpoint")]
@@ -681,7 +599,7 @@ fn parse_inference_metadata(text: &str) -> Result<InferenceManifestV1, SnapshotE
 /// Validate a manifest's resolved configuration. Only the wire checks live here: the defaults
 /// version and the JSON exact-integer bound on every integer field.
 /// [`ConfigInput::resolve_layers`](crate::dynamics::ConfigInput::resolve_layers) is the single
-/// semantic validator; its action-schema and pixel rejections keep their manifest reasons.
+/// semantic validator; its action-schema, pixel and mixed rejections keep their manifest reasons.
 #[cfg(feature = "checkpoint")]
 fn validate_config_v1(config: &ConfigV1) -> Result<(), SnapshotError> {
     let integers = [
@@ -709,6 +627,16 @@ fn validate_config_v1(config: &ConfigV1) -> Result<(), SnapshotError> {
             reason: "invalid pixel dimensions".into(),
         });
     }
+    if config.mixed.as_ref().is_some_and(|parts| {
+        parts
+            .iter()
+            .flat_map(|part| part.integers())
+            .any(|value| !is_json_exact_integer(value))
+    }) {
+        return Err(SnapshotError::Manifest {
+            reason: "invalid mixed components".into(),
+        });
+    }
     let action_schema = crate::data::ActionSchema::from(&config.action_schema);
     crate::dynamics::ConfigInput::resolve_layers(&[crate::dynamics::ConfigInput {
         hidden: crate::config::Field::Set(config.hidden),
@@ -719,6 +647,12 @@ fn validate_config_v1(config: &ConfigV1) -> Result<(), SnapshotError> {
         n_actions: crate::config::Field::Set(config.n_actions),
         action_schema: crate::config::Field::Set(action_schema),
         pixel: crate::config::Field::Set(config.pixel),
+        mixed: crate::config::Field::Set(
+            config
+                .mixed
+                .as_ref()
+                .map(|parts| parts.iter().map(ObservationPart::from).collect()),
+        ),
         unimix: crate::config::Field::Set(config.unimix),
         reward_bins: crate::config::Field::Set(config.reward_bins),
         reward_symlog_range: crate::config::Field::Set(config.reward_symlog_range),
@@ -733,6 +667,10 @@ fn validate_config_v1(config: &ConfigV1) -> Result<(), SnapshotError> {
             | crate::error::ConfigError::DimensionOverflow { field: "pixel" } => {
                 "invalid pixel dimensions"
             }
+            crate::error::ConfigError::Invalid { field: "mixed", .. }
+            | crate::error::ConfigError::DimensionOverflow { field: "mixed" } => {
+                "invalid mixed components"
+            }
             _ => "invalid or unsupported resolved config",
         };
         SnapshotError::Manifest {
@@ -740,33 +678,6 @@ fn validate_config_v1(config: &ConfigV1) -> Result<(), SnapshotError> {
         }
     })?;
     Ok(())
-}
-
-#[cfg(feature = "checkpoint")]
-fn is_json_exact_integer(value: usize) -> bool {
-    u64::try_from(value).is_ok_and(|value| value <= MAX_JSON_EXACT_INTEGER)
-}
-
-#[cfg(feature = "checkpoint")]
-fn required_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Option::<T>::deserialize(deserializer)
-}
-
-#[cfg(feature = "checkpoint")]
-fn parse_json<T: DeserializeOwned>(text: &str) -> Result<T, SnapshotError> {
-    let mut deserializer = serde_json::Deserializer::from_str(text);
-    let value = serde_path_to_error::deserialize(&mut deserializer).map_err(|error| {
-        SnapshotError::JsonPath {
-            path: error.path().to_string(),
-            source: error.into_inner(),
-        }
-    })?;
-    deserializer.end()?;
-    Ok(value)
 }
 
 #[cfg(all(feature = "training", feature = "checkpoint"))]
@@ -971,201 +882,12 @@ fn validate_rng(rng: Option<&RngSnapshotV1>) -> Result<(), SnapshotError> {
     Ok(())
 }
 
-#[cfg(feature = "checkpoint")]
-fn validate_manifest_size(text: &str) -> Result<(), SnapshotError> {
-    if text.len() > MAX_MANIFEST_BYTES {
-        return Err(SnapshotError::Limit {
-            what: "manifest bytes",
-        });
-    }
-    Ok(())
-}
-
-/// Parse and check a `SafeTensors` payload: size limits, header and data offsets, tensor shapes,
-/// and finite F32 values. Returns its tensor specifications in payload order, any dtype.
-#[cfg(feature = "checkpoint")]
-fn validate_weights(
-    bytes: &[u8],
-    limits: SnapshotLimits,
-) -> Result<Vec<WeightSpec>, SnapshotError> {
-    if bytes.len() > limits.max_weights_bytes {
-        return Err(SnapshotError::Limit {
-            what: "weights bytes",
-        });
-    }
-    if bytes.len() < 8 {
-        return Err(SnapshotError::Weights {
-            reason: "truncated header length",
-        });
-    }
-    let header_len = usize::try_from(u64::from_le_bytes(
-        bytes[..8]
-            .try_into()
-            .expect("header length is checked to contain 8 bytes"),
-    ))
-    .map_err(|_| SnapshotError::Limit {
-        what: "header bytes",
-    })?;
-    if header_len > MAX_SAFE_TENSORS_HEADER || header_len > bytes.len() - 8 {
-        return Err(SnapshotError::Limit {
-            what: "header bytes",
-        });
-    }
-    validate_data_offsets(&bytes[8..8 + header_len], bytes.len() - 8 - header_len)?;
-    let parsed = parse_safetensors(bytes)?;
-    let tensors = parsed.tensors();
-    if tensors.len() > MAX_TENSOR_COUNT {
-        return Err(SnapshotError::Limit {
-            what: "tensor count",
-        });
-    }
-    let mut specs = Vec::with_capacity(tensors.len());
-    for (name, tensor) in tensors {
-        validate_tensor_shape(&name, tensor.shape())?;
-        if tensor.dtype() == safetensors::Dtype::F32
-            && tensor
-                .data()
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .any(|bytes| !f32::from_le_bytes(*bytes).is_finite())
-        {
-            return Err(SnapshotError::Weights {
-                reason: "non-finite tensor value",
-            });
-        }
-        specs.push(WeightSpec {
-            name,
-            shape: tensor.shape().to_vec(),
-            dtype: format!("{:?}", tensor.dtype()),
-        });
-    }
-    Ok(specs)
-}
-
-/// Parse a `SafeTensors` payload; every payload parse goes through here.
-#[cfg(feature = "checkpoint")]
-fn parse_safetensors(bytes: &[u8]) -> Result<safetensors::SafeTensors<'_>, SnapshotError> {
-    #[cfg(test)]
-    WEIGHT_PARSES.with(|parses| parses.set(parses.get() + 1));
-    safetensors::SafeTensors::deserialize(bytes).map_err(SnapshotError::SafeTensors)
-}
-
-#[cfg(all(test, feature = "checkpoint"))]
-thread_local! {
-    /// `SafeTensors` payload parses on this thread, so a test can count one save's.
-    static WEIGHT_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Rejects a tensor data offset past the payload before `safetensors` reads the header:
-/// safetensors 0.8 adds the header length to the last end offset without an overflow check,
-/// which panics where overflow checks are on. A header that does not parse is left to
-/// `safetensors`, which reports it.
-#[cfg(feature = "checkpoint")]
-fn validate_data_offsets(header: &[u8], payload_len: usize) -> Result<(), SnapshotError> {
-    let Ok(serde_json::Value::Object(entries)) = serde_json::from_slice(header) else {
-        return Ok(());
-    };
-    let past_payload = |offset: &serde_json::Value| {
-        offset
-            .as_u64()
-            .is_some_and(|offset| u64::try_from(payload_len).map_or(true, |len| offset > len))
-    };
-    let beyond = entries
-        .iter()
-        .filter(|(name, _)| name.as_str() != "__metadata__")
-        .filter_map(|(_, entry)| entry.get("data_offsets")?.as_array())
-        .any(|offsets| offsets.iter().any(past_payload));
-    if beyond {
-        return Err(SnapshotError::Weights {
-            reason: "tensor data offsets exceed the payload",
-        });
-    }
-    Ok(())
-}
-
-#[cfg(feature = "checkpoint")]
-fn validate_tensor_shape(name: &str, shape: &[usize]) -> Result<(), SnapshotError> {
-    if shape.len() > MAX_TENSOR_RANK {
-        return Err(SnapshotError::Limit {
-            what: "tensor rank",
-        });
-    }
-    if shape
-        .iter()
-        .any(|dimension| u64::try_from(*dimension).map_or(true, |value| value >= (1_u64 << 53)))
-    {
-        return Err(SnapshotError::Limit {
-            what: "tensor dimension",
-        });
-    }
-    let count = shape
-        .iter()
-        .try_fold(1usize, |n, dim| n.checked_mul(*dim))
-        .ok_or(SnapshotError::Limit {
-            what: "tensor elements",
-        })?;
-    if count > MAX_TENSOR_ELEMENTS {
-        return Err(SnapshotError::Limit {
-            what: "tensor elements",
-        });
-    }
-    if name.is_empty() {
-        return Err(SnapshotError::Weights {
-            reason: "empty tensor name",
-        });
-    }
-    Ok(())
-}
-
-/// The manifest's `weights` entry for checked payload `specs`: every tensor must be F32, and the
-/// list is sorted by name.
-#[cfg(feature = "checkpoint")]
-fn f32_weight_specs(mut specs: Vec<WeightSpec>) -> Result<Vec<WeightSpec>, SnapshotError> {
-    if specs.iter().any(|spec| spec.dtype != "F32") {
-        return Err(SnapshotError::Weights {
-            reason: "unsupported tensor dtype",
-        });
-    }
-    specs.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(specs)
-}
-
 #[cfg(all(feature = "training", feature = "checkpoint"))]
 fn parse_hex_u64(value: &str) -> Result<u64, SnapshotError> {
     validate_hex(value, 16)?;
     u64::from_str_radix(value, 16).map_err(|_| SnapshotError::Manifest {
         reason: "invalid hexadecimal integer".into(),
     })
-}
-
-#[cfg(feature = "checkpoint")]
-fn validate_hex(value: &str, len: usize) -> Result<(), SnapshotError> {
-    if value.len() != len
-        || !value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err(SnapshotError::Manifest {
-            reason: "hexadecimal value must be lowercase and fixed width".into(),
-        });
-    }
-    Ok(())
-}
-
-#[cfg(feature = "checkpoint")]
-fn digest(bytes: &[u8]) -> String {
-    hex(&Sha256::digest(bytes))
-}
-#[cfg(feature = "checkpoint")]
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    bytes
-        .iter()
-        .fold(String::with_capacity(bytes.len() * 2), |mut out, b| {
-            let _ = write!(out, "{b:02x}");
-            out
-        })
 }
 
 #[cfg(all(test, feature = "checkpoint", feature = "flex"))]
@@ -1261,6 +983,7 @@ mod tests {
         let mut wrong_specs = manifest.clone();
         wrong_specs["weights"][0]["shape"] = serde_json::json!([1, 2, 3]);
         let invalid_config = "Manifest { reason: \"invalid or unsupported resolved config\" }";
+        let invalid_mixed = "Manifest { reason: \"invalid mixed components\" }";
         let cases = [
             (
                 "truncated",
@@ -1347,11 +1070,71 @@ mod tests {
                 weights.clone(),
                 "Manifest { reason: \"invalid pixel dimensions\" }",
             ),
+            (
+                "empty mixed",
+                with_config(&[("mixed", serde_json::json!([]))]),
+                weights.clone(),
+                invalid_mixed,
+            ),
+            (
+                "mixed width",
+                with_config(&[("mixed", serde_json::json!([{"state": {"dim": 3}}]))]),
+                weights.clone(),
+                invalid_mixed,
+            ),
+            (
+                "zero mixed part",
+                with_config(&[(
+                    "mixed",
+                    serde_json::json!([{"state": {"dim": 4}}, {"state": {"dim": 0}}]),
+                )]),
+                weights.clone(),
+                invalid_mixed,
+            ),
+            (
+                "inexact JSON mixed",
+                with_config(&[(
+                    "mixed",
+                    serde_json::json!([{"pixels": {"channels": 1_u64 << 53, "height": 1, "width": 1}}]),
+                )]),
+                weights.clone(),
+                invalid_mixed,
+            ),
+            (
+                "mixed with pixel",
+                with_config(&[
+                    ("pixel", serde_json::json!([1, 2, 2])),
+                    ("mixed", serde_json::json!([{"state": {"dim": 4}}])),
+                ]),
+                weights.clone(),
+                invalid_mixed,
+            ),
         ];
         for (name, manifest, weights, expected) in cases {
             let error = Checkpoint::from_parts(serde_json::to_string(&manifest).unwrap(), weights)
                 .expect_err(name);
             assert_eq!(format!("{error:?}"), expected, "{name}");
+        }
+        // `mixed` is absent or a non-empty array of known parts; anything else fails to parse.
+        for (name, value) in [
+            ("null mixed", serde_json::Value::Null),
+            ("mixed object", serde_json::json!({"state": {"dim": 4}})),
+            ("unknown part", serde_json::json!([{"audio": {"dim": 4}}])),
+            (
+                "unknown member",
+                serde_json::json!([{"state": {"dim": 4, "offset": 0}}]),
+            ),
+        ] {
+            let error = Checkpoint::from_parts(
+                serde_json::to_string(&with_config(&[("mixed", value)])).unwrap(),
+                weights.clone(),
+            )
+            .expect_err(name);
+            assert!(
+                matches!(&error, SnapshotError::JsonPath { path, .. }
+                    if path.starts_with("architecture.resolved_config.mixed")),
+                "{name}: {error:?}"
+            );
         }
         let error = Checkpoint::from_parts_with_limits(
             checkpoint.manifest_json().to_owned(),
@@ -1377,6 +1160,8 @@ mod tests {
                 r#"defaults b5c0d95d5a8db722a02b5f15fe16bb33e1be57ded55412e42b9c5c83d67d7f75"#,
                 "\n",
                 r#"pixel-continuous-twohot 140ff0ce35d64d14b4942f87e5c9271207a3862cdcbffb843f24e9593fe59cf3"#,
+                "\n",
+                r#"mixed b51991f9b82749acb4e54095848ba7531474af108bd0ccb9257c79a973e5cf06"#,
                 "\n",
             )
         );
@@ -1419,6 +1204,7 @@ mod tests {
             n_actions: 2,
             action_schema: ActionSchemaV1::DiscreteOneHot { cardinality: 2 },
             pixel: None,
+            mixed: None,
             unimix: 0.0,
             reward_bins: 0,
             reward_symlog_range: crate::dynamics::core::DynamicsConfig::default()

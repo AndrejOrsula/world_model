@@ -32,3 +32,9 @@ path = "fuzz_targets/trainer_restore.rs"
 test = false
 doc = false
 bench = false
+
+
+# The root manifest's aarch64 override, which a detached workspace must repeat: at opt-level 0
+# gemm-f16's half-precision NEON helpers do not assemble on aarch64 Linux.
+[profile.dev.package.gemm-f16]
+opt-level = 3

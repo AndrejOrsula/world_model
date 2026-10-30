@@ -3,15 +3,9 @@ pub mod config;
 pub(crate) mod core;
 pub mod forecast;
 mod identity;
-#[cfg(test)]
-#[cfg(all(feature = "checkpoint", feature = "flex"))]
-mod inference_fixture;
 pub mod losses;
 pub mod model;
 pub mod noise;
-#[cfg(test)]
-#[cfg(feature = "flex")]
-mod refactor_oracle;
 pub(crate) mod sequence_objective;
 #[cfg(feature = "training")]
 pub mod training;

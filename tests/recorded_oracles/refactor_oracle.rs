@@ -8,17 +8,16 @@
 //! `flattened_encoding_matches_per_step_encoding_within_reassociation` pins the earlier digests
 //! and bounds the difference.
 
-use burn::module::{Module, ModuleVisitor, Param};
+use burn::module::{Module, ModuleMapper, ModuleVisitor, Param};
 use burn::tensor::{Device, Tensor, TensorData};
 
-use super::config::{ConfigInput, ResolvedConfig};
-use super::model::{Init, Model};
-use super::noise::{Noise, NoiseKey, StreamId};
-use crate::config::Field::Set;
-use crate::data::{
+use world_model::config::Field::Set;
+use world_model::data::{
     BatchShape, TransitionBatchInput, TransitionDataInput, TransitionMetadata,
     ValidatedTransitionBatch,
 };
+use world_model::dynamics::{ConfigInput, Init, Model, Noise, NoiseKey, ResolvedConfig, StreamId};
+use world_model::unstable::{Dynamics, DynamicsConfig};
 
 fn fnv(hash: &mut u64, words: impl IntoIterator<Item = u32>) {
     for word in words {
@@ -94,34 +93,92 @@ fn ramp(len: usize, offset: f32) -> Vec<f32> {
         .collect()
 }
 
-fn configs() -> Vec<(&'static str, ResolvedConfig)> {
+/// The oracle configurations, each with the `unstable::DynamicsConfig` its sequence-helper rows
+/// take: the same values over `DynamicsConfig::default()`, which supplies the resolution defaults.
+fn configs() -> Vec<(&'static str, ResolvedConfig, DynamicsConfig)> {
+    let mut vector = ConfigInput::default();
+    vector.hidden = Set(6);
+    vector.groups = Set(3);
+    vector.classes = Set(4);
+    vector.feature = Set(5);
+    vector.unimix = Set(0.1);
+    let mut vector_raw = DynamicsConfig::default();
+    vector_raw.hidden = 6;
+    vector_raw.groups = 3;
+    vector_raw.classes = 4;
+    vector_raw.feature = 5;
+    vector_raw.unimix = 0.1;
+    let mut pixel = ConfigInput::default();
+    pixel.hidden = Set(6);
+    pixel.groups = Set(2);
+    pixel.classes = Set(3);
+    pixel.feature = Set(5);
+    pixel.obs_dim = Set(4);
+    pixel.pixel = Set(Some((1, 2, 2)));
+    let mut pixel_raw = DynamicsConfig::default();
+    pixel_raw.hidden = 6;
+    pixel_raw.groups = 2;
+    pixel_raw.classes = 3;
+    pixel_raw.feature = 5;
+    pixel_raw.obs_dim = 4;
+    pixel_raw.pixel = Some((1, 2, 2));
     vec![
         (
             "vector",
-            ConfigInput::resolve_layers(&[ConfigInput {
-                hidden: Set(6),
-                groups: Set(3),
-                classes: Set(4),
-                feature: Set(5),
-                unimix: Set(0.1),
-                ..Default::default()
-            }])
-            .unwrap(),
+            ConfigInput::resolve_layers(&[vector]).unwrap(),
+            vector_raw,
         ),
         (
             "pixel",
-            ConfigInput::resolve_layers(&[ConfigInput {
-                hidden: Set(6),
-                groups: Set(2),
-                classes: Set(3),
-                feature: Set(5),
-                obs_dim: Set(4),
-                pixel: Set(Some((1, 2, 2))),
-                ..Default::default()
-            }])
-            .unwrap(),
+            ConfigInput::resolve_layers(&[pixel]).unwrap(),
+            pixel_raw,
         ),
     ]
+}
+
+/// The model's parameters in an unstable [`Dynamics`], for the sequence helpers that take one.
+///
+/// `Model` keeps its `Dynamics` private and is its only module field, so a compatibility-built
+/// `Dynamics` of the same configuration takes the model's parameter values in module visiting
+/// order. Building it draws from Flex's global RNG; every compatibility row below reseeds first.
+fn unstable_dynamics(model: &Model, config: &DynamicsConfig, device: &Device) -> Dynamics {
+    struct Collect(Vec<TensorData>);
+    impl ModuleVisitor for Collect {
+        fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+            self.0.push(param.val().into_data());
+        }
+    }
+    struct Replace<'a> {
+        values: std::vec::IntoIter<TensorData>,
+        device: &'a Device,
+    }
+    impl ModuleMapper for Replace<'_> {
+        fn map_float<const D: usize>(&mut self, param: Param<Tensor<D>>) -> Param<Tensor<D>> {
+            let data = self
+                .values
+                .next()
+                .expect("the model has a value for every parameter");
+            assert_eq!(
+                *data.shape(),
+                param.val().shape(),
+                "parameter shapes differ"
+            );
+            let device = self.device;
+            param.map(|_| Tensor::from_data(data, device))
+        }
+    }
+    let mut collect = Collect(Vec::new());
+    model.visit(&mut collect);
+    let mut replace = Replace {
+        values: collect.0.into_iter(),
+        device,
+    };
+    let dynamics = Dynamics::new(config, device).unwrap().map(&mut replace);
+    assert!(
+        replace.values.next().is_none(),
+        "the model has more parameters"
+    );
+    dynamics
 }
 
 fn one_hot_actions(rows: usize, width: usize) -> Vec<f32> {
@@ -175,13 +232,10 @@ fn keyed_model(config: &ResolvedConfig, device: &Device, key: u64) -> Model {
 /// The oracle report for `device`; with an autodiff device it also digests gradients.
 fn report(device: &Device) -> String {
     let mut out = String::new();
-    let objective = super::losses::Objective::default();
-    for (name, config) in configs() {
+    let objective = world_model::dynamics::Objective::default();
+    for (name, config, raw) in configs() {
         let model = keyed_model(&config, device, 501);
-        out.push_str(&format!(
-            "{name} init={:016x}\n",
-            module_digest(model.inner())
-        ));
+        out.push_str(&format!("{name} init={:016x}\n", module_digest(&model)));
         for (lanes, steps) in [(1, 1), (1, 3), (2, 3), (3, 2)] {
             let noise = Noise::Keyed {
                 key: NoiseKey::new(503),
@@ -213,10 +267,7 @@ fn report(device: &Device) -> String {
                 #[cfg(feature = "training")]
                 if device.is_autodiff() {
                     let grads = (losses.reconstruction + losses.kl).backward();
-                    out.push_str(&format!(
-                        " grads={:016x}",
-                        gradient_digest(model.inner(), &grads)
-                    ));
+                    out.push_str(&format!(" grads={:016x}", gradient_digest(&model, &grads)));
                 }
                 out.push('\n');
             }
@@ -224,7 +275,11 @@ fn report(device: &Device) -> String {
         if device.is_autodiff() {
             continue;
         }
-        let legacy_config = config.legacy(&objective);
+        let mut legacy_config = raw;
+        legacy_config.free_bits = objective.free_bits();
+        legacy_config.kl_balance = objective.kl_balance();
+        legacy_config.kl_scale = objective.kl_scale();
+        let dynamics = unstable_dynamics(&model, &legacy_config, device);
         for lanes in [1, 2] {
             let steps = 3;
             let rows = lanes * steps;
@@ -240,10 +295,10 @@ fn report(device: &Device) -> String {
                 Tensor::<2>::from_data(TensorData::new(vec![1.0; rows], [lanes, steps]), device);
             let mut draw = 0u32;
             let (rewards, continues) = (sequence(ramp(rows, 0.9), 1), sequence(vec![1.0; rows], 1));
-            let losses = super::sequence_objective::run_sequence(
-                model.inner(),
+            let losses = world_model::unstable::run_sequence(
+                &dynamics,
                 &legacy_config,
-                super::sequence_objective::SequenceInputs {
+                world_model::unstable::SequenceInputs {
                     observations: &observations,
                     actions: &actions,
                     rewards: &rewards,
@@ -270,8 +325,8 @@ fn report(device: &Device) -> String {
                 "{name} B={lanes} run_sequence {} draws={draw}\n",
                 terms.join(" ")
             ));
-            let (rolled, frozen) = super::sequence_objective::model_horizon_error(
-                model.inner(),
+            let (rolled, frozen) = world_model::unstable::model_horizon_error(
+                &dynamics,
                 &legacy_config,
                 &observations,
                 &actions,
@@ -338,10 +393,10 @@ fn report(device: &Device) -> String {
 #[test]
 fn inference_paths_match_the_recorded_oracle() {
     // The compatibility rows reseed Flex's global RNG and digest the draws that follow.
-    let _rng = crate::internal::test_rng::FlexRngGuard::lock();
+    let _rng = crate::common::FlexRngGuard::lock();
     let report = report(&Device::flex());
     println!("{report}");
-    crate::internal::golden::assert_report(
+    crate::golden::assert_report(
         "refactor inference paths",
         &report,
         &[
@@ -446,10 +501,10 @@ fn inference_paths_match_the_recorded_oracle() {
 fn gradients_and_fitter_steps_match_the_recorded_oracle() {
     let device = Device::flex().autodiff();
     let mut report = report(&device);
-    for (name, config) in configs() {
-        let mut fitter = super::training::Fitter::new_with_init(
+    for (name, config, _) in configs() {
+        let mut fitter = world_model::dynamics::Fitter::new_with_init(
             config.clone(),
-            super::training::Recipe::default(),
+            world_model::dynamics::Recipe::default(),
             &device,
             Init::Keyed(NoiseKey::new(513)),
         )
@@ -474,12 +529,12 @@ fn gradients_and_fitter_steps_match_the_recorded_oracle() {
                 bits(outcome.losses.kl)[0]
             ));
         }
-        let params = module_digest(fitter.model().inner());
+        let params = module_digest(fitter.model());
         report.push_str(&format!("{name} fit params={params:016x}\n"));
         // The same steps over batches uploaded once end at the same parameters.
-        let mut prepared_fitter = super::training::Fitter::new_with_init(
+        let mut prepared_fitter = world_model::dynamics::Fitter::new_with_init(
             config.clone(),
-            super::training::Recipe::default(),
+            world_model::dynamics::Recipe::default(),
             &device,
             Init::Keyed(NoiseKey::new(513)),
         )
@@ -500,10 +555,10 @@ fn gradients_and_fitter_steps_match_the_recorded_oracle() {
                     .unwrap(),
             );
         }
-        assert_eq!(module_digest(prepared_fitter.model().inner()), params);
+        assert_eq!(module_digest(prepared_fitter.model()), params);
     }
     println!("{report}");
-    crate::internal::golden::assert_report(
+    crate::golden::assert_report(
         "refactor gradients and fitter steps",
         &report,
         &[
@@ -603,10 +658,10 @@ impl ModuleVisitor for GradValues<'_> {
 #[test]
 fn flattened_encoding_matches_per_step_encoding_within_reassociation() {
     let device = Device::flex().autodiff();
-    let objective = super::losses::Objective::default();
+    let objective = world_model::dynamics::Objective::default();
     let mut worst = 0.0f32;
     let mut digests = String::new();
-    for (name, config) in configs() {
+    for (name, config, _) in configs() {
         let model = keyed_model(&config, &device, 501);
         for (lanes, steps) in [(1, 3), (2, 3), (3, 2)] {
             let rows = lanes * steps;
@@ -662,12 +717,8 @@ fn flattened_encoding_matches_per_step_encoding_within_reassociation() {
                     grads: &grads,
                     values: Vec::new(),
                 };
-                model.inner().visit(&mut visitor);
-                (
-                    terms,
-                    visitor.values,
-                    gradient_digest(model.inner(), &grads),
-                )
+                model.visit(&mut visitor);
+                (terms, visitor.values, gradient_digest(&model, &grads))
             });
             let [
                 (flat_terms, flat_grads, _),
@@ -691,7 +742,7 @@ fn flattened_encoding_matches_per_step_encoding_within_reassociation() {
     println!("worst gradient difference relative to its tensor's largest entry: {worst:e}");
     // Per-step encoding reproduces the legacy-batch gradient digests `report` recorded before
     // single-pass encoding.
-    crate::internal::golden::assert_report(
+    crate::golden::assert_report(
         "per-step encoding gradients",
         &digests,
         &[

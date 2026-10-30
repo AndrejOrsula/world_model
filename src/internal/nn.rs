@@ -1,3 +1,4 @@
+use crate::config::ObservationPart;
 use crate::error::ConfigError;
 use burn::module::Module;
 use burn::module::Param;
@@ -259,6 +260,92 @@ pub enum MixedComponentDescriptor {
     },
 }
 
+impl MixedComponentDescriptor {
+    /// Checks configured mixed `parts` against the flat observation width `flat_dim`, reporting
+    /// errors under the configuration field `mixed`. Nothing is allocated.
+    pub(crate) fn check_parts(
+        parts: &[ObservationPart],
+        flat_dim: usize,
+    ) -> Result<(), ConfigError> {
+        if parts.is_empty() {
+            return Err(invalid("mixed", "must list at least one component"));
+        }
+        let mut width = 0usize;
+        for part in parts {
+            let len = match *part {
+                ObservationPart::State { dim } => Some(dim),
+                ObservationPart::Pixels {
+                    channels,
+                    height,
+                    width,
+                } => channels
+                    .checked_mul(height)
+                    .and_then(|pixels| pixels.checked_mul(width)),
+            }
+            .ok_or(ConfigError::DimensionOverflow { field: "mixed" })?;
+            let positive = match *part {
+                ObservationPart::State { dim } => dim > 0,
+                ObservationPart::Pixels {
+                    channels,
+                    height,
+                    width,
+                } => channels > 0 && height > 0 && width > 0,
+            };
+            if !positive {
+                return Err(invalid("mixed", "component dimensions must be positive"));
+            }
+            width = width
+                .checked_add(len)
+                .ok_or(ConfigError::DimensionOverflow { field: "mixed" })?;
+        }
+        if width != flat_dim {
+            return Err(invalid(
+                "mixed",
+                "component widths must sum to the observation width",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The descriptors of `parts` packed end to end from offset zero. The caller has checked
+    /// `parts` with [`Self::check_parts`], so no offset overflows.
+    pub(crate) fn packed(parts: &[ObservationPart]) -> Vec<Self> {
+        let mut offset = 0;
+        parts
+            .iter()
+            .map(|part| {
+                let descriptor = match *part {
+                    ObservationPart::State { dim } => Self::State { offset, dim },
+                    ObservationPart::Pixels {
+                        channels,
+                        height,
+                        width,
+                    } => Self::Pixels {
+                        offset,
+                        channels,
+                        height,
+                        width,
+                    },
+                };
+                offset += descriptor.len();
+                descriptor
+            })
+            .collect()
+    }
+
+    fn len(self) -> usize {
+        match self {
+            Self::State { dim, .. } => dim,
+            Self::Pixels {
+                channels,
+                height,
+                width,
+                ..
+            } => channels * height * width,
+        }
+    }
+}
+
 /// State branch of a mixed encoder.
 #[derive(Module, Debug)]
 pub struct MixedStatePart {
@@ -301,6 +388,18 @@ impl MixedEncoder {
         latent: usize,
         device: &Device,
     ) -> Result<Self, ConfigError> {
+        Self::check(parts, flat_dim, hidden, latent)?;
+        Ok(Self::new(parts, hidden, latent, device))
+    }
+
+    /// The validation of [`Self::try_new_compat`], without creating parameters; returns the
+    /// encoder's parameter count.
+    pub(crate) fn check(
+        parts: &[MixedComponentDescriptor],
+        flat_dim: usize,
+        hidden: usize,
+        latent: usize,
+    ) -> Result<usize, ConfigError> {
         require_positive("mixed encoder dimensions", &[flat_dim, hidden, latent])?;
         if parts.is_empty() {
             return Err(invalid("mixed encoder components", "must not be empty"));
@@ -383,7 +482,17 @@ impl MixedEncoder {
         let fuse = linear_parameters(fuse_width, latent, "mixed parameter count")?;
         parameters.push(fuse);
         checked_parameter_bytes(&parameters, "mixed parameter bytes")?;
+        checked_sum(&parameters, "mixed parameter bytes")
+    }
 
+    /// Builds the branches in `parts` order and then the fuse layer with Burn's initializers.
+    /// The caller has validated `parts` with [`Self::check`].
+    pub(crate) fn new(
+        parts: &[MixedComponentDescriptor],
+        hidden: usize,
+        latent: usize,
+        device: &Device,
+    ) -> Self {
         let modules = parts
             .iter()
             .map(|part| match *part {
@@ -406,10 +515,77 @@ impl MixedEncoder {
                 }),
             })
             .collect();
-        Ok(Self {
+        Self {
             parts: modules,
-            fuse: LinearConfig::new(fuse_width, latent).init(device),
-        })
+            fuse: LinearConfig::new(parts.len() * latent, latent).init(device),
+        }
+    }
+
+    /// Keyed counterpart of [`Self::new`]. Branch `i` draws from `{path}.{i}.{state}` (MLP
+    /// `fc1`/`fc2`) or `{path}.{i}.{pixels}` (`conv1`/`conv2`/`head`), with the branch names
+    /// given by `[state, pixels]`, and the fuse layer from `{path}.fuse`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_keyed(
+        parts: &[MixedComponentDescriptor],
+        hidden: usize,
+        latent: usize,
+        device: &Device,
+        key: crate::internal::random::NoiseKey,
+        stream: crate::internal::random::StreamId,
+        path: &str,
+        [state, pixels]: [&str; 2],
+    ) -> Self {
+        let modules = parts
+            .iter()
+            .enumerate()
+            .map(|(index, part)| match *part {
+                MixedComponentDescriptor::State { offset, dim } => {
+                    MixedPart::State(MixedStatePart {
+                        mlp: Mlp::new_keyed(
+                            dim,
+                            hidden,
+                            latent,
+                            device,
+                            key,
+                            stream,
+                            &format!("{path}.{index}.{state}"),
+                        ),
+                        offset,
+                        dim,
+                    })
+                }
+                MixedComponentDescriptor::Pixels {
+                    offset,
+                    channels,
+                    height,
+                    width,
+                } => MixedPart::Pixels(MixedPixelsPart {
+                    conv: ConvEncoder::new_keyed(
+                        channels,
+                        height,
+                        width,
+                        latent,
+                        device,
+                        key,
+                        stream,
+                        &format!("{path}.{index}.{pixels}"),
+                    ),
+                    offset,
+                    len: channels * height * width,
+                }),
+            })
+            .collect();
+        Self {
+            parts: modules,
+            fuse: keyed_linear(
+                parts.len() * latent,
+                latent,
+                device,
+                key,
+                stream,
+                &format!("{path}.fuse"),
+            ),
+        }
     }
 
     /// Encodes the packed observation `obs:[batch, flat_dim]` to `[batch, latent]`.

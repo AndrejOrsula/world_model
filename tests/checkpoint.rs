@@ -3,7 +3,7 @@
 mod common;
 
 use burn::tensor::{Device, Tensor, TensorData};
-use world_model::config::Field;
+use world_model::config::{Field, ObservationPart};
 use world_model::dynamics::ConfigInput;
 use world_model::dynamics::Init;
 use world_model::dynamics::Model;
@@ -196,6 +196,110 @@ fn safetensors_checkpoint_roundtrips_weights_revision_and_forecast() {
         common::bits(a.future_latents),
         common::bits(b.future_latents)
     );
+}
+
+#[test]
+fn mixed_encoder_checkpoint_roundtrips_and_records_its_parts() {
+    let device = Device::flex();
+    let parts = vec![
+        ObservationPart::State { dim: 3 },
+        ObservationPart::Pixels {
+            channels: 1,
+            height: 4,
+            width: 6,
+        },
+        ObservationPart::State { dim: 2 },
+    ];
+    let mut layer = ConfigInput::default();
+    layer.hidden = Field::Set(8);
+    layer.groups = Field::Set(2);
+    layer.classes = Field::Set(3);
+    layer.feature = Field::Set(8);
+    layer.obs_dim = Field::Set(29);
+    let vector = ConfigInput::resolve_layers(std::slice::from_ref(&layer)).unwrap();
+    layer.mixed = Field::Set(Some(parts));
+    let config = ConfigInput::resolve_layers(&[layer]).unwrap();
+
+    let model = keyed_model(&config, &device);
+    let checkpoint = model.save_checkpoint().unwrap();
+    let manifest: serde_json::Value = serde_json::from_str(checkpoint.manifest_json()).unwrap();
+    assert_eq!(
+        manifest["architecture"]["resolved_config"]["mixed"],
+        serde_json::json!([
+            {"state": {"dim": 3}},
+            {"pixels": {"channels": 1, "height": 4, "width": 6}},
+            {"state": {"dim": 2}},
+        ])
+    );
+    let vector_checkpoint = keyed_model(&vector, &device).save_checkpoint().unwrap();
+    assert!(!vector_checkpoint.manifest_json().contains("mixed"));
+
+    // Public ingestion of the saved parts restores the model bit for bit.
+    let parsed = Checkpoint::from_parts(
+        checkpoint.manifest_json().to_owned(),
+        checkpoint.weights().to_vec(),
+    )
+    .unwrap();
+    let restored = Model::load_checkpoint_trusted(&config, &device, parsed).unwrap();
+    let resaved = restored.save_checkpoint().unwrap();
+    assert_eq!(checkpoint.weights(), resaved.weights());
+    assert_eq!(checkpoint.manifest_json(), resaved.manifest_json());
+    let observation = Tensor::from_data(
+        TensorData::new((0..29).map(|i| i as f32 / 29.0).collect(), [1, 29]),
+        &device,
+    );
+    let noise = Noise::Keyed {
+        key: NoiseKey::new(0x31),
+        stream: StreamId::new(2),
+    };
+    let actions = Tensor::from_data(
+        TensorData::new(vec![1.0, 0.0, 0.0, 1.0], [1, 2, 2]),
+        &device,
+    );
+    let forecast = |model: &Model| {
+        let carry = model
+            .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+            .unwrap();
+        let posterior = model.observe(&carry, observation.clone(), noise).unwrap();
+        let mean = model
+            .forecast_mean_field(&posterior, actions.clone())
+            .unwrap();
+        (
+            common::bits(mean.future_observations),
+            common::bits(mean.future_latents),
+        )
+    };
+    assert_eq!(forecast(&model), forecast(&restored));
+
+    // The parts are architecture: a vector or differently packed configuration refuses the
+    // snapshot, and a mixed configuration refuses a vector snapshot.
+    assert!(matches!(
+        Model::load_checkpoint(&vector, &device, checkpoint.clone()),
+        Err(SnapshotError::ConfigMismatch)
+    ));
+    let mut reordered = ConfigInput::default();
+    reordered.hidden = Field::Set(8);
+    reordered.groups = Field::Set(2);
+    reordered.classes = Field::Set(3);
+    reordered.feature = Field::Set(8);
+    reordered.obs_dim = Field::Set(29);
+    reordered.mixed = Field::Set(Some(vec![
+        ObservationPart::State { dim: 5 },
+        ObservationPart::Pixels {
+            channels: 1,
+            height: 4,
+            width: 6,
+        },
+    ]));
+    let reordered = ConfigInput::resolve_layers(&[reordered]).unwrap();
+    assert!(matches!(
+        Model::load_checkpoint(&reordered, &device, checkpoint),
+        Err(SnapshotError::ConfigMismatch)
+    ));
+    assert!(matches!(
+        Model::load_checkpoint(&config, &device, vector_checkpoint),
+        Err(SnapshotError::ConfigMismatch)
+    ));
 }
 
 #[test]

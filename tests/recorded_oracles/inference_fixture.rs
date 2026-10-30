@@ -5,7 +5,7 @@
 //! 0.22.0 and committed unchanged. The test loads them through the public ingestion path and
 //! compares a fixed keyed-noise inference sequence, bit for bit, with goldens keyed by
 //! floating-point class. It is the cross-version evidence on which a later Burn keeps 0.22.0 in
-//! [`ACCEPTED_INFERENCE_PRODUCERS`](crate::snapshot::ACCEPTED_INFERENCE_PRODUCERS), as the
+//! [`ACCEPTED_INFERENCE_PRODUCERS`](world_model::snapshot::ACCEPTED_INFERENCE_PRODUCERS), as the
 //! supported-producer policy requires (Burn 0.22.1 admitted it), so neither the files nor their
 //! goldens change when Burn does. [`write_inference_fixture`] wrote the files; the directory's
 //! `README.md` gives the command.
@@ -15,11 +15,9 @@ use std::num::NonZeroUsize;
 use burn::tensor::{Device, Tensor, TensorData};
 use sha2::Sha256;
 
-use super::config::{ConfigInput, ResolvedConfig};
-use super::model::{Init, Model};
-use super::noise::{Noise, NoiseKey, StreamId};
-use crate::config::Field::Set;
-use crate::snapshot::{BURN_VERSION, Checkpoint};
+use world_model::config::Field::Set;
+use world_model::dynamics::{ConfigInput, Init, Model, Noise, NoiseKey, ResolvedConfig, StreamId};
+use world_model::snapshot::{BURN_VERSION, Checkpoint};
 
 /// The fixture's directory under `tests/fixtures/inference/`, named after the Burn release that
 /// wrote it.
@@ -30,12 +28,12 @@ macro_rules! fixture_directory {
 }
 
 const MANIFEST: &str = include_str!(concat!(
-    "../../tests/fixtures/inference/",
+    "../fixtures/inference/",
     fixture_directory!(),
     "/manifest.json"
 ));
 const WEIGHTS: &[u8] = include_bytes!(concat!(
-    "../../tests/fixtures/inference/",
+    "../fixtures/inference/",
     fixture_directory!(),
     "/weights.safetensors"
 ));
@@ -53,17 +51,15 @@ const OBS: usize = 3;
 const ACTIONS: usize = 2;
 
 fn fixture_config() -> ResolvedConfig {
-    ConfigInput::resolve_layers(&[ConfigInput {
-        hidden: Set(6),
-        groups: Set(2),
-        classes: Set(3),
-        feature: Set(5),
-        obs_dim: Set(OBS),
-        n_actions: Set(ACTIONS),
-        unimix: Set(0.1),
-        ..Default::default()
-    }])
-    .unwrap()
+    let mut layer = ConfigInput::default();
+    layer.hidden = Set(6);
+    layer.groups = Set(2);
+    layer.classes = Set(3);
+    layer.feature = Set(5);
+    layer.obs_dim = Set(OBS);
+    layer.n_actions = Set(ACTIONS);
+    layer.unimix = Set(0.1);
+    ConfigInput::resolve_layers(&[layer]).unwrap()
 }
 
 fn sha256(bytes: &[u8]) -> String {
@@ -206,14 +202,14 @@ fn burn_0_22_0_inference_fixture_loads_with_the_recorded_outputs() {
     let model = {
         // The load builds its model with compatibility initializers before applying the fixture
         // weights, so it draws from Flex's global RNG; every draw after it is keyed.
-        let _rng = crate::internal::test_rng::FlexRngGuard::lock();
+        let _rng = crate::common::FlexRngGuard::lock();
         Model::load_checkpoint(&fixture_config(), &device, checkpoint).unwrap()
     };
     let report = report(&model, &device);
     println!("{report}");
     // The `x86_64-fma` reference matches the report from `write_inference_fixture`.
     // The `aarch64-neon` reference is bit-identical for this fixture.
-    crate::internal::golden::assert_report(
+    crate::golden::assert_report(
         concat!("inference fixture ", fixture_directory!()),
         &report,
         &[

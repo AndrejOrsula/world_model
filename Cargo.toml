@@ -9,15 +9,14 @@ readme = "README.md"
 repository = "https://github.com/AndrejOrsula/world_model"
 include = [
     "Cargo.toml",
-    # Anchored: an unanchored pattern also matches `tests/fixtures/**/README.md`.
+    # Anchored: an unanchored pattern also matches nested files such as
+    # `web/node_modules/playwright-core/NOTICE`, even when Git ignores them.
     "/README.md",
-    "LICENSE-APACHE",
-    "LICENSE-MIT",
-    "NOTICE",
+    "/LICENSE-APACHE",
+    "/LICENSE-MIT",
+    "/NOTICE",
     "src/**",
-    # Embedded by `src/dynamics/inference_fixture.rs`'s unit tests, so the archive's own tests build.
-    "/tests/fixtures/inference/*/manifest.json",
-    "/tests/fixtures/inference/*/weights.safetensors",
+    # Nothing under `tests/`: integration tests, recorded oracles and their fixtures stay in the
 ]
 
 [features]

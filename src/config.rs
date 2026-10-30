@@ -21,6 +21,33 @@ pub enum Field<T> {
     Clear,
 }
 
+/// One component of a packed mixed observation, in packing order.
+///
+/// A family's `mixed` configuration field lists the components of its flat observation row end
+/// to end: a `State` part is `dim` raw values and a `Pixels` part is one flattened
+/// `channels × height × width` image in CHW order. Offsets follow from the order, and the widths
+/// must sum to the configured observation width. Each part has its own encoder branch (an MLP
+/// for state, the convolutional encoder for pixels), fused into one latent feature vector.
+/// Selecting a mixed encoder adds a `mixed` member to the model's semantic identity; models
+/// without one keep their identity unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "snake_case", deny_unknown_fields)
+)]
+#[non_exhaustive]
+pub enum ObservationPart {
+    /// `dim` raw state values.
+    State { dim: usize },
+    /// One flattened image in CHW order.
+    Pixels {
+        channels: usize,
+        height: usize,
+        width: usize,
+    },
+}
+
 /// Select parameter initialization for a model-family build.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]

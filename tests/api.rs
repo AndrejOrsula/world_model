@@ -3,7 +3,7 @@
 mod common;
 
 use burn::tensor::{Device, Tensor, TensorData};
-use world_model::config::{Field, ResolutionEntry};
+use world_model::config::{Field, ObservationPart, ResolutionEntry};
 use world_model::data::{
     BatchShape, DeviceTransitionBatchInput, TransitionBatchInput, TransitionDataInput,
     TransitionMetadata, ValidatedBatch, ValidatedTransitionBatch,
@@ -451,6 +451,149 @@ fn fitter_update_invalidates_existing_carries() {
         .model()
         .forecast_mean_field(&posterior, actions)
         .unwrap();
+}
+
+/// State 3, a 1×4×6 image, then state 2: 29 packed columns.
+fn mixed_parts() -> Vec<ObservationPart> {
+    vec![
+        ObservationPart::State { dim: 3 },
+        ObservationPart::Pixels {
+            channels: 1,
+            height: 4,
+            width: 6,
+        },
+        ObservationPart::State { dim: 2 },
+    ]
+}
+
+#[test]
+fn mixed_encoder_config_is_validated_before_allocation() {
+    let resolve = |obs_dim, parts: Vec<ObservationPart>| {
+        let mut layer = ConfigInput::default();
+        layer.obs_dim = Field::Set(obs_dim);
+        layer.mixed = Field::Set(Some(parts));
+        ConfigInput::resolve_layers(&[layer])
+    };
+    let state = |dim| ObservationPart::State { dim };
+    let pixels = |channels, height, width| ObservationPart::Pixels {
+        channels,
+        height,
+        width,
+    };
+    for (obs_dim, parts) in [
+        (4, vec![]),
+        (4, vec![state(0), state(4)]),
+        (4, vec![pixels(1, 4, 0)]),
+        (5, vec![state(2), pixels(1, 1, 2)]),
+        (3, vec![state(2), pixels(1, 1, 2)]),
+    ] {
+        assert!(
+            matches!(
+                resolve(obs_dim, parts.clone()),
+                Err(ConfigError::Invalid { field: "mixed", .. })
+            ),
+            "{parts:?}"
+        );
+    }
+    assert!(matches!(
+        resolve(4, vec![pixels(2, usize::MAX, 1)]),
+        Err(ConfigError::DimensionOverflow { field: "mixed" })
+    ));
+    // The mixed encoder counts toward the 256 Mi-parameter resolution ceiling. Ten thousand
+    // one-wide state parts at the default 128-wide feature need about 331 M encoder and fuse
+    // weights, while a vector encoder over the same 10,000 columns resolves.
+    assert!(matches!(
+        resolve(10_000, vec![state(1); 10_000]),
+        Err(ConfigError::DimensionOverflow {
+            field: "model_parameters"
+        })
+    ));
+    let mut vector = ConfigInput::default();
+    vector.obs_dim = Field::Set(10_000);
+    assert!(ConfigInput::resolve_layers(&[vector]).is_ok());
+    let mut both = ConfigInput::default();
+    both.pixel = Field::Set(Some((1, 2, 2)));
+    both.mixed = Field::Set(Some(vec![state(4)]));
+    assert!(matches!(
+        ConfigInput::resolve_layers(&[both]),
+        Err(ConfigError::Invalid {
+            field: "mixed",
+            reason: "cannot be combined with pixel"
+        })
+    ));
+
+    // `mixed` is optional: it resets and clears to `None`, recording the layer.
+    let mut layer = ConfigInput::default();
+    layer.obs_dim = Field::Set(29);
+    layer.mixed = Field::Set(Some(mixed_parts()));
+    let config = ConfigInput::resolve_layers(std::slice::from_ref(&layer)).unwrap();
+    assert_eq!(config.mixed(), Some(mixed_parts().as_slice()));
+    let mut clear = ConfigInput::default();
+    clear.mixed = Field::Clear;
+    let cleared = ConfigInput::resolve_layers(&[layer, clear]).unwrap();
+    assert_eq!(cleared.mixed(), None);
+    assert_eq!(
+        cleared.resolution_report().origin("mixed"),
+        Some(world_model::dynamics::ConfigOrigin::Layer(1))
+    );
+}
+
+#[test]
+fn mixed_encoder_models_build_with_both_initializers_and_train() {
+    let device = Device::flex();
+    let mut layer = ConfigInput::default();
+    layer.hidden = Field::Set(8);
+    layer.groups = Field::Set(2);
+    layer.classes = Field::Set(3);
+    layer.feature = Field::Set(8);
+    layer.obs_dim = Field::Set(29);
+    layer.mixed = Field::Set(Some(mixed_parts()));
+    let config = ConfigInput::resolve_layers(&[layer]).unwrap();
+    let batch = ValidatedTransitionBatch::try_from(TransitionDataInput::new(
+        BatchShape::new(1, 2, 29, 2),
+        (0..58).map(|i| i as f32 / 58.0).collect(),
+        vec![0.2, -0.1, -0.3, 0.4],
+        vec![true, true],
+        Some(config.action_schema().clone()),
+        None,
+        None,
+        None,
+        None,
+        TransitionMetadata::default(),
+    ))
+    .unwrap();
+    let noise = Noise::Keyed {
+        key: NoiseKey::new(93),
+        stream: StreamId::new(1),
+    };
+    for init in [
+        world_model::dynamics::Init::Compat,
+        world_model::dynamics::Init::Keyed(NoiseKey::new(94)),
+    ] {
+        let model = config.build_model_with_init(&device, init).unwrap();
+        let losses = model
+            .losses_transitions(&batch, &world_model::dynamics::Objective::default(), noise)
+            .unwrap();
+        for loss in [losses.reconstruction, losses.kl] {
+            let loss = common::bits(loss);
+            assert_eq!(loss.len(), 1);
+            assert!(f32::from_bits(loss[0]).is_finite());
+        }
+        let carry = model
+            .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+            .unwrap();
+        let posterior = model
+            .observe(
+                &carry,
+                Tensor::from_data(TensorData::new(vec![0.5; 29], [1, 29]), &device),
+                noise,
+            )
+            .unwrap();
+        let forecast = model
+            .forecast_mean_field(&posterior, Tensor::zeros([1, 3, 2], &device))
+            .unwrap();
+        assert_eq!(forecast.future_observations.dims(), [1, 3, 29]);
+    }
 }
 
 #[test]
@@ -1068,6 +1211,7 @@ fn dynamics_layered_resolution_rules_and_provenance_are_the_shared_ones() {
             "obs_dim",
             "n_actions",
             "pixel",
+            "mixed",
             "unimix",
             "reward_bins",
             "reward_symlog_range",

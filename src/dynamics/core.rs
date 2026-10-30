@@ -25,9 +25,12 @@
 use burn::module::Module;
 use burn::tensor::{Device, Tensor};
 
+use crate::config::ObservationPart;
 use crate::distributions;
 use crate::error::{ConfigError, ModelError};
-use crate::internal::nn::{ConvEncoder, GruCell, LatentEncoder, Mlp};
+use crate::internal::nn::{
+    ConvEncoder, GruCell, LatentEncoder, MixedComponentDescriptor, MixedEncoder, Mlp,
+};
 use crate::twohot::{Twohot, TwohotError};
 
 #[derive(Clone, Debug)]
@@ -52,6 +55,10 @@ pub struct DynamicsConfig {
     /// (`obs_dim == C*H*W`); `None` (the default) uses the MLP vector encoder. The
     /// decoder still reconstructs the flat `obs_dim` either way.
     pub pixel: Option<(usize, usize, usize)>,
+    /// `Some(parts)` uses a mixed encoder over a packed observation whose parts' widths sum to
+    /// `obs_dim`: one branch per part, fused to `feature` (see [`ObservationPart`]). Exclusive
+    /// with `pixel`; `None` (the default) leaves the encoder to `pixel`.
+    pub mixed: Option<Vec<ObservationPart>>,
 
     // --- Optional variants: each option defaults to the original behaviour -----------
     /// Unimix: mix this fraction of a uniform categorical into the latent's softmax
@@ -78,6 +85,7 @@ impl Default for DynamicsConfig {
             obs_dim: 4,
             n_actions: 2,
             pixel: None,
+            mixed: None,
             unimix: 0.0,
             reward_bins: 0,
             reward_symlog_range: 6.0,
@@ -151,18 +159,25 @@ impl Dynamics {
     /// # Errors
     ///
     /// Returns [`ConfigError`] when `hidden`, `groups`, `classes`, `feature` or `obs_dim` is zero,
-    /// a pixel shape's product is not `obs_dim`, a derived width or parameter count overflows, or
-    /// the reward two-hot grid is unrepresentable; no parameter is created then. `n_actions` may
-    /// be zero, which builds an action-free model.
+    /// a pixel shape's product or the mixed parts' total width is not `obs_dim`, both `pixel` and
+    /// `mixed` are set, a derived width or parameter count overflows, or the reward two-hot grid
+    /// is unrepresentable; no parameter is created then. `n_actions` may be zero, which builds an
+    /// action-free model.
     pub fn new(config: &DynamicsConfig, device: &Device) -> Result<Self, ConfigError> {
         let latent = Self::check(config)?;
         let h = config.hidden;
         Ok(Self {
-            encoder: match config.pixel {
-                Some((c, h, w)) => {
+            encoder: match (config.pixel, &config.mixed) {
+                (_, Some(parts)) => LatentEncoder::Mixed(MixedEncoder::new(
+                    &MixedComponentDescriptor::packed(parts),
+                    config.feature,
+                    config.feature,
+                    device,
+                )),
+                (Some((c, h, w)), None) => {
                     LatentEncoder::Pixel(ConvEncoder::new(c, h, w, config.feature, device))
                 }
-                None => LatentEncoder::Vector(Mlp::new(
+                (None, None) => LatentEncoder::Vector(Mlp::new(
                     config.obs_dim,
                     config.feature,
                     config.feature,
@@ -214,8 +229,23 @@ impl Dynamics {
         let posterior_input = width(&[h, config.feature], "posterior input width")?;
         let decoder_input = width(&[h, latent], "decoder input width")?;
         let head_input = width(&[h, latent, config.n_actions], "head input width")?;
-        match config.pixel {
-            Some((channels, height, width)) => {
+        match (config.pixel, &config.mixed) {
+            (Some(_), Some(_)) => {
+                return Err(ConfigError::Invalid {
+                    field: "mixed",
+                    reason: "cannot be combined with pixel",
+                });
+            }
+            (None, Some(parts)) => {
+                MixedComponentDescriptor::check_parts(parts, config.obs_dim)?;
+                MixedEncoder::check(
+                    &MixedComponentDescriptor::packed(parts),
+                    config.obs_dim,
+                    config.feature,
+                    config.feature,
+                )?;
+            }
+            (Some((channels, height, width)), None) => {
                 ConvEncoder::check(channels, height, width, config.feature)?;
                 if channels
                     .checked_mul(height)
@@ -228,7 +258,7 @@ impl Dynamics {
                     });
                 }
             }
-            None => Mlp::check(config.obs_dim, config.feature, config.feature)?,
+            (None, None) => Mlp::check(config.obs_dim, config.feature, config.feature)?,
         }
         GruCell::check(gru_input, h)?;
         Mlp::check(h, h, latent)?;
@@ -249,34 +279,48 @@ impl Dynamics {
         Ok(latent)
     }
 
-    /// Construct every parameter from host-generated path-indexed keyed values.
-    /// Parameter paths and flat tensor indices, not construction order, identify draws. The
-    /// version 1 path set is `encoder.vector.fc1/fc2`, or pixel `encoder.conv1/conv2/head`,
-    /// followed by `gru.update/reset/candidate`, `prior`, `posterior`, `decoder`, `reward`, and
-    /// `continue_head`; every MLP has `fc1` and `fc2`, each with `weight` and `bias`. Tensor
-    /// elements use their row-major flat index. Renaming a path intentionally changes its stream.
+    /// Construct every parameter from host-generated path-indexed keyed values. Parameter paths and
+    /// flat tensor indices, not construction order, identify draws. The version 1 path set is
+    /// `encoder.vector.fc1/fc2`, pixel `encoder.conv1/conv2/head`, or mixed
+    /// `encoder.mixed.{i}.state.fc1/fc2` and `encoder.mixed.{i}.pixels.conv1/conv2/head` per part
+    /// `i` plus `encoder.mixed.fuse`, followed by `gru.update/reset/candidate`, `prior`,
+    /// `posterior`, `decoder`, `reward`, and `continue_head`; every MLP has `fc1` and `fc2`, each
+    /// with `weight` and `bias`. Tensor elements use their row-major flat index. Renaming a path
+    /// intentionally changes its stream.
     pub(crate) fn new_keyed(
         config: &DynamicsConfig,
         device: &Device,
         key: super::noise::NoiseKey,
         stream: super::noise::StreamId,
     ) -> Result<Self, ConfigError> {
-        validate_keyed_parameter_paths(config.pixel.is_some());
         let latent = Self::check(config)?;
+        validate_keyed_parameter_paths(KeyedEncoder::of(config));
         let h = config.hidden;
         Ok(Self {
-            encoder: match config.pixel {
-                Some((channels, height, width)) => LatentEncoder::Pixel(ConvEncoder::new_keyed(
-                    channels,
-                    height,
-                    width,
+            encoder: match (config.pixel, &config.mixed) {
+                (_, Some(parts)) => LatentEncoder::Mixed(MixedEncoder::new_keyed(
+                    &MixedComponentDescriptor::packed(parts),
+                    config.feature,
                     config.feature,
                     device,
                     key,
                     stream,
-                    "encoder",
+                    "encoder.mixed",
+                    ["state", "pixels"],
                 )),
-                None => LatentEncoder::Vector(Mlp::new_keyed(
+                (Some((channels, height, width)), None) => {
+                    LatentEncoder::Pixel(ConvEncoder::new_keyed(
+                        channels,
+                        height,
+                        width,
+                        config.feature,
+                        device,
+                        key,
+                        stream,
+                        "encoder",
+                    ))
+                }
+                (None, None) => LatentEncoder::Vector(Mlp::new_keyed(
                     config.obs_dim,
                     config.feature,
                     config.feature,
@@ -353,7 +397,25 @@ pub(crate) fn append_action(state: Tensor<2>, action: Tensor<2>) -> Tensor<2> {
     }
 }
 
-fn keyed_parameter_paths(pixel: bool) -> Vec<String> {
+/// The encoder layout whose keyed parameter paths a configuration selects.
+#[derive(Clone, Copy)]
+enum KeyedEncoder<'a> {
+    Vector,
+    Pixel,
+    Mixed(&'a [ObservationPart]),
+}
+
+impl<'a> KeyedEncoder<'a> {
+    fn of(config: &'a DynamicsConfig) -> Self {
+        match (config.pixel, &config.mixed) {
+            (_, Some(parts)) => Self::Mixed(parts),
+            (Some(_), None) => Self::Pixel,
+            (None, None) => Self::Vector,
+        }
+    }
+}
+
+fn keyed_parameter_paths(encoder: KeyedEncoder<'_>) -> Vec<String> {
     fn linear(paths: &mut Vec<String>, prefix: &str) {
         paths.extend(
             ["weight", "bias"]
@@ -373,13 +435,29 @@ fn keyed_parameter_paths(pixel: bool) -> Vec<String> {
         );
     }
 
+    fn conv_encoder(paths: &mut Vec<String>, prefix: &str) {
+        conv(paths, &format!("{prefix}.conv1"));
+        conv(paths, &format!("{prefix}.conv2"));
+        linear(paths, &format!("{prefix}.head"));
+    }
+
     let mut paths = Vec::new();
-    if pixel {
-        conv(&mut paths, "encoder.conv1");
-        conv(&mut paths, "encoder.conv2");
-        linear(&mut paths, "encoder.head");
-    } else {
-        mlp(&mut paths, "encoder.vector");
+    match encoder {
+        KeyedEncoder::Vector => mlp(&mut paths, "encoder.vector"),
+        KeyedEncoder::Pixel => conv_encoder(&mut paths, "encoder"),
+        KeyedEncoder::Mixed(parts) => {
+            for (index, part) in parts.iter().enumerate() {
+                match part {
+                    ObservationPart::State { .. } => {
+                        mlp(&mut paths, &format!("encoder.mixed.{index}.state"));
+                    }
+                    ObservationPart::Pixels { .. } => {
+                        conv_encoder(&mut paths, &format!("encoder.mixed.{index}.pixels"));
+                    }
+                }
+            }
+            linear(&mut paths, "encoder.mixed.fuse");
+        }
     }
     for prefix in ["gru.update", "gru.reset", "gru.candidate"] {
         linear(&mut paths, prefix);
@@ -390,8 +468,8 @@ fn keyed_parameter_paths(pixel: bool) -> Vec<String> {
     paths
 }
 
-fn validate_keyed_parameter_paths(pixel: bool) {
-    let paths = keyed_parameter_paths(pixel);
+fn validate_keyed_parameter_paths(encoder: KeyedEncoder<'_>) {
+    let paths = keyed_parameter_paths(encoder);
     let unique: std::collections::HashSet<_> = paths
         .iter()
         .map(|path| super::noise::parameter_path_id(path))
@@ -408,10 +486,18 @@ mod keyed_path_tests {
     use super::*;
 
     #[test]
-    fn documented_vector_and_pixel_path_sets_are_distinct_and_order_independent() {
-        let vector = keyed_parameter_paths(false);
-        let pixel = keyed_parameter_paths(true);
-        for paths in [&vector, &pixel] {
+    fn documented_vector_pixel_and_mixed_path_sets_are_distinct_and_order_independent() {
+        let vector = keyed_parameter_paths(KeyedEncoder::Vector);
+        let pixel = keyed_parameter_paths(KeyedEncoder::Pixel);
+        let mixed = keyed_parameter_paths(KeyedEncoder::Mixed(&[
+            ObservationPart::State { dim: 4 },
+            ObservationPart::Pixels {
+                channels: 3,
+                height: 8,
+                width: 8,
+            },
+        ]));
+        for paths in [&vector, &pixel, &mixed] {
             let unique: std::collections::HashSet<_> = paths
                 .iter()
                 .map(|path| super::super::noise::parameter_path_id(path))
@@ -420,10 +506,13 @@ mod keyed_path_tests {
         }
         assert_eq!(vector.len(), 30);
         assert_eq!(pixel.len(), 32);
+        assert_eq!(mixed.len(), 38);
+        assert!(mixed.contains(&"encoder.mixed.1.pixels.head.weight".to_owned()));
+        assert!(mixed.contains(&"encoder.mixed.fuse.bias".to_owned()));
 
         let key = super::super::noise::NoiseKey::new(101);
         let stream = super::super::noise::StreamId::new(0x494e_4954);
-        for paths in [&vector, &pixel] {
+        for paths in [&vector, &pixel, &mixed] {
             let forward: std::collections::BTreeMap<_, _> = paths
                 .iter()
                 .map(|path| {

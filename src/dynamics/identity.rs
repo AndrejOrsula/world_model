@@ -3,11 +3,14 @@
 //! with.
 //!
 //! Training-recipe coefficients (free bits, KL balance and scale) are excluded: they change the
-//! objective, not what the weights mean. Both encodings are frozen. The carry digest is compared
-//! in memory against every carry and posterior a model produced, and the manifest digest is
-//! stored in every saved inference manifest, so editing either encoding would invalidate values
-//! that already exist; a new encoding is a new version beside these.
+//! objective, not what the weights mean. Both encodings are frozen. The carry digest is compared in
+//! memory against every carry and posterior a model produced, and the manifest digest is stored in
+//! every saved inference manifest, so editing either encoding would invalidate values that already
+//! exist; a new encoding is a new version beside these. The optional `mixed` member appears only
+//! for models with a mixed encoder. No earlier version could build one, so existing identities
+//! retain their bytes.
 
+use crate::config::ObservationPart;
 use crate::data::ActionSchema;
 
 /// The model-semantic fields of a dynamics model configuration.
@@ -20,6 +23,7 @@ pub(crate) struct SemanticFields<'a> {
     pub(crate) n_actions: usize,
     pub(crate) action_schema: &'a ActionSchema,
     pub(crate) pixel: Option<(usize, usize, usize)>,
+    pub(crate) mixed: Option<&'a [ObservationPart]>,
     pub(crate) unimix: f32,
     pub(crate) reward_bins: usize,
     pub(crate) reward_symlog_range: f32,
@@ -67,14 +71,30 @@ impl SemanticFields<'_> {
         )
     }
 
-    /// The members both encodings spell identically, in their shared order.
+    /// The members both encodings spell identically, in their shared order. `mixed` follows
+    /// `unimix` only when set, as `[{"state":D},{"pixels":[C,H,W]}, …]` in packing order.
     fn shared_json_fields(&self) -> String {
         let pixel = match self.pixel {
             Some((channels, height, width)) => format!("[{channels},{height},{width}]"),
             None => "null".to_owned(),
         };
+        let mixed = self.mixed.map_or_else(String::new, |parts| {
+            let parts = parts
+                .iter()
+                .map(|part| match *part {
+                    ObservationPart::State { dim } => format!("{{\"state\":{dim}}}"),
+                    ObservationPart::Pixels {
+                        channels,
+                        height,
+                        width,
+                    } => format!("{{\"pixels\":[{channels},{height},{width}]}}"),
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(",\"mixed\":[{parts}]")
+        });
         format!(
-            "\"hidden\":{},\"groups\":{},\"classes\":{},\"feature\":{},\"obs_dim\":{},\"n_actions\":{},\"action_schema\":\"{}\",\"pixel\":{pixel},\"unimix\":{}",
+            "\"hidden\":{},\"groups\":{},\"classes\":{},\"feature\":{},\"obs_dim\":{},\"n_actions\":{},\"action_schema\":\"{}\",\"pixel\":{pixel},\"unimix\":{}{mixed}",
             self.hidden,
             self.groups,
             self.classes,

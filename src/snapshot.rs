@@ -1,14 +1,18 @@
 //! Stable snapshot descriptors, payload containers, limits, and RNG cursor domains.
 
+#[cfg(feature = "checkpoint")]
+pub(crate) mod codec;
+
 /// Burn release this crate links, recorded as producer provenance in every snapshot.
 ///
 /// Inference manifests record it as `producer.burn_version` and trainer manifests as
-/// `optimizer.burn_version`. The version 1 trainer parser accepts no other value; the inference
-/// parser accepts the versions in [`ACCEPTED_INFERENCE_PRODUCERS`], which always include this one.
-///
+/// `optimizer.burn_version`. The version 1 trainer parser accepts no other value; the dynamics
+/// model inference parser accepts the versions in [`ACCEPTED_INFERENCE_PRODUCERS`], which always
+/// include this one.
 pub const BURN_VERSION: &str = "0.22.1";
 
-/// Burn releases whose inference snapshots this build accepts as `producer.burn_version`.
+/// Burn releases whose dynamics model inference snapshots this build accepts as
+/// `producer.burn_version`.
 ///
 /// An explicit list, never a range, compared by exact string equality: it always contains
 /// [`BURN_VERSION`], and each older release in it was admitted with the cross-version evidence that

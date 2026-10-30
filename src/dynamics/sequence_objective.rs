@@ -982,8 +982,8 @@ t2-features-twohot draws=12 digest=3ce86855cb9d76e5 recon=3eff57f8 reward=3fd90d
 t3-singleton-classes draws=6 digest=72fe2ac00b4d3f5a recon=3eef5466 reward=3eb7ea77 kl=3dccccce open_loop=3f032522 continue=40400f70\n";
     // Re-recorded for single-pass encoding: one flattened encoder pass reassociates the encoder
     // weight gradient of the two multi-step cases that encode inside the loss; every loss is
-    // unchanged, and `dynamics::refactor_oracle` shows that per-step encoding still reproduces the
-    // earlier gradients.
+    // unchanged, and `tests/recorded_oracles/refactor_oracle.rs` shows that per-step encoding still
+    // reproduces the earlier gradients.
     #[cfg(feature = "training")]
     const EXPECTED_GRADIENTS: &str = "\
 t1 draws=4 digest=c246717a46338d66 recon=3e3010f2 reward=3e80b47a kl=3dccccce open_loop=00000000 continue=40daacc8 params=30 grads=32bfcaa13f9e1212\n\

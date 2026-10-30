@@ -1,8 +1,9 @@
-use crate::config::{Field, LayeredResolution, ResolutionReport};
+use crate::config::{Field, LayeredResolution, ObservationPart, ResolutionReport};
 use crate::data::{ActionSchema, TransitionBatchInput, ValidatedBatch};
 use crate::dynamics::core::DynamicsConfig;
 use crate::dynamics::losses::Objective;
 use crate::error::ConfigError;
+use crate::internal::nn::{MixedComponentDescriptor, MixedEncoder};
 
 // Bound total resolution allocations to the inference snapshot resource limit (1 GiB).
 const MAX_MODEL_PARAMETER_ELEMENTS: usize = 256 * 1024 * 1024;
@@ -30,6 +31,9 @@ pub struct ConfigInput {
     pub obs_dim: Field<usize>,
     pub n_actions: Field<usize>,
     pub pixel: Field<Option<(usize, usize, usize)>>,
+    /// Optional packed mixed-observation parts, exclusive with `pixel`; their widths sum to
+    /// `obs_dim`. See [`ObservationPart`].
+    pub mixed: Field<Option<Vec<ObservationPart>>>,
     pub unimix: Field<f32>,
     pub reward_bins: Field<usize>,
     pub reward_symlog_range: Field<f32>,
@@ -71,6 +75,7 @@ impl ConfigInput {
             obs_dim: Field::Set(obs_dim),
             n_actions: Field::Set(n_actions),
             pixel: Field::Inherit,
+            mixed: Field::Inherit,
             unimix: Field::Inherit,
             reward_bins: Field::Inherit,
             reward_symlog_range: Field::Inherit,
@@ -79,15 +84,16 @@ impl ConfigInput {
     }
 
     /// Resolve `layers` over the built-in defaults (`dynamics-defaults-v1`): every field but
-    /// `pixel` and `action_schema` is required with a default, `pixel` is optional, and an unset
-    /// `action_schema` is derived from `n_actions` at validation. An empty layer list is the
-    /// defaults.
+    /// `pixel`, `mixed` and `action_schema` is required with a default, `pixel` and `mixed` are
+    /// optional, and an unset `action_schema` is derived from `n_actions` at validation. An empty
+    /// layer list is the defaults.
     ///
     /// # Errors
     ///
     /// Returns [`ConfigError::ClearRequired`] if a layer clears a required field or
     /// `action_schema`. Returns [`ConfigError::Invalid`] for invalid dimensions, `unimix`,
-    /// pixel shape, reward settings, or action schema. Returns
+    /// pixel shape, mixed parts (empty, a zero dimension, widths not summing to `obs_dim`, or set
+    /// together with `pixel`), reward settings, or action schema. Returns
     /// [`ConfigError::DimensionOverflow`] if a derived dimension or allocation size cannot be
     /// represented, or resolution allocations exceed the 256 Mi-element / 1 GiB ceilings.
     pub fn resolve_layers(layers: &[Self]) -> Result<ResolvedConfig, ConfigError> {
@@ -102,6 +108,7 @@ impl ConfigInput {
             obs_dim: layered.with_default("obs_dim", defaults.obs_dim, |l| &l.obs_dim)?,
             n_actions: layered.with_default("n_actions", defaults.n_actions, |l| &l.n_actions)?,
             pixel: layered.optional("pixel", defaults.pixel, |l| &l.pixel)?,
+            mixed: layered.optional("mixed", defaults.mixed.clone(), |l| &l.mixed)?,
             unimix: layered.with_default("unimix", defaults.unimix, |l| &l.unimix)?,
             reward_bins: layered
                 .with_default("reward_bins", defaults.reward_bins, |l| &l.reward_bins)?,
@@ -172,6 +179,15 @@ impl RequestedConfig {
                 .ok_or(ConfigError::DimensionOverflow {
                     field: "decoder_input",
                 })?;
+        if let Some(parts) = &c.mixed {
+            if c.pixel.is_some() {
+                return Err(ConfigError::Invalid {
+                    field: "mixed",
+                    reason: "cannot be combined with pixel",
+                });
+            }
+            MixedComponentDescriptor::check_parts(parts, c.obs_dim)?;
+        }
         let model_parameter_count = parameter_count(
             c,
             latent_dim,
@@ -330,8 +346,19 @@ fn parameter_count(
     posterior_input: usize,
     decoder_input: usize,
 ) -> Result<usize, ConfigError> {
-    let (mut total, pixel_features) = match c.pixel {
-        Some((channels, height, width)) => {
+    let (mut total, pixel_features) = match (c.pixel, &c.mixed) {
+        // `validate` has checked the parts, so they pack without overflow.
+        (_, Some(parts)) => (
+            MixedEncoder::check(
+                &MixedComponentDescriptor::packed(parts),
+                c.obs_dim,
+                c.feature,
+                c.feature,
+            )
+            .map_err(|_| ConfigError::DimensionOverflow { field: "mixed" })?,
+            None,
+        ),
+        (Some((channels, height, width)), None) => {
             let conv1 = channels
                 .checked_mul(16)
                 .and_then(|n| n.checked_mul(3 * 3))
@@ -357,7 +384,7 @@ fn parameter_count(
                 Some(conv_features),
             )
         }
-        None => (0, None),
+        (None, None) => (0, None),
     };
     let mut add_linear = |input: usize, hidden: usize, output: usize| {
         for count in [
@@ -380,11 +407,12 @@ fn parameter_count(
         Ok(())
     };
 
-    match pixel_features {
-        Some(conv_features) => {
+    match (pixel_features, &c.mixed) {
+        (_, Some(_)) => {}
+        (Some(conv_features), None) => {
             add_linear(conv_features, c.feature, c.feature)?;
         }
-        None => add_linear(c.obs_dim, c.feature, c.feature)?,
+        (None, None) => add_linear(c.obs_dim, c.feature, c.feature)?,
     }
     for _ in 0..3 {
         add_linear(gru_input, c.hidden, c.hidden)?;
@@ -459,6 +487,10 @@ impl ResolvedConfig {
     pub fn action_schema(&self) -> &ActionSchema {
         &self.action_schema
     }
+    /// The packed mixed-observation parts when the model uses a mixed encoder.
+    pub fn mixed(&self) -> Option<&[ObservationPart]> {
+        self.raw.mixed.as_deref()
+    }
 
     /// The model-semantic fields (topology, schemas, sampling semantics and output meaning) that
     /// the carry and manifest identities encode.
@@ -473,6 +505,7 @@ impl ResolvedConfig {
             n_actions: c.n_actions,
             action_schema: &self.action_schema,
             pixel: c.pixel,
+            mixed: c.mixed.as_deref(),
             unimix: c.unimix,
             reward_bins: c.reward_bins,
             reward_symlog_range: c.reward_symlog_range,
@@ -480,8 +513,9 @@ impl ResolvedConfig {
     }
 }
 
-/// Configurations whose v1 carry and manifest identities are pinned as goldens: the defaults, and
-/// one that sets every model-semantic field away from them.
+/// Configurations whose v1 carry and manifest identities are pinned as goldens: the defaults, one
+/// that sets every model-semantic field away from them, and one with a mixed encoder, whose
+/// identities alone carry the optional `mixed` member.
 #[cfg(test)]
 pub(crate) fn identity_fixtures() -> Vec<(&'static str, ResolvedConfig)> {
     use crate::config::Field::Set;
@@ -497,6 +531,7 @@ pub(crate) fn identity_fixtures() -> Vec<(&'static str, ResolvedConfig)> {
                 obs_dim: Set(6),
                 n_actions: Set(3),
                 pixel: Set(Some((2, 1, 3))),
+                mixed: Field::Inherit,
                 unimix: Set(0.05),
                 reward_bins: Set(5),
                 reward_symlog_range: Set(3.0),
@@ -506,6 +541,26 @@ pub(crate) fn identity_fixtures() -> Vec<(&'static str, ResolvedConfig)> {
                     units: vec!["m/s".into(), "\u{3bc}s".into(), "rad".into()],
                     preprocessing: "scale:2".into(),
                 }),
+            }])
+            .unwrap(),
+        ),
+        (
+            "mixed",
+            ConfigInput::resolve_layers(&[ConfigInput {
+                hidden: Set(6),
+                groups: Set(3),
+                classes: Set(4),
+                feature: Set(5),
+                obs_dim: Set(196),
+                mixed: Set(Some(vec![
+                    ObservationPart::State { dim: 4 },
+                    ObservationPart::Pixels {
+                        channels: 3,
+                        height: 8,
+                        width: 8,
+                    },
+                ])),
+                ..ConfigInput::default()
             }])
             .unwrap(),
         ),
@@ -537,6 +592,8 @@ mod clear_tests {
                 r#"defaults {"hidden":128,"groups":8,"classes":8,"feature":128,"obs_dim":4,"n_actions":2,"action_schema":"continuous:v1:2:ff7fffff:7f7fffff:ff7fffff:7f7fffff:756e69746c657373:756e69746c657373:6964656e74697479","pixel":null,"unimix":0,"reward":"scalar"} 3e5b6d925d68a70415a8063b3b5b7bce"#,
                 "\n",
                 r#"pixel-continuous-twohot {"hidden":6,"groups":3,"classes":4,"feature":5,"obs_dim":6,"n_actions":3,"action_schema":"continuous:v1:3:bf800000:3f800000:3f000000:40000000:be800000:3f400000:6d2f73:cebc73:726164:7363616c653a32","pixel":[2,1,3],"unimix":0.05,"reward":"categorical:5:40400000"} 4c1b7ac7a5446b337ea5d6e0563135dc"#,
+                "\n",
+                r#"mixed {"hidden":6,"groups":3,"classes":4,"feature":5,"obs_dim":196,"n_actions":2,"action_schema":"continuous:v1:2:ff7fffff:7f7fffff:ff7fffff:7f7fffff:756e69746c657373:756e69746c657373:6964656e74697479","pixel":null,"unimix":0,"mixed":[{"state":4},{"pixels":[3,8,8]}],"reward":"scalar"} 3e472ab7cc5f1c9a1d5130e345ea3306"#,
                 "\n",
             )
         );
