@@ -39,6 +39,14 @@ fn checked_next_counter(counter: &AtomicU64) -> Option<u64> {
 }
 
 /// Opaque predictive dynamics model. Parameters stay hidden behind the library boundary.
+///
+/// # Input validation
+///
+/// Methods that take tensors directly (`observe*`, [`Model::encode`], [`Model::advance`],
+/// `forecast_*`, [`Model::transition_outputs`]) check metadata only: shape, dtype, device,
+/// autodiff mode and the carry or posterior identity. They never scan values, so the caller owns
+/// finiteness, value ranges and the observation, feature and action schema before upload.
+/// [`ValidatedBatch`] is the checked path for training data.
 #[derive(Module, Debug)]
 pub struct Model {
     inner: Dynamics,

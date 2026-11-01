@@ -131,6 +131,11 @@ pub struct TrainerCheckpoint {
 /// Both values are byte counts: `max_weights_bytes` applies to inference weights and
 /// `max_optimizer_bytes` applies to trainer optimizer data. Defaults are 1 GiB and 3 GiB,
 /// respectively. These limits do not change snapshot contents or serialized formats.
+///
+/// The weights byte limit is also the only bound on the total element count. Each tensor is
+/// capped on its own (rank 8, 256 Mi elements, at most 100,000 tensors), and every tensor's data
+/// must lie inside the payload as F32, so the default 1 GiB admits at most 256 Mi elements in
+/// total. Raising `max_weights_bytes` raises the total, and the memory a load needs, in proportion.
 pub struct SnapshotLimits {
     /// Maximum inference weights payload size, in bytes.
     pub max_weights_bytes: usize,

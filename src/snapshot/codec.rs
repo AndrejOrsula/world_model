@@ -413,3 +413,38 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
             out
         })
 }
+
+#[cfg(all(test, feature = "checkpoint"))]
+mod tests {
+    use super::{MAX_TENSOR_ELEMENTS, validate_tensor_shape};
+    use crate::error::SnapshotError;
+
+    /// the per-tensor element cap admits exactly 256 Mi elements, whatever the rank; the
+    /// payload byte limit, not an element count, bounds the total (`SnapshotLimits`).
+    #[test]
+    fn tensor_element_cap_is_inclusive() {
+        let side = 16 * 1024;
+        assert_eq!(side * side, MAX_TENSOR_ELEMENTS);
+        for shape in [
+            [side, side].as_slice(),
+            &[MAX_TENSOR_ELEMENTS],
+            &[1, MAX_TENSOR_ELEMENTS],
+        ] {
+            assert!(
+                validate_tensor_shape("at_cap", shape).is_ok(),
+                "{shape:?} at the cap"
+            );
+        }
+        for shape in [[side, side + 1].as_slice(), &[MAX_TENSOR_ELEMENTS + 1]] {
+            assert!(
+                matches!(
+                    validate_tensor_shape("over", shape),
+                    Err(SnapshotError::Limit {
+                        what: "tensor elements"
+                    })
+                ),
+                "{shape:?} over the cap"
+            );
+        }
+    }
+}

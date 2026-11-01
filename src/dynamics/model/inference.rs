@@ -59,6 +59,8 @@ impl Model {
     ///
     /// `carry` must belong to this model revision, configuration, and device. `observations` must
     /// be an f32 tensor on the model's device and autodiff mode with shape `[B, obs_dim]`.
+    /// Synchronous checks inspect tensor metadata only; they do not scan observation values.
+    /// Validate caller-owned observation finiteness, value ranges, and schema before upload.
     ///
     /// # Errors
     ///
@@ -94,6 +96,10 @@ impl Model {
     }
 
     /// Encode observations with the built-in encoder: `[B, obs_dim] -> [B, feature_dim]`.
+    ///
+    /// Synchronous checks validate tensor metadata (shape, dtype, device, and autodiff mode) only;
+    /// they do not scan observation values. Validate caller-owned observation finiteness, value
+    /// ranges, and schema before upload.
     pub fn encode(&self, observations: Tensor<2>) -> Result<Tensor<2>, ModelError> {
         self.check_input(
             "observations",
@@ -104,6 +110,11 @@ impl Model {
     }
 
     /// Assimilate caller-produced features with the model posterior.
+    ///
+    /// `features` must be an f32 tensor on the model's device and autodiff mode with shape
+    /// `[B, feature_dim]`, where `B` matches `carry`. Synchronous checks inspect tensor metadata
+    /// only; they do not scan feature values. Validate caller-produced feature finiteness, value
+    /// ranges, and schema before upload.
     pub fn observe_features(
         &self,
         carry: &Carry,
