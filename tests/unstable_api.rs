@@ -2,6 +2,7 @@
 
 mod common;
 
+use burn::module::{Module, ModuleVisitor, Param};
 use burn::tensor::{Device, Tensor, TensorData};
 use common::{FlexRngGuard, bits};
 use rand::rngs::StdRng;
@@ -13,6 +14,131 @@ use world_model::unstable::{
     MixedEncoder, MixedPart, MixedPixelsPart, MixedStatePart, Mlp, SeqLosses, SequenceInputs,
     Twohot, TwohotError,
 };
+
+struct Values(Vec<f32>);
+
+impl ModuleVisitor for Values {
+    fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+        self.0.extend(
+            param
+                .val()
+                .into_data()
+                .try_to_vec::<f32>()
+                .expect("parameter data should convert to f32"),
+        );
+    }
+}
+
+fn parameter_values(mlp: &Mlp) -> Vec<f32> {
+    let mut values = Values(Vec::new());
+    mlp.visit(&mut values);
+    values.0
+}
+
+fn value_bits(values: &[f32]) -> Vec<u32> {
+    values.iter().copied().map(f32::to_bits).collect()
+}
+
+#[test]
+fn mlp_soft_update_blends_every_parameter_toward_the_live_network() {
+    let _rng = FlexRngGuard::lock();
+    let device = Device::flex();
+    let target = Mlp::try_new_compat(3, 4, 2, &device).unwrap();
+    let live = Mlp::try_new_compat(3, 4, 2, &device).unwrap();
+    let before = parameter_values(&target);
+    let toward = parameter_values(&live);
+    assert_eq!(before.len(), 3 * 4 + 4 + 4 * 2 + 2);
+
+    for tau in [0.0_f32, 0.25, 1.0] {
+        let blended = target.clone().soft_update(&live, tau).unwrap();
+        let expected: Vec<f32> = before
+            .iter()
+            .zip(&toward)
+            .map(|(target, live)| target * tau + live * (1.0 - tau))
+            .collect();
+        assert_eq!(
+            value_bits(&parameter_values(&blended)),
+            value_bits(&expected),
+            "tau {tau}"
+        );
+    }
+    assert_eq!(parameter_values(&live), toward);
+}
+
+#[test]
+fn mlp_soft_update_refuses_what_it_cannot_blend() {
+    let _rng = FlexRngGuard::lock();
+    let device = Device::flex();
+    let target = Mlp::try_new_compat(3, 4, 2, &device).unwrap();
+    let live = Mlp::try_new_compat(3, 4, 2, &device).unwrap();
+
+    for tau in [-0.1_f32, 1.1, f32::NAN, f32::INFINITY] {
+        assert_eq!(
+            target.clone().soft_update(&live, tau).err(),
+            Some(ModelError::InvalidInput(
+                "soft update tau must be between 0 and 1"
+            )),
+            "tau {tau}"
+        );
+    }
+    for (other, expected, actual) in [
+        (Mlp::try_new_compat(5, 4, 2, &device), [3, 4], [5, 4]),
+        (Mlp::try_new_compat(3, 4, 5, &device), [4, 2], [4, 5]),
+    ] {
+        assert_eq!(
+            target.clone().soft_update(&other.unwrap(), 0.5).err(),
+            Some(ModelError::Shape {
+                field: "soft update live network",
+                expected: expected.to_vec(),
+                actual: actual.to_vec(),
+            })
+        );
+    }
+}
+
+#[cfg(feature = "training")]
+#[test]
+fn mlp_soft_update_is_detached_and_stays_on_one_device() {
+    struct GradientCount<'a> {
+        gradients: &'a burn::tensor::Gradients,
+        count: usize,
+    }
+
+    impl ModuleVisitor for GradientCount<'_> {
+        fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+            self.count += usize::from(param.val().grad(self.gradients).is_some());
+        }
+    }
+
+    let _rng = FlexRngGuard::lock();
+    let device = Device::flex().autodiff();
+    let target = Mlp::try_new_compat(3, 4, 2, &device).unwrap();
+    let live = Mlp::try_new_compat(3, 4, 2, &device).unwrap();
+
+    let input = Tensor::<2>::ones([1, 3], &device).require_grad();
+    let blended = target.soft_update(&live, 0.5).unwrap();
+    let gradients = blended.forward(input.clone()).sum().backward();
+    let mut through_live = GradientCount {
+        gradients: &gradients,
+        count: 0,
+    };
+    live.visit(&mut through_live);
+    assert_eq!(through_live.count, 0);
+
+    let gradients = live.forward(input).sum().backward();
+    let mut control = GradientCount {
+        gradients: &gradients,
+        count: 0,
+    };
+    live.visit(&mut control);
+    assert_eq!(control.count, 4);
+
+    let inference = Mlp::try_new_compat(3, 4, 2, &Device::flex()).unwrap();
+    assert_eq!(
+        inference.soft_update(&live, 0.5).err(),
+        Some(ModelError::DeviceMismatch)
+    );
+}
 
 #[test]
 fn shared_primitives_are_reachable_through_unstable() {

@@ -1,5 +1,5 @@
 use crate::config::ObservationPart;
-use crate::error::ConfigError;
+use crate::error::{ConfigError, ModelError};
 use burn::module::Module;
 use burn::module::Param;
 use burn::nn::conv::{Conv2d, Conv2dConfig};
@@ -67,6 +67,67 @@ impl Mlp {
     pub fn forward(&self, x: Tensor<2>) -> Tensor<2> {
         self.fc2.forward(activation::relu(self.fc1.forward(x)))
     }
+
+    /// Polyak (EMA) blend toward `live`, per parameter: `self <- tau*self + (1-tau)*live`.
+    ///
+    /// `tau == 0` copies `live`; `tau == 1` keeps `self`. The result is detached, so a
+    /// target network takes no gradient through `live`. Draws no RNG. The caller
+    /// chooses the target, `tau` and the update cadence.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError::InvalidInput`] unless `tau` lies in `[0, 1]`,
+    /// [`ModelError::Shape`] when the layer shapes differ, and
+    /// [`ModelError::DeviceMismatch`] when the networks differ in device or autodiff mode.
+    pub fn soft_update(self, live: &Self, tau: f32) -> Result<Self, ModelError> {
+        if !(0.0..=1.0).contains(&tau) {
+            return Err(ModelError::InvalidInput(
+                "soft update tau must be between 0 and 1",
+            ));
+        }
+        self.check_blendable(live)?;
+        Ok(Self {
+            fc1: blend_linear(self.fc1, &live.fc1, tau),
+            fc2: blend_linear(self.fc2, &live.fc2, tau),
+        })
+    }
+
+    fn check_blendable(&self, live: &Self) -> Result<(), ModelError> {
+        let (ours, theirs) = (self.fc1.weight.val(), live.fc1.weight.val());
+        if ours.device() != theirs.device() || ours.is_autodiff() != theirs.is_autodiff() {
+            return Err(ModelError::DeviceMismatch);
+        }
+        for (ours, theirs) in [(&self.fc1, &live.fc1), (&self.fc2, &live.fc2)] {
+            let (expected, actual) = (ours.weight.dims(), theirs.weight.dims());
+            if expected != actual {
+                return Err(ModelError::Shape {
+                    field: "soft update live network",
+                    expected: expected.to_vec(),
+                    actual: actual.to_vec(),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Per-parameter Polyak blend of two `Linear`s of one shape, each built with a bias.
+fn blend_linear(mut target: Linear, live: &Linear, tau: f32) -> Linear {
+    target.weight = blend_param(target.weight, &live.weight, tau);
+    target.bias = target
+        .bias
+        .zip(live.bias.as_ref())
+        .map(|(target, live)| blend_param(target, live, tau));
+    target
+}
+
+fn blend_param<const D: usize>(
+    target: Param<Tensor<D>>,
+    live: &Param<Tensor<D>>,
+    tau: f32,
+) -> Param<Tensor<D>> {
+    let live = live.val();
+    target.map(|value| (value.mul_scalar(tau) + live.mul_scalar(1.0 - tau)).detach())
 }
 
 /// A small convolutional encoder for IMAGE observations: two stride-2 conv layers

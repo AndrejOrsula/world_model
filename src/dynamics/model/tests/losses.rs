@@ -728,6 +728,10 @@ fn legacy_batch_losses_match_the_recorded_oracle() {
 
 #[cfg(feature = "training")]
 #[test]
+#[cfg_attr(
+    all(target_arch = "aarch64", any(feature = "simd", feature = "rayon")),
+    ignore = "recorded goldens pin scalar Flex kernels; aarch64 SIMD rounds differently"
+)]
 fn legacy_batch_gradients_match_the_recorded_oracle() {
     let report = legacy_batch_oracle(&Device::flex().autodiff());
     println!("{report}");
