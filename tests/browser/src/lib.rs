@@ -112,6 +112,90 @@ async fn qualify_attached_gradients(device: &Device) -> (usize, usize) {
     (readback_elements, groups.len())
 }
 
+/// Runs the legacy sequence objective through `run_sequence_async`, whose host reads (episode
+/// window, two-hot reward targets, both mask normalisers) are awaited, then backpropagates its
+/// summed losses to the observations. Returns the finite loss-term count and the observation
+/// gradient's element count.
+async fn qualify_sequence_objective(device: &Device) -> (usize, usize) {
+    use world_model::unstable::{Dynamics, DynamicsConfig, SequenceInputs, run_sequence_async};
+
+    let device = device.clone().autodiff();
+    let mut config = DynamicsConfig::default();
+    config.hidden = 8;
+    config.groups = 2;
+    config.classes = 3;
+    config.feature = 8;
+    config.unimix = 0.1;
+    config.reward_bins = 5;
+    let model = Dynamics::new(&config, &device).expect("small bounded sequence model");
+    let (batch, steps) = (1, 3);
+    let observations = tensor(
+        vec![
+            0.2, -0.1, 0.4, 0.3, 0.1, 0.5, -0.2, 0.0, -0.4, 0.2, 0.3, 0.1,
+        ],
+        [batch, steps, config.obs_dim],
+        &device,
+    )
+    .require_grad();
+    let actions = tensor(
+        vec![1.0, 0.0, 0.0, 1.0, 1.0, 0.0],
+        [batch, steps, config.n_actions],
+        &device,
+    );
+    let rewards = tensor(vec![0.5, -0.25, 1.0], [batch, steps, 1], &device);
+    let continues = tensor(vec![1.0, 1.0, 0.0], [batch, steps, 1], &device);
+    let mask = tensor(vec![1.0, 1.0, 1.0], [batch, steps], &device);
+    let mut draw = 0u16;
+    let losses = run_sequence_async(
+        &model,
+        &config,
+        SequenceInputs {
+            observations: &observations,
+            actions: &actions,
+            rewards: &rewards,
+            continues: &continues,
+            mask: &mask,
+        },
+        1,
+        || {
+            draw += 1;
+            f32::from(draw % 7) / 7.0
+        },
+        &device,
+    )
+    .await
+    .expect("asynchronous sequence objective");
+    let terms = [
+        losses.recon,
+        losses.reward,
+        losses.kl,
+        losses.open_loop,
+        losses.continue_loss,
+    ];
+    let mut total = Tensor::<1>::zeros([1], &device);
+    for (term, label) in terms.into_iter().zip([
+        "sequence reconstruction loss",
+        "sequence reward loss",
+        "sequence KL loss",
+        "sequence open-loop loss",
+        "sequence continuation loss",
+    ]) {
+        checked_values(term.clone(), label).await;
+        total = total + term;
+    }
+    let gradients = total.backward();
+    let observation_gradient = observations
+        .grad(&gradients)
+        .expect("sequence observation gradient remains attached");
+    let values = checked_gradient(
+        observation_gradient,
+        [batch, steps, config.obs_dim],
+        "sequence observation gradient",
+    )
+    .await;
+    (5, values.len())
+}
+
 #[cfg(feature = "browser-flex")]
 fn assert_same_bits(left: &[f32], right: &[f32], label: &str) {
     assert_eq!(left.len(), right.len(), "{label} element count");
@@ -327,6 +411,8 @@ async fn qualify_models(device: Device, backend: &str, adapter: Option<String>) 
     assert!(readback_elements > 0 && ingress_elements > 0);
     let (gradient_readback_elements, gradient_nonzero_groups) =
         qualify_attached_gradients(&device).await;
+    let (sequence_loss_terms, sequence_gradient_elements) =
+        qualify_sequence_objective(&device).await;
     wasm_bindgen_test::console_log!(
         "browser summary {}",
         serde_json::json!({
@@ -343,6 +429,8 @@ async fn qualify_models(device: Device, backend: &str, adapter: Option<String>) 
             "action_free_reconstruction_elements": action_free_reconstruction.len(),
             "action_free_kl_elements": action_free_kl.len(),
             "action_free_groups": action_free_groups,
+            "sequence_loss_terms": sequence_loss_terms,
+            "sequence_gradient_elements": sequence_gradient_elements,
         })
     );
 }

@@ -20,15 +20,15 @@ pub mod snapshot;
 /// `tests/unstable_api.rs`. The `try_new_compat` constructors validate positive dimensions, derived
 /// widths, and representable F32 parameter bytes before allocation; they do not impose a
 /// resource-admission budget. Callers remain responsible for tensor shapes and matching devices,
-/// except that `run_sequence` and `model_horizon_error` check their tensors' shapes from metadata.
-/// Synchronous helpers do not read tensor values back to validate them.
+/// except that `run_sequence`, `run_sequence_async` and `model_horizon_error` check their tensors'
+/// shapes from metadata. Synchronous helpers do not read tensor values back to validate them.
 pub mod unstable {
     pub use crate::distributions::{
         continue_bce, soft_latent_unimix, straight_through_unimix, straight_through_unimix_async,
     };
     pub use crate::dynamics::core::{Dynamics, DynamicsConfig};
     pub use crate::dynamics::sequence_objective::{
-        SeqLosses, SequenceInputs, model_horizon_error, run_sequence,
+        SeqLosses, SequenceInputs, model_horizon_error, run_sequence, run_sequence_async,
     };
     pub use crate::internal::nn::{
         ConvEncoder, GruCell, LatentEncoder, MixedComponentDescriptor, MixedEncoder, MixedPart,

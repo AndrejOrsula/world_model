@@ -5,6 +5,18 @@
 //! `sin`/`exp` variants the same way. Each kernel rounds differently, so reports compare only
 //! within a floating-point class. A different class needs its own reviewed golden.
 
+/// Each element's `f32` bit pattern, for exact comparisons and digests.
+#[cfg(feature = "flex")]
+pub(crate) fn bits<const D: usize>(tensor: burn::Tensor<D>) -> Vec<u32> {
+    tensor
+        .into_data()
+        .try_to_vec::<f32>()
+        .expect("test tensors contain f32 data")
+        .into_iter()
+        .map(f32::to_bits)
+        .collect()
+}
+
 /// The floating-point class of this build on this host.
 pub(crate) fn class() -> &'static str {
     #[cfg(target_arch = "x86_64")]

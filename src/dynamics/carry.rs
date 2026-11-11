@@ -8,6 +8,17 @@ use burn::tensor::{Device, Tensor};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct WeightRevision(pub(crate) u128);
 
+/// The model binding a [`Carry`] or [`Posterior`] records: weight revision, semantic
+/// identity, configuration digest, device and autodiff mode.
+#[derive(Clone, Debug)]
+pub(crate) struct Binding {
+    pub(crate) revision: WeightRevision,
+    pub(crate) semantic_identity: String,
+    pub(crate) config_digest: u128,
+    pub(crate) device: Device,
+    pub(crate) autodiff: bool,
+}
+
 /// Recurrent state bound to one model revision, configuration, and backend.
 ///
 /// The binding includes the model's semantic identity and configuration digest,
@@ -16,41 +27,21 @@ pub struct WeightRevision(pub(crate) u128);
 #[derive(Clone, Debug)]
 pub struct Carry {
     pub(crate) h: Tensor<2>,
-    pub(crate) revision: WeightRevision,
-    pub(crate) semantic_identity: String,
-    pub(crate) config_digest: u128,
-    pub(crate) device: Device,
-    pub(crate) autodiff: bool,
+    pub(crate) binding: Binding,
     pub(crate) step: u64,
 }
 impl Carry {
-    pub(crate) fn new(
-        h: Tensor<2>,
-        revision: WeightRevision,
-        semantic_identity: String,
-        config_digest: u128,
-        device: Device,
-        autodiff: bool,
-        step: u64,
-    ) -> Self {
-        Self {
-            h,
-            revision,
-            semantic_identity,
-            config_digest,
-            device,
-            autodiff,
-            step,
-        }
+    pub(crate) fn new(h: Tensor<2>, binding: Binding, step: u64) -> Self {
+        Self { h, binding, step }
     }
     pub fn batch_size(&self) -> usize {
         self.h.dims()[0]
     }
     pub fn revision(&self) -> WeightRevision {
-        self.revision
+        self.binding.revision
     }
     pub fn is_autodiff(&self) -> bool {
-        self.autodiff
+        self.binding.autodiff
     }
 }
 
@@ -62,36 +53,16 @@ impl Carry {
 pub struct Posterior {
     pub(crate) h: Tensor<2>,
     pub(crate) z: Tensor<2>,
-    pub(crate) revision: WeightRevision,
-    pub(crate) semantic_identity: String,
-    pub(crate) config_digest: u128,
-    pub(crate) device: Device,
-    pub(crate) autodiff: bool,
+    pub(crate) binding: Binding,
     pub(crate) step: u64,
 }
 
 impl Posterior {
-    /// Keeps state, model identity, revision, and backend binding explicit at
-    /// this private construction boundary; grouping these would add no reusable API.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        h: Tensor<2>,
-        z: Tensor<2>,
-        revision: WeightRevision,
-        semantic_identity: String,
-        config_digest: u128,
-        device: Device,
-        autodiff: bool,
-        step: u64,
-    ) -> Self {
+    pub(crate) fn new(h: Tensor<2>, z: Tensor<2>, binding: Binding, step: u64) -> Self {
         Self {
             h,
             z,
-            revision,
-            semantic_identity,
-            config_digest,
-            device,
-            autodiff,
+            binding,
             step,
         }
     }
@@ -99,6 +70,6 @@ impl Posterior {
         self.h.dims()[0]
     }
     pub fn revision(&self) -> WeightRevision {
-        self.revision
+        self.binding.revision
     }
 }

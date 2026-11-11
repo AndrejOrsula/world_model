@@ -575,26 +575,34 @@ fn run_sequence_draws_once_per_row_and_group_and_overshoot_draws_nothing() {
         TensorData::new(vec![1.0, 1.0, 1.0, 1.0, 1.0, 0.0], [batch, steps]),
         &device,
     );
-    let run = |seed: u64, warmup: usize| {
+    let run_on = |asynchronous: bool, seed: u64, warmup: usize| {
         let mut rng = StdRng::seed_from_u64(seed);
         let mut draws = 0usize;
-        let losses: SeqLosses = unstable::run_sequence(
-            &model,
-            &config,
-            SequenceInputs {
-                observations: &observations,
-                actions: &actions,
-                rewards: &rewards,
-                continues: &continues,
-                mask: &mask,
-            },
-            warmup,
-            || {
-                draws += 1;
-                rng.random::<f32>()
-            },
-            &device,
-        )
+        let inputs = SequenceInputs {
+            observations: &observations,
+            actions: &actions,
+            rewards: &rewards,
+            continues: &continues,
+            mask: &mask,
+        };
+        let uniform = || {
+            draws += 1;
+            rng.random::<f32>()
+        };
+        let losses: SeqLosses = if asynchronous {
+            let mut future = std::pin::pin!(unstable::run_sequence_async(
+                &model, &config, inputs, warmup, uniform, &device,
+            ));
+            let std::task::Poll::Ready(losses) = future
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            else {
+                panic!("Flex completes the asynchronous sequence reads on the first poll");
+            };
+            losses
+        } else {
+            unstable::run_sequence(&model, &config, inputs, warmup, uniform, &device)
+        }
         .unwrap();
         let terms = [
             losses.recon,
@@ -610,6 +618,11 @@ fn run_sequence_draws_once_per_row_and_group_and_overshoot_draws_nothing() {
         });
         (draws, terms)
     };
+    let run = |seed: u64, warmup: usize| run_on(false, seed, warmup);
+    // The asynchronous entry point returns the same losses, bit for bit, from the same draws.
+    for warmup in [1, steps] {
+        assert_eq!(run_on(true, 3, warmup), run(3, warmup));
+    }
 
     // One draw per batch row and latent group at every teacher-forced step, masked rows included.
     let (draws, overshoot) = run(3, 1);

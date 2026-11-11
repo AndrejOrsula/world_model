@@ -154,9 +154,7 @@ impl SquaredError {
 /// [`SquaredErrorError::Overflow`] for arithmetic overflow, or
 /// [`SquaredErrorError::Empty`] when both slices are empty.
 pub fn mean_squared_error(predicted: &[f64], target: &[f64]) -> Result<f64, SquaredErrorError> {
-    let mut errors = SquaredError::new();
-    errors.update_slices(predicted, target)?;
-    errors.mse()
+    squared_errors(predicted, target)?.mse()
 }
 
 /// Computes root mean squared error for equally sized finite slices.
@@ -169,7 +167,11 @@ pub fn root_mean_squared_error(
     predicted: &[f64],
     target: &[f64],
 ) -> Result<f64, SquaredErrorError> {
+    squared_errors(predicted, target)?.rmse()
+}
+
+fn squared_errors(predicted: &[f64], target: &[f64]) -> Result<SquaredError, SquaredErrorError> {
     let mut errors = SquaredError::new();
     errors.update_slices(predicted, target)?;
-    errors.rmse()
+    Ok(errors)
 }

@@ -189,14 +189,6 @@ impl FitOutcome {
     /// malformed loss data returns [`FitError::Data`].
     pub async fn loss_report(&self) -> Result<FitLossReport, FitError> {
         async fn read_tensor_loss(field: &'static str, tensor: Tensor<1>) -> Result<f32, FitError> {
-            if tensor.dims() != [1] {
-                return Err(crate::error::DataError::Shape {
-                    field,
-                    expected: vec![1],
-                    actual: tensor.dims().to_vec(),
-                }
-                .into());
-            }
             read_loss_data(field, tensor.into_data_async()).await
         }
 
@@ -216,62 +208,34 @@ where
     F: Future<Output = Result<TensorData, burn::backend::ExecutionError>>,
 {
     let data = readback.await.map_err(FitError::Readback)?;
-    if data.shape().as_slice() != [1] {
-        return Err(crate::error::DataError::Shape {
-            field,
-            expected: vec![1],
-            actual: data.shape().to_vec(),
-        }
-        .into());
-    }
-    let values = data
-        .try_to_vec::<f32>()
-        .map_err(|_| crate::error::DataError::TensorReadback { field })?;
-    if values.len() != 1 {
-        return Err(crate::error::DataError::Shape {
-            field,
-            expected: vec![1],
-            actual: vec![values.len()],
-        }
-        .into());
-    }
-    let value = values[0];
+    let value = scalar(field, &data)?;
     if !value.is_finite() {
         return Err(crate::error::DataError::NonFinite { field, index: 0 }.into());
     }
     Ok(value)
 }
 
-fn total_readback_error() -> crate::error::DataError {
-    crate::error::DataError::TensorReadback {
-        field: "weighted total",
-    }
-}
-
 fn validate_total(data: TensorData) -> Result<(), FitError> {
-    if data.shape().as_slice() != [1] {
-        return Err(crate::error::DataError::Shape {
-            field: "weighted total",
-            expected: vec![1],
-            actual: data.shape().to_vec(),
-        }
-        .into());
-    }
-    let values = data
-        .try_to_vec::<f32>()
-        .map_err(|_| total_readback_error())?;
-    if values.len() != 1 {
-        return Err(crate::error::DataError::Shape {
-            field: "weighted total",
-            expected: vec![1],
-            actual: vec![values.len()],
-        }
-        .into());
-    }
-    if !values[0].is_finite() {
+    if !scalar("weighted total", &data)?.is_finite() {
         return Err(FitError::NonFiniteTotal);
     }
     Ok(())
+}
+
+/// The single `f32` of shape-`[1]` readback data. Burn's `TensorData` keeps its byte length
+/// equal to shape times element size, so shape `[1]` holds exactly one value.
+fn scalar(field: &'static str, data: &TensorData) -> Result<f32, crate::error::DataError> {
+    if data.shape().as_slice() != [1] {
+        return Err(crate::error::DataError::Shape {
+            field,
+            expected: vec![1],
+            actual: data.shape().to_vec(),
+        });
+    }
+    let values = data
+        .as_slice::<f32>()
+        .map_err(|_| crate::error::DataError::TensorReadback { field })?;
+    Ok(values[0])
 }
 
 /// Opaque optimizer state returned when a fitter is dismantled.
@@ -365,14 +329,7 @@ impl Fitter {
         batch: &ValidatedTransitionBatch,
         noise: Noise,
     ) -> Result<FitOutcome, FitError> {
-        self.check_step_counter()?;
-        if batch.valid_rows() == 0 {
-            return Err(crate::error::ModelError::InvalidInput(
-                "batch has no valid observation rows",
-            )
-            .into());
-        }
-        let batch = self.model.prepare_transitions(batch)?;
+        let batch = self.prepare_checked(batch)?;
         self.step_prepared(&batch, noise)
     }
 
@@ -407,14 +364,7 @@ impl Fitter {
         batch: &ValidatedTransitionBatch,
         noise: Noise,
     ) -> Result<FitOutcome, FitError> {
-        self.check_step_counter()?;
-        if batch.valid_rows() == 0 {
-            return Err(crate::error::ModelError::InvalidInput(
-                "batch has no valid observation rows",
-            )
-            .into());
-        }
-        let batch = self.model.prepare_transitions(batch)?;
+        let batch = self.prepare_checked(batch)?;
         self.step_prepared_checked_async(&batch, noise).await
     }
 
@@ -475,6 +425,21 @@ impl Fitter {
             losses,
             revision: self.model.revision(),
         }
+    }
+    /// The checks [`Self::step_checked`] and [`Self::step_checked_async`] run before uploading:
+    /// step counter headroom, then at least one valid row.
+    fn prepare_checked(
+        &self,
+        batch: &ValidatedTransitionBatch,
+    ) -> Result<PreparedTransitions, FitError> {
+        self.check_step_counter()?;
+        if batch.valid_rows() == 0 {
+            return Err(crate::error::ModelError::InvalidInput(
+                "batch has no valid observation rows",
+            )
+            .into());
+        }
+        Ok(self.model.prepare_transitions(batch)?)
     }
     fn check_step_counter(&self) -> Result<u64, FitError> {
         self.fit_steps
@@ -928,6 +893,34 @@ mod checked_readback_tests {
         assert!(matches!(error, FitError::Readback(_)));
         let source = std::error::Error::source(&error).expect("Burn readback source preserved");
         assert!(source.downcast_ref::<ExecutionError>().is_some());
+    }
+
+    #[test]
+    fn loss_readback_reports_its_field_shape_and_non_finite_index() {
+        let read = |data: TensorData| {
+            let mut context = Context::from_waker(Waker::noop());
+            let mut future = Box::pin(read_loss_data("KL loss", ready(Ok(data))));
+            let Poll::Ready(result) = future.as_mut().poll(&mut context) else {
+                panic!("a ready readback finishes in one poll");
+            };
+            result
+        };
+        assert!(matches!(
+            read(TensorData::new(vec![1.0_f32, 2.0], [2])),
+            Err(FitError::Data(crate::error::DataError::Shape {
+                field: "KL loss",
+                expected,
+                actual,
+            })) if expected == [1] && actual == [2]
+        ));
+        assert!(matches!(
+            read(TensorData::new(vec![f32::NAN], [1])),
+            Err(FitError::Data(crate::error::DataError::NonFinite {
+                field: "KL loss",
+                index: 0,
+            }))
+        ));
+        assert!(matches!(read(TensorData::new(vec![0.5_f32], [1])), Ok(0.5)));
     }
 
     #[test]

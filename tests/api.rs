@@ -375,6 +375,49 @@ fn device_batch_validation_awaits_readback_and_checks_values() {
 
 #[cfg(feature = "training")]
 #[test]
+fn fitter_rejects_a_batch_without_valid_rows_before_updating() {
+    use world_model::dynamics::Fitter;
+    let device = Device::flex().autodiff();
+    let config = ConfigInput::resolve_layers(&[]).unwrap();
+    let empty = ValidatedTransitionBatch::try_from(TransitionDataInput::new(
+        BatchShape::new(1, 1, 4, 2),
+        vec![0.1, 0.2, 0.3, 0.4],
+        vec![1.0, 0.0],
+        vec![false],
+        Some(config.action_schema().clone()),
+        None,
+        None,
+        None,
+        None,
+        TransitionMetadata::default(),
+    ))
+    .unwrap();
+    let mut fitter = Fitter::new_with_init(
+        config,
+        world_model::dynamics::Recipe::default(),
+        &device,
+        world_model::dynamics::Init::Keyed(NoiseKey::new(5)),
+    )
+    .unwrap();
+    let revision = fitter.model().revision();
+    let no_valid_rows = |result: Result<_, world_model::error::FitError>| {
+        matches!(
+            result,
+            Err(world_model::error::FitError::Model(
+                world_model::error::ModelError::InvalidInput("batch has no valid observation rows")
+            ))
+        )
+    };
+    assert!(no_valid_rows(fitter.step(&empty, Noise::Compat)));
+    assert!(no_valid_rows(common::block_on(
+        fitter.step_checked_async(&empty, Noise::Compat)
+    )));
+    assert_eq!(fitter.fit_steps(), 0);
+    assert_eq!(fitter.model().revision(), revision);
+}
+
+#[cfg(feature = "training")]
+#[test]
 fn fitter_update_invalidates_existing_carries() {
     use world_model::dynamics::Fitter;
     let device = Device::flex().autodiff();

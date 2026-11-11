@@ -1,4 +1,4 @@
-use super::{Carry, Device, Dynamics, Model, ModelError, ModelShape, Posterior, Tensor};
+use super::{Binding, Carry, Device, Dynamics, Model, ModelError, ModelShape, Posterior, Tensor};
 
 impl Model {
     pub(in crate::dynamics) fn check_input<const D: usize>(
@@ -41,40 +41,46 @@ impl Model {
         }
         Ok(())
     }
+    /// The binding new carries and posteriors record for this model on `device`.
+    pub(super) fn binding(&self, device: &Device) -> Binding {
+        Binding {
+            revision: self.revision,
+            semantic_identity: self.shape.config_identity.clone(),
+            config_digest: self.shape.config_digest,
+            device: device.clone(),
+            autodiff: device.is_autodiff(),
+        }
+    }
     pub(super) fn check_carry(&self, carry: &Carry) -> Result<(), ModelError> {
-        if carry.revision != self.revision {
-            return Err(ModelError::StaleCarry);
-        }
-        if carry.semantic_identity != self.shape.config_identity {
-            return Err(ModelError::SemanticIdentityMismatch);
-        }
-        if carry.config_digest != self.shape.config_digest {
-            return Err(ModelError::ConfigMismatch {
-                expected: self.shape.config_digest,
-                actual: carry.config_digest,
-            });
-        }
-        let device = self.device();
-        if carry.device != device || carry.autodiff != device.is_autodiff() {
-            return Err(ModelError::DeviceMismatch);
-        }
-        Ok(())
+        self.check_binding(&carry.binding)
     }
     pub(super) fn check_posterior(&self, posterior: &Posterior) -> Result<(), ModelError> {
-        if posterior.revision != self.revision {
+        self.check_binding(&posterior.binding)
+    }
+    /// Checks the model binding a carry or posterior records: weight revision, semantic
+    /// identity, configuration digest, device and autodiff mode, in that order.
+    fn check_binding(&self, binding: &Binding) -> Result<(), ModelError> {
+        let Binding {
+            revision,
+            semantic_identity,
+            config_digest,
+            device,
+            autodiff,
+        } = binding;
+        if *revision != self.revision {
             return Err(ModelError::StaleCarry);
         }
-        if posterior.semantic_identity != self.shape.config_identity {
+        if *semantic_identity != self.shape.config_identity {
             return Err(ModelError::SemanticIdentityMismatch);
         }
-        if posterior.config_digest != self.shape.config_digest {
+        if *config_digest != self.shape.config_digest {
             return Err(ModelError::ConfigMismatch {
                 expected: self.shape.config_digest,
-                actual: posterior.config_digest,
+                actual: *config_digest,
             });
         }
-        let device = self.device();
-        if posterior.device != device || posterior.autodiff != device.is_autodiff() {
+        let own = self.device();
+        if *device != own || *autodiff != own.is_autodiff() {
             return Err(ModelError::DeviceMismatch);
         }
         Ok(())

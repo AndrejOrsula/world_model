@@ -350,24 +350,18 @@ fn check_limits(
     horizon: usize,
     particles: usize,
 ) -> Result<(), ModelError> {
-    if horizon > limits.max_steps {
-        return Err(ModelError::Limit {
-            what: "forecast steps",
-        });
-    }
-    if particles > limits.max_particles {
-        return Err(ModelError::Limit {
-            what: "forecast particles",
-        });
-    }
-    Ok(())
+    within(horizon, limits.max_steps, "forecast steps")?;
+    within(particles, limits.max_particles, "forecast particles")
 }
 
 fn check_output_limit(limits: ForecastLimits, bytes: usize) -> Result<(), ModelError> {
-    if bytes > limits.max_output_bytes {
-        return Err(ModelError::Limit {
-            what: "forecast output bytes",
-        });
+    within(bytes, limits.max_output_bytes, "forecast output bytes")
+}
+
+/// Rejects `value` above `limit`, naming the bound `what`.
+const fn within(value: usize, limit: usize, what: &'static str) -> Result<(), ModelError> {
+    if value > limit {
+        return Err(ModelError::Limit { what });
     }
     Ok(())
 }
@@ -376,17 +370,8 @@ fn check_output_limit(limits: ForecastLimits, bytes: usize) -> Result<(), ModelE
 mod tests {
     use super::*;
     use crate::dynamics::config::ConfigInput;
+    use crate::internal::golden::bits;
     use burn::tensor::{Device, TensorData};
-
-    fn bits<const D: usize>(tensor: Tensor<D>) -> Vec<u32> {
-        tensor
-            .into_data()
-            .try_to_vec::<f32>()
-            .expect("test tensors contain f32 data")
-            .into_iter()
-            .map(f32::to_bits)
-            .collect()
-    }
 
     /// A model with keyed initialization, which leaves Flex's global RNG alone.
     fn keyed_model(

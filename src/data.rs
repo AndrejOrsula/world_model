@@ -514,6 +514,19 @@ impl TransitionMetadata {
 }
 
 fn validate_metadata_shapes(metadata: &TransitionMetadata, rows: usize) -> Result<(), DataError> {
+    episode_boundaries(metadata, rows)?;
+    if let Some(dt) = &metadata.dt {
+        validate::shape("dt", vec![dt.len()], &[rows])?;
+    }
+    Ok(())
+}
+
+/// The episode boundary vectors `[terminated, truncated, reset_before_current]`: all present
+/// or all absent, and each sized to `rows`.
+fn episode_boundaries(
+    metadata: &TransitionMetadata,
+    rows: usize,
+) -> Result<Option<[&[bool]; 3]>, DataError> {
     let has_terminated = metadata.terminated.is_some();
     let has_truncated = metadata.truncated.is_some();
     let has_reset = metadata.reset_before_current.is_some();
@@ -523,23 +536,21 @@ fn validate_metadata_shapes(metadata: &TransitionMetadata, rows: usize) -> Resul
             index: 0,
         });
     }
-    if let (Some(terminated), Some(truncated), Some(reset)) = (
+    let (Some(terminated), Some(truncated), Some(reset)) = (
         &metadata.terminated,
         &metadata.truncated,
         &metadata.reset_before_current,
-    ) {
-        for (field, values) in [
-            ("terminated", terminated),
-            ("truncated", truncated),
-            ("reset_before_current", reset),
-        ] {
-            validate::shape(field, vec![values.len()], &[rows])?;
-        }
+    ) else {
+        return Ok(None);
+    };
+    for (field, values) in [
+        ("terminated", terminated),
+        ("truncated", truncated),
+        ("reset_before_current", reset),
+    ] {
+        validate::shape(field, vec![values.len()], &[rows])?;
     }
-    if let Some(dt) = &metadata.dt {
-        validate::shape("dt", vec![dt.len()], &[rows])?;
-    }
-    Ok(())
+    Ok(Some([terminated, truncated, reset]))
 }
 
 /// New successor-aligned batch input. Dense observations, actions, validity,
@@ -667,75 +678,15 @@ impl ValidatedTransitionBatch {
         input: DeviceTransitionDataInput,
         limits: DataLimits,
     ) -> Result<Self, DataError> {
-        let [batch, steps, obs_dim] = input.observations.dims();
-        let [action_batch, action_steps, action_dim] = input.actions.dims();
-        let [mask_batch, mask_steps] = input.valid.dims();
-        require_nonzero_dimensions(batch, steps, obs_dim)?;
-        check_dense_sizes(batch, steps, obs_dim, action_dim)?;
-        if [action_batch, action_steps] != [batch, steps] {
-            return Err(DataError::Shape {
-                field: "actions",
-                expected: vec![batch, steps, action_dim],
-                actual: vec![action_batch, action_steps, action_dim],
-            });
-        }
-        if [mask_batch, mask_steps] != [batch, steps] {
-            return Err(DataError::Shape {
-                field: "valid",
-                expected: vec![batch, steps],
-                actual: vec![mask_batch, mask_steps],
-            });
-        }
-        let rows = batch
-            .checked_mul(steps)
-            .ok_or(DataError::DimensionOverflow {
-                field: "batch/steps",
-            })?;
-        validate_metadata_shapes(&input.metadata, rows)?;
-        let schema = input
-            .action_schema
-            .as_ref()
-            .ok_or(DataError::InvalidValue {
-                field: "missing action_schema",
-                index: 0,
-            })?;
-        validate_action_schema_metadata(schema, action_dim)?;
-        if input.continuations.is_some() && input.continuation_convention.is_none() {
-            return Err(DataError::InvalidValue {
-                field: "continuations.missing_convention",
-                index: 0,
-            });
-        }
-        enforce_device_data_limits(
-            limits,
-            BatchShape::new(batch, steps, obs_dim, action_dim),
-            Some(schema),
-            [
-                device_target_spec("successors", input.successors.as_ref(), rows, obs_dim)?,
-                device_target_spec("rewards", input.rewards.as_ref(), rows, 1)?,
-                device_target_spec("continuations", input.continuations.as_ref(), rows, 1)?,
-            ],
-            &input.metadata,
-        )?;
+        let shape = prevalidate_device(&input, limits)?;
         let observations = readback("observations", input.observations).await?;
         let actions = readback("actions", input.actions).await?;
-        let valid_values = readback("valid", input.valid).await?;
-        let mut valid = Vec::with_capacity(valid_values.len());
-        for (index, value) in valid_values.into_iter().enumerate() {
-            if value != 0.0 && value != 1.0 {
-                return Err(DataError::InvalidValue {
-                    field: "valid",
-                    index,
-                });
-            }
-            valid.push(value == 1.0);
-        }
-        let successors = read_target_block("successors", input.successors).await?;
-        let rewards = read_target_block("rewards", input.rewards).await?;
-        let continuations = read_target_block("continuations", input.continuations).await?;
+        let valid = valid_flags(readback("valid", input.valid).await?)?;
+        let [successors, rewards, continuations] =
+            read_target_blocks([input.successors, input.rewards, input.continuations]).await?;
         Self::try_from_with_limits(
             TransitionDataInput::new(
-                BatchShape::new(batch, steps, obs_dim, action_dim),
+                shape,
                 observations,
                 actions,
                 valid,
@@ -908,23 +859,146 @@ fn device_target_spec<'a>(
     }))
 }
 
+/// Row, observation and action element counts for a dense batch, rejecting overflow.
 fn check_dense_sizes(
     batch: usize,
     steps: usize,
     obs_dim: usize,
     action_dim: usize,
-) -> Result<(), DataError> {
+) -> Result<[usize; 3], DataError> {
     let rows = batch
         .checked_mul(steps)
         .ok_or(DataError::DimensionOverflow {
             field: "batch/steps",
         })?;
-    rows.checked_mul(obs_dim)
+    let observations = rows
+        .checked_mul(obs_dim)
         .ok_or(DataError::DimensionOverflow {
             field: "observations",
         })?;
-    rows.checked_mul(action_dim)
+    let actions = rows
+        .checked_mul(action_dim)
         .ok_or(DataError::DimensionOverflow { field: "actions" })?;
+    Ok([rows, observations, actions])
+}
+
+/// The checks device ingress runs before any readback: dense dimensions and layout,
+/// metadata shapes, schema, continuation convention, packed block shapes and payload limits.
+fn prevalidate_device(
+    input: &DeviceTransitionDataInput,
+    limits: DataLimits,
+) -> Result<BatchShape, DataError> {
+    let (shape, rows) = device_shape(input)?;
+    validate_metadata_shapes(&input.metadata, rows)?;
+    let schema = required_schema(input.action_schema.as_ref())?;
+    validate_action_schema_metadata(schema, shape.action_dim)?;
+    if input.continuations.is_some() && input.continuation_convention.is_none() {
+        return Err(DataError::InvalidValue {
+            field: "continuations.missing_convention",
+            index: 0,
+        });
+    }
+    enforce_device_data_limits(
+        limits,
+        shape,
+        Some(schema),
+        device_target_specs(input, rows, shape.obs_dim)?,
+        &input.metadata,
+    )?;
+    Ok(shape)
+}
+
+/// Dense dimensions of device input, nonzero, overflow-free and consistently laid out,
+/// with the row count.
+fn device_shape(input: &DeviceTransitionDataInput) -> Result<(BatchShape, usize), DataError> {
+    let [batch, steps, obs_dim] = input.observations.dims();
+    let [action_batch, action_steps, action_dim] = input.actions.dims();
+    let [mask_batch, mask_steps] = input.valid.dims();
+    require_nonzero_dimensions(batch, steps, obs_dim)?;
+    let [rows, _, _] = check_dense_sizes(batch, steps, obs_dim, action_dim)?;
+    check_device_layout(
+        [batch, steps, action_dim],
+        [action_batch, action_steps],
+        [mask_batch, mask_steps],
+    )?;
+    Ok((BatchShape::new(batch, steps, obs_dim, action_dim), rows))
+}
+
+fn device_target_specs(
+    input: &DeviceTransitionDataInput,
+    rows: usize,
+    obs_dim: usize,
+) -> Result<[Option<DeviceTargetSpec<'_>>; 3], DataError> {
+    Ok([
+        device_target_spec("successors", input.successors.as_ref(), rows, obs_dim)?,
+        device_target_spec("rewards", input.rewards.as_ref(), rows, 1)?,
+        device_target_spec("continuations", input.continuations.as_ref(), rows, 1)?,
+    ])
+}
+
+/// Reads back successor, reward and continuation blocks, in that order.
+async fn read_target_blocks(
+    [successors, rewards, continuations]: [Option<DevicePackedTargetBlock>; 3],
+) -> Result<[Option<PackedTargetBlock>; 3], DataError> {
+    Ok([
+        read_target_block("successors", successors).await?,
+        read_target_block("rewards", rewards).await?,
+        read_target_block("continuations", continuations).await?,
+    ])
+}
+
+/// Device actions and validity share the observations' batch and step dimensions.
+fn check_device_layout(
+    [batch, steps, action_dim]: [usize; 3],
+    [action_batch, action_steps]: [usize; 2],
+    [mask_batch, mask_steps]: [usize; 2],
+) -> Result<(), DataError> {
+    if [action_batch, action_steps] != [batch, steps] {
+        return Err(DataError::Shape {
+            field: "actions",
+            expected: vec![batch, steps, action_dim],
+            actual: vec![action_batch, action_steps, action_dim],
+        });
+    }
+    if [mask_batch, mask_steps] != [batch, steps] {
+        return Err(DataError::Shape {
+            field: "valid",
+            expected: vec![batch, steps],
+            actual: vec![mask_batch, mask_steps],
+        });
+    }
+    Ok(())
+}
+
+/// Read-back validity values must be exactly 0 or 1.
+fn valid_flags(values: Vec<f32>) -> Result<Vec<bool>, DataError> {
+    values
+        .into_iter()
+        .enumerate()
+        .map(|(index, value)| match value {
+            0.0 => Ok(false),
+            1.0 => Ok(true),
+            _ => Err(DataError::InvalidValue {
+                field: "valid",
+                index,
+            }),
+        })
+        .collect()
+}
+
+/// The action schema transition ingress requires.
+fn required_schema(schema: Option<&ActionSchema>) -> Result<&ActionSchema, DataError> {
+    schema.ok_or(DataError::InvalidValue {
+        field: "missing action_schema",
+        index: 0,
+    })
+}
+
+/// Adds `count` to one footprint total, reporting overflow against `field`.
+fn grow(total: &mut usize, count: usize, field: &'static str) -> Result<(), DataError> {
+    *total = total
+        .checked_add(count)
+        .ok_or(DataError::DimensionOverflow { field })?;
     Ok(())
 }
 
@@ -938,43 +1012,19 @@ struct PayloadFootprint {
 
 impl PayloadFootprint {
     fn add_floats(&mut self, count: usize) -> Result<(), DataError> {
-        self.floats = self
-            .floats
-            .checked_add(count)
-            .ok_or(DataError::DimensionOverflow {
-                field: "payload elements",
-            })?;
-        Ok(())
+        grow(&mut self.floats, count, "payload elements")
     }
 
     fn add_booleans(&mut self, count: usize) -> Result<(), DataError> {
-        self.booleans = self
-            .booleans
-            .checked_add(count)
-            .ok_or(DataError::DimensionOverflow {
-                field: "payload elements",
-            })?;
-        Ok(())
+        grow(&mut self.booleans, count, "payload elements")
     }
 
     fn add_indices(&mut self, count: usize) -> Result<(), DataError> {
-        self.indices = self
-            .indices
-            .checked_add(count)
-            .ok_or(DataError::DimensionOverflow {
-                field: "payload elements",
-            })?;
-        Ok(())
+        grow(&mut self.indices, count, "payload elements")
     }
 
     fn add_strings(&mut self, count: usize) -> Result<(), DataError> {
-        self.string_bytes =
-            self.string_bytes
-                .checked_add(count)
-                .ok_or(DataError::DimensionOverflow {
-                    field: "payload bytes",
-                })?;
-        Ok(())
+        grow(&mut self.string_bytes, count, "payload bytes")
     }
 
     fn enforce(self, limits: DataLimits) -> Result<(), DataError> {
@@ -1165,177 +1215,243 @@ impl ValidatedTransitionBatch {
             obs_dim,
             action_dim,
         } = input.shape;
-        require_nonzero_dimensions(b, t, obs_dim)?;
-        let rows = b.checked_mul(t).ok_or(DataError::DimensionOverflow {
-            field: "batch/steps",
-        })?;
-        let obs_size = rows
-            .checked_mul(obs_dim)
-            .ok_or(DataError::DimensionOverflow {
-                field: "observations",
-            })?;
-        let action_size = rows
-            .checked_mul(action_dim)
-            .ok_or(DataError::DimensionOverflow { field: "actions" })?;
-        validate::shape("observations", vec![input.observations.len()], &[obs_size])?;
-        validate::shape("actions", vec![input.actions.len()], &[action_size])?;
-        validate::shape("valid", vec![input.valid.len()], &[rows])?;
-        enforce_data_limits(limits, &input)?;
-        validate::finite("observations", &input.observations)?;
-        validate::finite("actions", &input.actions)?;
-
-        let schema = input
-            .action_schema
-            .as_ref()
-            .ok_or(DataError::InvalidValue {
-                field: "missing action_schema",
-                index: 0,
-            })?;
-        validate_action_schema_metadata(schema, action_dim)?;
-        match schema {
-            ActionSchema::DiscreteOneHot { .. } => {
-                for (row, is_valid) in input.valid.iter().copied().enumerate() {
-                    if !is_valid {
-                        continue;
-                    }
-                    let start = row
-                        .checked_mul(action_dim)
-                        .ok_or(DataError::DimensionOverflow { field: "actions" })?;
-                    let action = &input.actions[start..start + action_dim];
-                    if action.iter().any(|x| *x != 0.0 && *x != 1.0)
-                        || action.iter().filter(|x| **x == 1.0).count() != 1
-                    {
-                        return Err(DataError::InvalidValue {
-                            field: "actions.one_hot",
-                            index: start,
-                        });
-                    }
-                }
-            }
-            ActionSchema::Continuous {
-                lower_bounds,
-                upper_bounds,
-                ..
-            } => {
-                for (row, is_valid) in input.valid.iter().copied().enumerate() {
-                    if !is_valid {
-                        continue;
-                    }
-                    for dim in 0..action_dim {
-                        let index = row
-                            .checked_mul(action_dim)
-                            .and_then(|x| x.checked_add(dim))
-                            .ok_or(DataError::DimensionOverflow { field: "actions" })?;
-                        let value = input.actions[index];
-                        if value < lower_bounds[dim] || value > upper_bounds[dim] {
-                            return Err(DataError::InvalidValue {
-                                field: "actions.out_of_bounds",
-                                index,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        // New transition data is right padded. Compatibility ValidatedBatch keeps
-        // its historical shared-mask semantics and deliberately skips this rule.
-        for sample in 0..b {
-            let start = sample
-                .checked_mul(t)
-                .ok_or(DataError::DimensionOverflow { field: "valid" })?;
-            let mut saw_padding = false;
-            for step in 0..t {
-                let index = start
-                    .checked_add(step)
-                    .ok_or(DataError::DimensionOverflow { field: "valid" })?;
-                if input.valid[index] && saw_padding {
-                    return Err(DataError::InvalidValue {
-                        field: "valid.interior_hole",
-                        index,
-                    });
-                }
-                if !input.valid[index] {
-                    saw_padding = true;
-                }
-            }
-        }
-
-        let metadata = &input.metadata;
-        let has_terminated = metadata.terminated.is_some();
-        let has_truncated = metadata.truncated.is_some();
-        let has_reset = metadata.reset_before_current.is_some();
-        if has_terminated != has_truncated || has_terminated != has_reset {
-            return Err(DataError::InvalidValue {
-                field: "episode_metadata.atomic_group",
-                index: 0,
-            });
-        }
-        if let (Some(terminated), Some(truncated), Some(reset)) = (
-            &metadata.terminated,
-            &metadata.truncated,
-            &metadata.reset_before_current,
-        ) {
-            for (field, values) in [
-                ("terminated", terminated),
-                ("truncated", truncated),
-                ("reset_before_current", reset),
-            ] {
-                validate::shape(field, vec![values.len()], &[rows])?;
-            }
-            for sample in 0..b {
-                let start = sample.checked_mul(t).ok_or(DataError::DimensionOverflow {
-                    field: "episode_metadata",
-                })?;
-                for step in 0..t.saturating_sub(1) {
-                    let index = start
-                        .checked_add(step)
-                        .ok_or(DataError::DimensionOverflow {
-                            field: "episode_metadata",
-                        })?;
-                    let next = index.checked_add(1).ok_or(DataError::DimensionOverflow {
-                        field: "episode_metadata",
-                    })?;
-                    if input.valid[index]
-                        && input.valid[next]
-                        && (terminated[index] || truncated[index])
-                        && !reset[next]
-                    {
-                        return Err(DataError::InvalidValue {
-                            field: "episode_metadata.missing_reset_after_boundary",
-                            index: next,
-                        });
-                    }
-                }
-            }
-        }
-        if let Some(dt) = &metadata.dt {
-            validate::shape("dt", vec![dt.len()], &[rows])?;
-            for (index, is_valid) in input.valid.iter().copied().enumerate() {
-                if is_valid && (!dt[index].is_finite() || dt[index] <= 0.0) {
-                    return Err(DataError::InvalidValue { field: "dt", index });
-                }
-            }
-        }
-
-        validate_packed_target(
-            "successors",
-            input.successors.as_ref(),
-            rows,
-            obs_dim,
-            &input.valid,
-        )?;
-        validate_packed_target("rewards", input.rewards.as_ref(), rows, 1, &input.valid)?;
-        validate_packed_target(
-            "continuations",
-            input.continuations.as_ref(),
-            rows,
-            1,
-            &input.valid,
-        )?;
+        let rows = validate_dense_payload(&input, limits)?;
+        validate_actions(&input, action_dim)?;
+        validate_right_padding(&input.valid, b, t)?;
+        validate_episode_metadata(&input.metadata, &input.valid, b, t, rows)?;
+        validate_dt(input.metadata.dt.as_deref(), &input.valid, rows)?;
+        validate_packed_targets(&input, rows, obs_dim)?;
         validate_continuations(&input)?;
         Ok(Self(input))
     }
+}
+
+/// Dense lengths, payload limits and finiteness; returns the row count.
+fn validate_dense_payload(
+    input: &TransitionDataInput,
+    limits: DataLimits,
+) -> Result<usize, DataError> {
+    let BatchShape {
+        batch,
+        steps,
+        obs_dim,
+        action_dim,
+    } = input.shape;
+    require_nonzero_dimensions(batch, steps, obs_dim)?;
+    let [rows, obs_size, action_size] = check_dense_sizes(batch, steps, obs_dim, action_dim)?;
+    validate::shape("observations", vec![input.observations.len()], &[obs_size])?;
+    validate::shape("actions", vec![input.actions.len()], &[action_size])?;
+    validate::shape("valid", vec![input.valid.len()], &[rows])?;
+    enforce_data_limits(limits, input)?;
+    validate::finite("observations", &input.observations)?;
+    validate::finite("actions", &input.actions)?;
+    Ok(rows)
+}
+
+/// Successor, reward and continuation blocks align with valid rows.
+fn validate_packed_targets(
+    input: &TransitionDataInput,
+    rows: usize,
+    obs_dim: usize,
+) -> Result<(), DataError> {
+    validate_packed_target(
+        "successors",
+        input.successors.as_ref(),
+        rows,
+        obs_dim,
+        &input.valid,
+    )?;
+    validate_packed_target("rewards", input.rewards.as_ref(), rows, 1, &input.valid)?;
+    validate_packed_target(
+        "continuations",
+        input.continuations.as_ref(),
+        rows,
+        1,
+        &input.valid,
+    )?;
+    Ok(())
+}
+
+/// The action schema is present and matches `action_dim`, and valid rows' actions obey it.
+fn validate_actions(input: &TransitionDataInput, action_dim: usize) -> Result<(), DataError> {
+    let schema = required_schema(input.action_schema.as_ref())?;
+    validate_action_schema_metadata(schema, action_dim)?;
+    validate_action_values(schema, &input.actions, &input.valid, action_dim)
+}
+
+/// Valid rows of a one-hot schema hold exactly one 1 and otherwise 0; valid rows of a
+/// continuous schema stay within its bounds.
+fn validate_action_values(
+    schema: &ActionSchema,
+    actions: &[f32],
+    valid: &[bool],
+    action_dim: usize,
+) -> Result<(), DataError> {
+    match schema {
+        ActionSchema::DiscreteOneHot { .. } => validate_one_hot_actions(actions, valid, action_dim),
+        ActionSchema::Continuous {
+            lower_bounds,
+            upper_bounds,
+            ..
+        } => validate_bounded_actions(actions, valid, action_dim, lower_bounds, upper_bounds),
+    }
+}
+
+fn validate_one_hot_actions(
+    actions: &[f32],
+    valid: &[bool],
+    action_dim: usize,
+) -> Result<(), DataError> {
+    for (row, is_valid) in valid.iter().copied().enumerate() {
+        if !is_valid {
+            continue;
+        }
+        let start = row
+            .checked_mul(action_dim)
+            .ok_or(DataError::DimensionOverflow { field: "actions" })?;
+        let action = &actions[start..start + action_dim];
+        if action.iter().any(|x| *x != 0.0 && *x != 1.0)
+            || action.iter().filter(|x| **x == 1.0).count() != 1
+        {
+            return Err(DataError::InvalidValue {
+                field: "actions.one_hot",
+                index: start,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_bounded_actions(
+    actions: &[f32],
+    valid: &[bool],
+    action_dim: usize,
+    lower_bounds: &[f32],
+    upper_bounds: &[f32],
+) -> Result<(), DataError> {
+    for (row, is_valid) in valid.iter().copied().enumerate() {
+        if !is_valid {
+            continue;
+        }
+        for dim in 0..action_dim {
+            let index = row
+                .checked_mul(action_dim)
+                .and_then(|x| x.checked_add(dim))
+                .ok_or(DataError::DimensionOverflow { field: "actions" })?;
+            let value = actions[index];
+            if value < lower_bounds[dim] || value > upper_bounds[dim] {
+                return Err(DataError::InvalidValue {
+                    field: "actions.out_of_bounds",
+                    index,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// New transition data is right padded: no valid step follows padding within a sample.
+/// Compatibility `ValidatedBatch` keeps its historical shared-mask semantics and
+/// deliberately skips this rule.
+fn validate_right_padding(valid: &[bool], batch: usize, steps: usize) -> Result<(), DataError> {
+    for sample in 0..batch {
+        let start = sample
+            .checked_mul(steps)
+            .ok_or(DataError::DimensionOverflow { field: "valid" })?;
+        let mut saw_padding = false;
+        for step in 0..steps {
+            let index = start
+                .checked_add(step)
+                .ok_or(DataError::DimensionOverflow { field: "valid" })?;
+            if valid[index] && saw_padding {
+                return Err(DataError::InvalidValue {
+                    field: "valid.interior_hole",
+                    index,
+                });
+            }
+            if !valid[index] {
+                saw_padding = true;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Episode boundaries are all present or all absent, sized to the batch, and every
+/// valid boundary followed by a valid step resets that step.
+fn validate_episode_metadata(
+    metadata: &TransitionMetadata,
+    valid: &[bool],
+    batch: usize,
+    steps: usize,
+    rows: usize,
+) -> Result<(), DataError> {
+    let Some([terminated, truncated, reset]) = episode_boundaries(metadata, rows)? else {
+        return Ok(());
+    };
+    let boundaries = EpisodeBoundaries {
+        valid,
+        terminated,
+        truncated,
+        reset,
+    };
+    for sample in 0..batch {
+        let start = sample
+            .checked_mul(steps)
+            .ok_or(DataError::DimensionOverflow {
+                field: "episode_metadata",
+            })?;
+        for step in 0..steps.saturating_sub(1) {
+            let index = start
+                .checked_add(step)
+                .ok_or(DataError::DimensionOverflow {
+                    field: "episode_metadata",
+                })?;
+            boundaries.check_reset_after(index)?;
+        }
+    }
+    Ok(())
+}
+
+struct EpisodeBoundaries<'a> {
+    valid: &'a [bool],
+    terminated: &'a [bool],
+    truncated: &'a [bool],
+    reset: &'a [bool],
+}
+
+impl EpisodeBoundaries<'_> {
+    /// A valid boundary at `index` followed by a valid step must reset that step.
+    fn check_reset_after(&self, index: usize) -> Result<(), DataError> {
+        let next = index.checked_add(1).ok_or(DataError::DimensionOverflow {
+            field: "episode_metadata",
+        })?;
+        if self.valid[index]
+            && self.valid[next]
+            && (self.terminated[index] || self.truncated[index])
+            && !self.reset[next]
+        {
+            return Err(DataError::InvalidValue {
+                field: "episode_metadata.missing_reset_after_boundary",
+                index: next,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Optional step durations are sized to the batch and finite and positive on valid rows.
+fn validate_dt(dt: Option<&[f32]>, valid: &[bool], rows: usize) -> Result<(), DataError> {
+    let Some(dt) = dt else {
+        return Ok(());
+    };
+    validate::shape("dt", vec![dt.len()], &[rows])?;
+    for (index, is_valid) in valid.iter().copied().enumerate() {
+        if is_valid && (!dt[index].is_finite() || dt[index] <= 0.0) {
+            return Err(DataError::InvalidValue { field: "dt", index });
+        }
+    }
+    Ok(())
 }
 
 fn validate_action_schema_metadata(

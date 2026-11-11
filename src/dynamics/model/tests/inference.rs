@@ -178,7 +178,7 @@ fn cloned_models_repeat_keyed_samples_and_mark_updated_rejects_old_state() {
     };
     let first = model.observe(&carry, observation(), noise).unwrap();
     let second = twin.observe(&carry, observation(), noise).unwrap();
-    assert_eq!(tensor_bits(first.z.clone()), tensor_bits(second.z));
+    assert_eq!(bits(first.z.clone()), bits(second.z));
 
     let old_revision = model.revision();
     model.mark_updated();

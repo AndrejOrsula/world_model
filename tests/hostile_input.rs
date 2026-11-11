@@ -1812,6 +1812,46 @@ fn trainer_pinned_change(original: &Value, text: &str) -> Option<&'static str> {
 
 #[cfg(all(feature = "flex", feature = "training", feature = "checkpoint"))]
 #[test]
+fn trainer_restore_rejects_an_optimizer_record_that_disagrees_with_progress() {
+    let fixture = trainer_fixture(8);
+    let manifest: Value =
+        serde_json::from_str(fixture.trainer.manifest_json()).expect("fixture JSON is valid");
+    let restore = |manifest: &Value, optimizer: Vec<u8>| {
+        fixture.restore(&TrainerCheckpoint::from_parts(
+            reseal_optimizer(manifest, &optimizer),
+            optimizer,
+            SnapshotLimits::default(),
+        ))
+    };
+    let fresh = Fitter::new_with_init(
+        fixture.config.clone(),
+        fixture.recipe.clone(),
+        &fixture.device,
+        Init::Keyed(NoiseKey::new(SEED)),
+    )
+    .expect("fresh fitter builds");
+    let (_, untrained) = fresh.save_trainer(None).expect("fresh trainer saves");
+    let empty_record = untrained.optimizer_bytes().to_vec();
+
+    assert!(matches!(
+        restore(&manifest, empty_record),
+        Some(Err(SnapshotError::MissingOptimizerState { .. }))
+    ));
+
+    let mut no_progress = manifest.clone();
+    no_progress["progress"]["fit_steps"] = 0.into();
+    no_progress["optimizer"]["parameter_paths"] = Value::Array(Vec::new());
+    assert!(matches!(
+        restore(&no_progress, fixture.trainer.optimizer_bytes().to_vec()),
+        Some(Err(SnapshotError::OptimizerProgressMismatch {
+            fit_steps: 0,
+            ..
+        }))
+    ));
+}
+
+#[cfg(all(feature = "flex", feature = "training", feature = "checkpoint"))]
+#[test]
 fn trainer_manifest_mutations_yield_a_value_or_typed_error() {
     let fixture = trainer_fixture(8);
     let manifest = fixture.trainer.manifest_json();

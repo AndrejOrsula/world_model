@@ -97,3 +97,30 @@ fn rejects_nonfinite_inputs_and_overflow_without_mutation() {
         Err(SquaredErrorError::Overflow)
     );
 }
+
+#[test]
+fn squared_error_errors_explain_themselves() {
+    for (error, message) in [
+        (
+            SquaredErrorError::NonFiniteInput,
+            "prediction and target must be finite",
+        ),
+        (
+            SquaredErrorError::Overflow,
+            "squared-error accumulation overflowed",
+        ),
+        (
+            SquaredErrorError::Empty,
+            "cannot compute a mean from zero pairs",
+        ),
+        (
+            SquaredErrorError::LengthMismatch {
+                predicted: 2,
+                target: 3,
+            },
+            "prediction length 2 differs from target length 3",
+        ),
+    ] {
+        assert_eq!(error.to_string(), message);
+    }
+}

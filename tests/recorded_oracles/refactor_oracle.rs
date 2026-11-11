@@ -19,6 +19,8 @@ use world_model::data::{
 use world_model::dynamics::{ConfigInput, Init, Model, Noise, NoiseKey, ResolvedConfig, StreamId};
 use world_model::unstable::{Dynamics, DynamicsConfig};
 
+use crate::golden::bits;
+
 fn fnv(hash: &mut u64, words: impl IntoIterator<Item = u32>) {
     for word in words {
         for byte in word.to_le_bytes() {
@@ -26,16 +28,6 @@ fn fnv(hash: &mut u64, words: impl IntoIterator<Item = u32>) {
             *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
     }
-}
-
-fn bits<const D: usize>(tensor: Tensor<D>) -> Vec<u32> {
-    tensor
-        .into_data()
-        .try_to_vec::<f32>()
-        .unwrap()
-        .into_iter()
-        .map(f32::to_bits)
-        .collect()
 }
 
 fn digest<const D: usize>(tensor: Tensor<D>) -> u64 {

@@ -111,8 +111,63 @@ pub fn run_sequence(
     )
 }
 
+/// [`run_sequence`] for backends without synchronous readback, such as browser WebGPU: the same
+/// body, device operations and draw order, with its host reads (the episode-window check, the
+/// categorical head's reward targets and the two mask-sum normalisers) awaited. On a backend with
+/// synchronous readback it returns [`run_sequence`]'s losses bit for bit.
+///
+/// # Errors
+///
+/// As [`run_sequence`].
+pub async fn run_sequence_async(
+    model: &Dynamics,
+    config: &DynamicsConfig,
+    inputs: SequenceInputs<'_>,
+    overshoot_warmup: usize,
+    uniform: impl FnMut() -> f32,
+    device: &Device,
+) -> Result<SeqLosses, ModelError> {
+    run_sequence_body::<AsyncRead>(
+        model,
+        config,
+        inputs,
+        None,
+        overshoot_warmup,
+        uniform,
+        device,
+    )
+    .await
+}
+
 /// [`run_sequence`], optionally over precomputed `[batch, steps, feature]` encoder `features`.
+/// [`SyncRead`]'s futures are ready when created, so the body completes on its first poll; the
+/// `None` arm keeps that invariant a typed [`ModelError::TensorReadback`] rather than a panic.
 fn run_sequence_inner(
+    model: &Dynamics,
+    config: &DynamicsConfig,
+    inputs: SequenceInputs<'_>,
+    features: Option<&Tensor<3>>,
+    overshoot_warmup: usize,
+    uniform: impl FnMut() -> f32,
+    device: &Device,
+) -> Result<SeqLosses, ModelError> {
+    poll_ready(run_sequence_body::<SyncRead>(
+        model,
+        config,
+        inputs,
+        features,
+        overshoot_warmup,
+        uniform,
+        device,
+    ))
+    .unwrap_or(Err(ModelError::TensorReadback(
+        "synchronous sequence readback",
+    )))
+}
+
+/// The one sequence body behind [`run_sequence`] and [`run_sequence_async`]; `R` decides how its
+/// host reads complete.
+async fn run_sequence_body<R: Readback>(
     model: &Dynamics,
     config: &DynamicsConfig,
     inputs: SequenceInputs<'_>,
@@ -135,16 +190,9 @@ fn run_sequence_inner(
         Some((rewards, continues, mask)),
         features,
     )?;
-    validate_single_episode_window(continues, mask)?;
+    validate_single_episode_window::<R>(continues, mask).await?;
     let latent = core::latent_width(config)?;
-    let reward_codec = config
-        .reward_twohot()
-        .map_err(|_| ModelError::InvalidInput("reward two-hot grid is not representable"))?;
-    // The categorical head's targets, read back and encoded once before the first draw.
-    let reward_two_hot = reward_codec
-        .as_ref()
-        .map(|codec| two_hot_targets(rewards, codec, device))
-        .transpose()?;
+    let reward_two_hot = reward_targets::<R>(config, rewards, device).await?;
 
     // --- pass 1: teacher-forced (posterior), with the reward and continuation heads ---
     // Without precomputed features each step encodes inside the loop, as in Oniro's sequence loss,
@@ -177,7 +225,7 @@ fn run_sequence_inner(
         },
     )?;
 
-    let valid = mask_sum(mask.clone())?;
+    let valid = mask_sum::<R>(mask.clone()).await?;
     let recon = recon.mul_scalar(1.0 / valid);
     let reward = reward.mul_scalar(1.0 / valid);
     let kl = kl.mul_scalar(1.0 / valid);
@@ -194,7 +242,8 @@ fn run_sequence_inner(
         },
         overshoot_warmup,
         device,
-    )?;
+    );
+    let open_loop = open_loop.mul_scalar(1.0 / predicted_valid::<R>(mask, overshoot_warmup).await?);
 
     Ok(SeqLosses {
         recon,
@@ -203,6 +252,35 @@ fn run_sequence_inner(
         open_loop,
         continue_loss,
     })
+}
+
+/// The categorical head's targets, read back and encoded once before the first draw; `None` for
+/// the scalar head.
+async fn reward_targets<R: Readback>(
+    config: &DynamicsConfig,
+    rewards: &Tensor<3>,
+    device: &Device,
+) -> Result<Option<Tensor<3>>, ModelError> {
+    let codec = config
+        .reward_twohot()
+        .map_err(|_| ModelError::InvalidInput("reward two-hot grid is not representable"))?;
+    match codec {
+        Some(codec) => Ok(Some(two_hot_targets::<R>(rewards, &codec, device).await?)),
+        None => Ok(None),
+    }
+}
+
+/// The overshoot normaliser: the number of valid PREDICTED steps after `overshoot_warmup`.
+async fn predicted_valid<R: Readback>(
+    mask: &Tensor<2>,
+    overshoot_warmup: usize,
+) -> Result<f32, ModelError> {
+    let [batch, seq_len] = mask.dims();
+    if overshoot_warmup < seq_len {
+        mask_sum::<R>(mask.clone().slice([0..batch, overshoot_warmup..seq_len])).await
+    } else {
+        Ok(1.0)
+    }
 }
 
 /// Step `t`'s per-lane reward loss: MSE for the scalar head, or cross-entropy against the
@@ -222,15 +300,15 @@ fn reward_lane_loss(
     }
 }
 
-/// Pass 2: free-running overshoot (prior rollout) of [`run_sequence`], normalised by the valid
-/// predicted steps after `overshoot_warmup`.
+/// Pass 2: free-running overshoot (prior rollout) of [`run_sequence`]: the masked open-loop
+/// reconstruction sum after `overshoot_warmup`, before normalisation.
 fn overshoot_loss(
     model: &Dynamics,
     config: &DynamicsConfig,
     inputs: StepInputs<'_>,
     overshoot_warmup: usize,
     device: &Device,
-) -> Result<Tensor<1>, ModelError> {
+) -> Tensor<1> {
     let StepInputs {
         observations,
         actions,
@@ -280,34 +358,19 @@ fn overshoot_loss(
         }
     }
 
-    // normalise the overshoot by the number of valid PREDICTED steps.
-    let predicted_valid = if overshoot_warmup < seq_len {
-        mask_sum(mask.clone().slice([0..batch, overshoot_warmup..seq_len]))?
-    } else {
-        1.0
-    };
-    let open_loop = open_loop.mul_scalar(1.0 / predicted_valid);
-    Ok(open_loop)
+    open_loop
 }
 
 /// Reject a window that computes a loss after a terminal transition. The legacy mask weights
 /// losses but does not stop the recurrent update, so those later states would include a terminal
 /// episode's state.
-fn validate_single_episode_window(
+async fn validate_single_episode_window<R: Readback>(
     continues: &Tensor<3>,
     mask: &Tensor<2>,
 ) -> Result<(), ModelError> {
     let [batch, steps, _] = continues.dims();
-    let continues = continues
-        .clone()
-        .into_data()
-        .try_to_vec::<f32>()
-        .map_err(|_| ModelError::TensorReadback("continuation targets"))?;
-    let mask = mask
-        .clone()
-        .into_data()
-        .try_to_vec::<f32>()
-        .map_err(|_| ModelError::TensorReadback("sequence mask"))?;
+    let continues = R::read(continues.clone(), "continuation targets").await?;
+    let mask = R::read(mask.clone(), "sequence mask").await?;
 
     for row in 0..batch {
         let offset = row * steps;
@@ -442,18 +505,14 @@ pub fn model_horizon_error(
 /// the loss slices per step. Rows are encoded step by step, batch rows within a step, so
 /// the first invalid target reported is the earliest step's. Only taken with the categorical head
 /// (`reward_bins >= 2`).
-fn two_hot_targets(
+async fn two_hot_targets<R: Readback>(
     rewards: &Tensor<3>,
     codec: &Twohot,
     device: &Device,
 ) -> Result<Tensor<3>, ModelError> {
     let [batch, steps, _] = rewards.dims();
     let bins = codec.bins();
-    let targets = rewards
-        .clone()
-        .into_data()
-        .try_to_vec::<f32>()
-        .map_err(|_| ModelError::TensorReadback("reward target"))?;
+    let targets = R::read(rewards.clone(), "reward target").await?;
     let len = targets.len().checked_mul(bins).ok_or(ModelError::Limit {
         what: "legacy two-hot reward targets",
     })?;
@@ -487,8 +546,65 @@ fn two_hot_cross_entropy(prediction: Tensor<2>, two_hot: Tensor<2>) -> Tensor<1>
         .reshape([batch])
 }
 
-fn mask_sum(mask: Tensor<2>) -> Result<f32, ModelError> {
-    Ok(scalar(mask.sum(), "sequence mask sum")?.max(1.0))
+async fn mask_sum<R: Readback>(mask: Tensor<2>) -> Result<f32, ModelError> {
+    let what = "sequence mask sum";
+    let sum = R::read(mask.sum(), what).await?;
+    Ok(sum
+        .first()
+        .copied()
+        .ok_or(ModelError::TensorReadback(what))?
+        .max(1.0))
+}
+
+/// How the sequence body completes a host read: blocking ([`SyncRead`]) or awaited
+/// ([`AsyncRead`]). Either way the bytes are the same.
+trait Readback {
+    fn read<const D: usize>(
+        tensor: Tensor<D>,
+        what: &'static str,
+    ) -> impl Future<Output = Result<Vec<f32>, ModelError>>;
+}
+
+/// Synchronous readback; its future is ready when created.
+enum SyncRead {}
+
+impl Readback for SyncRead {
+    fn read<const D: usize>(
+        tensor: Tensor<D>,
+        what: &'static str,
+    ) -> impl Future<Output = Result<Vec<f32>, ModelError>> {
+        std::future::ready(host_values(tensor.try_into_data(), what))
+    }
+}
+
+/// Awaited readback, for backends that cannot read synchronously.
+enum AsyncRead {}
+
+impl Readback for AsyncRead {
+    async fn read<const D: usize>(
+        tensor: Tensor<D>,
+        what: &'static str,
+    ) -> Result<Vec<f32>, ModelError> {
+        host_values(tensor.into_data_async().await, what)
+    }
+}
+
+fn host_values(
+    data: Result<TensorData, burn::backend::ExecutionError>,
+    what: &'static str,
+) -> Result<Vec<f32>, ModelError> {
+    data.ok()
+        .and_then(|data| data.try_to_vec::<f32>().ok())
+        .ok_or(ModelError::TensorReadback(what))
+}
+
+/// Poll `future` once: `Some` when it completed, `None` when it would wait.
+fn poll_ready<F: Future>(future: F) -> Option<F::Output> {
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    match std::pin::pin!(future).poll(&mut context) {
+        std::task::Poll::Ready(output) => Some(output),
+        std::task::Poll::Pending => None,
+    }
 }
 
 /// Read a one-element tensor back to the host.
@@ -514,6 +630,7 @@ fn mse<const D: usize>(prediction: Tensor<D>, target: Tensor<D>) -> Tensor<1> {
 #[cfg(all(test, feature = "flex"))]
 mod legacy_sampling_oracle {
     use super::*;
+    use crate::internal::golden::bits;
     use burn::module::Module;
     use rand::rngs::StdRng;
     use rand::{RngExt, SeedableRng};
@@ -524,16 +641,6 @@ mod legacy_sampling_oracle {
             *hash ^= u64::from(byte);
             *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
-    }
-
-    pub(super) fn bits<const D: usize>(tensor: Tensor<D>) -> Vec<u32> {
-        tensor
-            .into_data()
-            .try_to_vec::<f32>()
-            .expect("oracle test tensors contain f32 data")
-            .into_iter()
-            .map(f32::to_bits)
-            .collect()
     }
 
     /// Recording uniform source over a seeded `StdRng`, so the oracle sees every draw.
@@ -714,23 +821,57 @@ mod legacy_sampling_oracle {
         .expect("oracle model configuration is valid")
     }
 
-    fn run(case: &Case, model: &Dynamics, inputs: &Inputs, recorder: &mut Recorder) -> SeqLosses {
-        run_sequence_inner(
-            model,
-            &case.config,
-            SequenceInputs {
-                observations: &inputs.observations,
-                actions: &inputs.actions,
-                rewards: &inputs.rewards,
-                continues: &inputs.continues,
-                mask: &inputs.mask,
-            },
-            inputs.features.as_ref(),
-            case.warmup,
-            || recorder.uniform(),
-            &model.devices()[0],
-        )
-        .expect("oracle sequence inputs match the model configuration")
+    /// The two drivers of the one sequence body: blocking reads, and awaited reads.
+    pub(super) const PATHS: [&str; 2] = ["sync", "async"];
+
+    fn run(
+        path: &str,
+        case: &Case,
+        model: &Dynamics,
+        inputs: &Inputs,
+        recorder: &mut Recorder,
+    ) -> SeqLosses {
+        let inputs_ref = SequenceInputs {
+            observations: &inputs.observations,
+            actions: &inputs.actions,
+            rewards: &inputs.rewards,
+            continues: &inputs.continues,
+            mask: &inputs.mask,
+        };
+        let device = &model.devices()[0];
+        let features = inputs.features.as_ref();
+        let flex_polls_once = "Flex completes its asynchronous reads on the first poll";
+        let losses = match (path, features) {
+            ("async", None) => poll_ready(run_sequence_async(
+                model,
+                &case.config,
+                inputs_ref,
+                case.warmup,
+                || recorder.uniform(),
+                device,
+            ))
+            .expect(flex_polls_once),
+            ("async", Some(_)) => poll_ready(run_sequence_body::<AsyncRead>(
+                model,
+                &case.config,
+                inputs_ref,
+                features,
+                case.warmup,
+                || recorder.uniform(),
+                device,
+            ))
+            .expect(flex_polls_once),
+            _ => run_sequence_inner(
+                model,
+                &case.config,
+                inputs_ref,
+                features,
+                case.warmup,
+                || recorder.uniform(),
+                device,
+            ),
+        };
+        losses.expect("oracle sequence inputs match the model configuration")
     }
 
     pub(super) fn loss_line(losses: &SeqLosses) -> String {
@@ -750,42 +891,50 @@ mod legacy_sampling_oracle {
     }
 
     #[test]
+    fn a_read_that_stays_pending_is_reported_not_awaited() {
+        assert!(poll_ready(std::future::pending::<()>()).is_none());
+        assert_eq!(poll_ready(std::future::ready(7)), Some(7));
+    }
+
+    #[test]
     #[cfg_attr(
         all(target_arch = "aarch64", any(feature = "simd", feature = "rayon")),
         ignore = "recorded goldens pin scalar Flex kernels; aarch64 SIMD rounds differently"
     )]
     fn legacy_sequence_losses_and_draws_match_the_recorded_oracle() {
         let device = Device::flex();
-        let mut report = String::new();
-        for case in cases() {
-            let model = model(&case, &device);
-            let inputs = inputs(&case, &device, false);
-            let mut recorder = Recorder::new(case.seed);
-            let losses = run(&case, &model, &inputs, &mut recorder);
-            assert_eq!(
-                recorder.draws.len(),
-                case.steps * case.batch * case.config.groups,
-                "{}: one draw per batch row and group at every teacher-forced step",
-                case.name
+        for path in PATHS {
+            let mut report = String::new();
+            for case in cases() {
+                let model = model(&case, &device);
+                let inputs = inputs(&case, &device, false);
+                let mut recorder = Recorder::new(case.seed);
+                let losses = run(path, &case, &model, &inputs, &mut recorder);
+                assert_eq!(
+                    recorder.draws.len(),
+                    case.steps * case.batch * case.config.groups,
+                    "{}: one draw per batch row and group at every teacher-forced step",
+                    case.name
+                );
+                writeln!(
+                    report,
+                    "{} {}{}",
+                    case.name,
+                    recorder.summary(),
+                    loss_line(&losses)
+                )
+                .unwrap();
+            }
+            println!("{report}");
+            crate::internal::golden::assert_report(
+                &format!("legacy sequence losses and draws ({path})"),
+                &report,
+                &[
+                    ("x86_64-fma", EXPECTED_SEQUENCE),
+                    ("aarch64-neon", EXPECTED_SEQUENCE_AARCH64_NEON),
+                ],
             );
-            writeln!(
-                report,
-                "{} {}{}",
-                case.name,
-                recorder.summary(),
-                loss_line(&losses)
-            )
-            .unwrap();
         }
-        println!("{report}");
-        crate::internal::golden::assert_report(
-            "legacy sequence losses and draws",
-            &report,
-            &[
-                ("x86_64-fma", EXPECTED_SEQUENCE),
-                ("aarch64-neon", EXPECTED_SEQUENCE_AARCH64_NEON),
-            ],
-        );
     }
 
     #[cfg(feature = "training")]
@@ -815,47 +964,52 @@ mod legacy_sampling_oracle {
         }
 
         let device = Device::flex().autodiff();
-        let mut report = String::new();
-        for case in cases() {
-            let model = model(&case, &device);
-            let inputs = inputs(&case, &device, true);
-            let mut recorder = Recorder::new(case.seed);
-            let losses = run(&case, &model, &inputs, &mut recorder);
-            let line = loss_line(&losses);
-            let total =
-                losses.recon + losses.reward + losses.kl + losses.open_loop + losses.continue_loss;
-            let grads = total.backward();
-            let mut digest = Digest {
-                grads: &grads,
-                hash: 0xcbf2_9ce4_8422_2325,
-                params: 0,
-            };
-            model.visit(&mut digest);
-            for input in std::iter::once(&inputs.observations).chain(inputs.features.as_ref()) {
-                let grad = input.grad(&grads).expect("input gradient");
-                for word in bits(grad) {
-                    fnv(&mut digest.hash, word);
+        for path in PATHS {
+            let mut report = String::new();
+            for case in cases() {
+                let model = model(&case, &device);
+                let inputs = inputs(&case, &device, true);
+                let mut recorder = Recorder::new(case.seed);
+                let losses = run(path, &case, &model, &inputs, &mut recorder);
+                let line = loss_line(&losses);
+                let total = losses.recon
+                    + losses.reward
+                    + losses.kl
+                    + losses.open_loop
+                    + losses.continue_loss;
+                let grads = total.backward();
+                let mut digest = Digest {
+                    grads: &grads,
+                    hash: 0xcbf2_9ce4_8422_2325,
+                    params: 0,
+                };
+                model.visit(&mut digest);
+                for input in std::iter::once(&inputs.observations).chain(inputs.features.as_ref()) {
+                    let grad = input.grad(&grads).expect("input gradient");
+                    for word in bits(grad) {
+                        fnv(&mut digest.hash, word);
+                    }
                 }
+                writeln!(
+                    report,
+                    "{} {}{line} params={} grads={:016x}",
+                    case.name,
+                    recorder.summary(),
+                    digest.params,
+                    digest.hash
+                )
+                .unwrap();
             }
-            writeln!(
-                report,
-                "{} {}{line} params={} grads={:016x}",
-                case.name,
-                recorder.summary(),
-                digest.params,
-                digest.hash
-            )
-            .unwrap();
+            println!("{report}");
+            crate::internal::golden::assert_report(
+                &format!("legacy sequence gradients ({path})"),
+                &report,
+                &[
+                    ("x86_64-fma", EXPECTED_GRADIENTS),
+                    ("aarch64-neon", EXPECTED_GRADIENTS_AARCH64_NEON),
+                ],
+            );
         }
-        println!("{report}");
-        crate::internal::golden::assert_report(
-            "legacy sequence gradients",
-            &report,
-            &[
-                ("x86_64-fma", EXPECTED_GRADIENTS),
-                ("aarch64-neon", EXPECTED_GRADIENTS_AARCH64_NEON),
-            ],
-        );
     }
 
     /// The categorical head encodes every reward target, masked rows included, before the first
@@ -1000,7 +1154,9 @@ mod legacy_sampling_oracle {
         let values = ramp(batch * steps, 1.3);
         let rewards =
             Tensor::<3>::from_data(TensorData::new(values.clone(), [batch, steps, 1]), &device);
-        let encoded = two_hot_targets(&rewards, &codec, &device).unwrap();
+        let encoded = poll_ready(two_hot_targets::<SyncRead>(&rewards, &codec, &device))
+            .expect("synchronous reads complete on the first poll")
+            .unwrap();
         assert_eq!(encoded.dims(), [batch, steps, 5]);
         for t in 0..steps {
             let slice = bits(core::slice_step(&encoded, t, 5));

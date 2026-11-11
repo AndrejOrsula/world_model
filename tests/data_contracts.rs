@@ -314,6 +314,79 @@ fn requires_action_schema_and_valid_one_hot_encoding() {
 }
 
 #[test]
+fn host_ingress_accepts_one_hot_and_names_exact_boundary_errors() {
+    let one_hot = |valid: Vec<bool>, schema: Option<ActionSchema>| {
+        TransitionDataInput::new(
+            BatchShape::new(1, 1, 2, 2),
+            vec![0.0; 2],
+            vec![1.0, 0.0],
+            valid,
+            schema,
+            None,
+            None,
+            None,
+            None,
+            TransitionMetadata::default(),
+        )
+    };
+    let accepted = ValidatedTransitionBatch::try_from(one_hot(
+        vec![true],
+        Some(ActionSchema::DiscreteOneHot { cardinality: 2 }),
+    ))
+    .unwrap();
+    assert_eq!(accepted.actions(), &[1.0, 0.0]);
+    assert!(matches!(
+        ValidatedTransitionBatch::try_from(one_hot(vec![true], None)),
+        Err(DataError::InvalidValue {
+            field: "missing action_schema",
+            index: 0
+        })
+    ));
+
+    assert!(matches!(
+        ValidatedTransitionBatch::try_from(input(
+            vec![false, true, false],
+            None,
+            None,
+            TransitionMetadata::default()
+        )),
+        Err(DataError::InvalidValue {
+            field: "valid.interior_hole",
+            index: 1
+        })
+    ));
+
+    let zero_dt = TransitionMetadata::new(None, None, None, Some(vec![0.1, 0.0, f32::NAN]));
+    assert!(matches!(
+        ValidatedTransitionBatch::try_from(input(vec![true, true, false], None, None, zero_dt)),
+        Err(DataError::InvalidValue {
+            field: "dt",
+            index: 1
+        })
+    ));
+
+    let no_convention = TransitionDataInput::new(
+        BatchShape::new(1, 3, 2, 1),
+        vec![0.0; 6],
+        vec![0.0; 3],
+        vec![true, true, false],
+        Some(schema()),
+        None,
+        None,
+        Some(PackedTargetBlock::new(vec![0], 1, vec![1.0])),
+        None,
+        TransitionMetadata::default(),
+    );
+    assert!(matches!(
+        ValidatedTransitionBatch::try_from(no_convention),
+        Err(DataError::InvalidValue {
+            field: "continuations.missing_convention",
+            index: 0
+        })
+    ));
+}
+
+#[test]
 fn rejects_malformed_continuous_schema_before_indexing_action_bounds() {
     let malformed = TransitionDataInput::new(
         BatchShape::new(1, 1, 2, 1),
@@ -362,6 +435,37 @@ fn device_ingress_is_async_and_uses_the_same_host_validation() {
     let validated = block_on(ValidatedTransitionBatch::try_from_device(input)).unwrap();
     assert_eq!(validated.shape(), BatchShape::new(1, 2, 2, 1));
     assert_eq!(validated.valid(), &[true, true]);
+}
+
+#[cfg(feature = "flex")]
+#[test]
+fn device_ingress_requires_a_convention_for_continuation_targets() {
+    use burn::tensor::{Device, Tensor, TensorData};
+    use world_model::data::{DevicePackedTargetBlock, DeviceTransitionDataInput};
+
+    let device = Device::flex();
+    let input = DeviceTransitionDataInput::new(
+        Tensor::from_data(TensorData::new(vec![0.0; 4], [1, 2, 2]), &device),
+        Tensor::from_data(TensorData::new(vec![0.25, -0.5], [1, 2, 1]), &device),
+        Tensor::from_data(TensorData::new(vec![1.0, 1.0], [1, 2]), &device),
+        Some(schema()),
+        None,
+        None,
+        Some(DevicePackedTargetBlock::new(
+            vec![0],
+            1,
+            Tensor::from_data(TensorData::new(vec![1.0], [1, 1]), &device),
+        )),
+        None,
+        TransitionMetadata::default(),
+    );
+    assert!(matches!(
+        block_on(ValidatedTransitionBatch::try_from_device(input)),
+        Err(DataError::InvalidValue {
+            field: "continuations.missing_convention",
+            index: 0
+        })
+    ));
 }
 
 #[cfg(feature = "flex")]

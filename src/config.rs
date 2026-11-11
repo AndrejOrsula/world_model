@@ -220,14 +220,7 @@ impl<'a, L> LayeredResolution<'a, L> {
         default: T,
         select: impl Fn(&L) -> &Field<T>,
     ) -> Result<T, ConfigError> {
-        let resolved = self.resolve(
-            field,
-            Some(default.clone()),
-            Outcome::To(Some(default.clone())),
-            Outcome::Reject,
-            select,
-        )?;
-        Ok(resolved.unwrap_or(default))
+        self.defaulted(field, default, Outcome::Reject, select)
     }
 
     /// Resolve an optional field that starts at, resets to, and clears to `default`.
@@ -237,13 +230,20 @@ impl<'a, L> LayeredResolution<'a, L> {
         default: T,
         select: impl Fn(&L) -> &Field<T>,
     ) -> Result<T, ConfigError> {
-        let resolved = self.resolve(
-            field,
-            Some(default.clone()),
-            Outcome::To(Some(default.clone())),
-            Outcome::To(Some(default.clone())),
-            select,
-        )?;
+        let clear = Outcome::To(Some(default.clone()));
+        self.defaulted(field, default, clear, select)
+    }
+
+    /// A field that starts at and resets to `default`; `clear` is what `Clear` does.
+    fn defaulted<T: Clone>(
+        &mut self,
+        field: &'static str,
+        default: T,
+        clear: Outcome<T>,
+        select: impl Fn(&L) -> &Field<T>,
+    ) -> Result<T, ConfigError> {
+        let reset = Outcome::To(Some(default.clone()));
+        let resolved = self.resolve(field, Some(default.clone()), reset, clear, select)?;
         Ok(resolved.unwrap_or(default))
     }
 

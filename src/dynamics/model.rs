@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use burn::module::Module;
 use burn::tensor::{Device, Tensor, TensorData};
 
-use super::carry::{Carry, Posterior, WeightRevision};
+use super::carry::{Binding, Carry, Posterior, WeightRevision};
 use super::forecast;
 use crate::data::{ValidatedBatch, ValidatedTransitionBatch};
 use crate::dynamics::config::ResolvedConfig;

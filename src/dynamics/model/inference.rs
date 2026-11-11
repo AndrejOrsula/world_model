@@ -47,11 +47,7 @@ impl Model {
                 [batch, self.shape.hidden],
                 (&device, burn::tensor::DType::F32),
             ),
-            self.revision,
-            self.shape.config_identity.clone(),
-            self.shape.config_digest,
-            device.clone(),
-            device.is_autodiff(),
+            self.binding(&device),
             0,
         ))
     }
@@ -74,10 +70,7 @@ impl Model {
         observations: Tensor<2>,
         noise: Noise,
     ) -> Result<Posterior, ModelError> {
-        self.check_carry(carry)?;
-        let batch = carry.h.dims()[0];
-        self.check_input("observations", &observations, &[batch, self.shape.obs])?;
-        let features = self.encode(observations)?;
+        let features = self.encode_for(carry, observations)?;
         self.observe_features(carry, features, noise)
     }
 
@@ -88,11 +81,16 @@ impl Model {
         carry: &Carry,
         observations: Tensor<2>,
     ) -> Result<Posterior, ModelError> {
+        let features = self.encode_for(carry, observations)?;
+        self.observe_features_mean_field(carry, features)
+    }
+
+    /// Checks `carry`, then encodes observations sized to its batch.
+    fn encode_for(&self, carry: &Carry, observations: Tensor<2>) -> Result<Tensor<2>, ModelError> {
         self.check_carry(carry)?;
         let batch = carry.h.dims()[0];
         self.check_input("observations", &observations, &[batch, self.shape.obs])?;
-        let features = self.encode(observations)?;
-        self.observe_features_mean_field(carry, features)
+        self.encode(observations)
     }
 
     /// Encode observations with the built-in encoder: `[B, obs_dim] -> [B, feature_dim]`.
@@ -149,11 +147,7 @@ impl Model {
         Ok(Posterior::new(
             carry.h.clone(),
             z,
-            self.revision,
-            self.shape.config_identity.clone(),
-            self.shape.config_digest,
-            device.clone(),
-            device.is_autodiff(),
+            self.binding(&device),
             carry.step,
         ))
     }
@@ -182,11 +176,7 @@ impl Model {
         Ok(Posterior::new(
             carry.h.clone(),
             z,
-            self.revision,
-            self.shape.config_identity.clone(),
-            self.shape.config_digest,
-            device.clone(),
-            device.is_autodiff(),
+            self.binding(&device),
             carry.step,
         ))
     }
@@ -217,15 +207,7 @@ impl Model {
             crate::dynamics::core::append_action(posterior.z.clone(), actions),
             posterior.h.clone(),
         );
-        Ok(Carry::new(
-            h,
-            self.revision,
-            self.shape.config_identity.clone(),
-            self.shape.config_digest,
-            device.clone(),
-            device.is_autodiff(),
-            step,
-        ))
+        Ok(Carry::new(h, self.binding(&device), step))
     }
     /// Decode a posterior to `[B, obs_dim]` without advancing its state.
     ///

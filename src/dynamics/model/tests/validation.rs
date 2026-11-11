@@ -216,6 +216,24 @@ fn every_public_action_and_observation_family_checks_context() {
 }
 
 #[test]
+fn a_stale_carry_is_reported_before_the_observation_shape() {
+    let device = Device::flex();
+    let config = ConfigInput::resolve_layers(&[]).unwrap();
+    let first = keyed_model(&config, &device, 0x61);
+    let second = keyed_model(&config, &device, 0x62);
+    let carry = first.initial_carry(NonZeroUsize::new(1).unwrap()).unwrap();
+    let misshaped = Tensor::from_data(TensorData::new(vec![0.0; 3], [1, 3]), &device);
+    assert!(matches!(
+        second.observe(&carry, misshaped.clone(), Noise::Compat),
+        Err(ModelError::StaleCarry)
+    ));
+    assert!(matches!(
+        second.observe_mean_field(&carry, misshaped),
+        Err(ModelError::StaleCarry)
+    ));
+}
+
+#[test]
 fn same_revision_with_different_semantic_config_is_rejected() {
     let device = Device::flex();
     let first_config = ConfigInput::resolve_layers(&[]).unwrap();
@@ -274,7 +292,7 @@ fn posterior_checks_autodiff_context_separately_from_device_equality() {
     let mut posterior = model
         .observe(&carry, observation, keyed_noise(0xad))
         .unwrap();
-    posterior.autodiff = false;
+    posterior.binding.autodiff = false;
     let actions = Tensor::from_data(TensorData::new(vec![1.0, 0.0], [1, 1, 2]), &device);
     assert!(matches!(
         model.forecast_mean_field(&posterior, actions),

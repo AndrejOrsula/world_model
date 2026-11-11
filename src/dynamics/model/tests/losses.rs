@@ -231,8 +231,8 @@ fn legacy_batch_oracle(device: &Device) -> String {
         ] {
             report.push_str(&format!(
                 "T={steps} {name} recon={:08x} kl={:08x}",
-                tensor_bits(losses.reconstruction.clone())[0],
-                tensor_bits(losses.kl.clone())[0]
+                bits(losses.reconstruction.clone())[0],
+                bits(losses.kl.clone())[0]
             ));
             #[cfg(feature = "training")]
             if device.is_autodiff() {
@@ -244,7 +244,7 @@ fn legacy_batch_oracle(device: &Device) -> String {
                 impl ModuleVisitor for Digest<'_> {
                     fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
                         match param.val().grad(self.grads) {
-                            Some(grad) => fnv(&mut self.hash, tensor_bits(grad)),
+                            Some(grad) => fnv(&mut self.hash, bits(grad)),
                             None => fnv(&mut self.hash, vec![u32::MAX]),
                         }
                     }
@@ -258,7 +258,7 @@ fn legacy_batch_oracle(device: &Device) -> String {
                 if name == "losses_with_features" {
                     fnv(
                         &mut digest.hash,
-                        tensor_bits(
+                        bits(
                             features
                                 .grad(&grads)
                                 .expect("features require gradients on autodiff device"),
@@ -378,16 +378,13 @@ fn public_losses_match_compat_sequence_with_resolved_objective_bits() {
         &device,
     )
     .unwrap();
-    assert_eq!(
-        tensor_bits(actual.reconstruction.clone()),
-        tensor_bits(expected.recon)
-    );
-    assert_eq!(tensor_bits(actual.kl.clone()), tensor_bits(expected.kl));
+    assert_eq!(bits(actual.reconstruction.clone()), bits(expected.recon));
+    assert_eq!(bits(actual.kl.clone()), bits(expected.kl));
 
     let identity = model.shape.config_digest;
     let changed_objective = Objective::new(100.0, 0.8, 1.7).unwrap();
     let changed = model.losses(&batch, &changed_objective, noise).unwrap();
-    assert_ne!(tensor_bits(actual.kl), tensor_bits(changed.kl));
+    assert_ne!(bits(actual.kl), bits(changed.kl));
     assert_eq!(model.shape.config_digest, identity);
     assert_eq!(config.legacy(&changed_objective).kl_scale, 1.7);
 }
@@ -505,8 +502,8 @@ fn keyed_losses_use_the_23_bit_transform_instead_of_rand_conversion() {
     .unwrap();
 
     assert!(
-        tensor_bits(actual.reconstruction) != tensor_bits(rand_converted.recon)
-            || tensor_bits(actual.kl) != tensor_bits(rand_converted.kl),
+        bits(actual.reconstruction) != bits(rand_converted.recon)
+            || bits(actual.kl) != bits(rand_converted.kl),
         "keyed losses must differ from Rand's conversion of the same keyed words"
     );
 }
@@ -683,10 +680,7 @@ fn legacy_masked_middle_step_still_feeds_the_recurrence() {
         let losses = model
             .losses_with_features(&batch, features, &Objective::default(), noise)
             .unwrap();
-        (
-            tensor_bits(losses.reconstruction)[0],
-            tensor_bits(losses.kl)[0],
-        )
+        (bits(losses.reconstruction)[0], bits(losses.kl)[0])
     };
     // Opposite moves of the masked middle step's features select different latents there,
     // which reach the last step only through the recurrence and change its terms.
