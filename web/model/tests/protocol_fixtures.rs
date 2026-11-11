@@ -38,7 +38,7 @@ fn response_metric_is_valid(value: &Value) -> bool {
 #[test]
 fn shared_protocol_fixture_matches_rust_contract() {
     let fixture: Value =
-        serde_json::from_str(include_str!("../../tests/fixtures/protocol-v1.json"))
+        serde_json::from_str(include_str!("../../tests/fixtures/protocol-v2.json"))
             .expect("shared protocol fixture is valid JSON");
     let request: ForecastRequest =
         serde_json::from_value(fixture["request"].clone()).expect("fixture request deserializes");
@@ -85,7 +85,7 @@ fn shared_protocol_fixture_matches_rust_contract() {
         assert!(response_metric_is_valid(&branch["rmse"]));
         assert!(response_metric_is_valid(&branch["persistenceRmse"]));
     }
-    for id in ["coast", "thrust", "brake"] {
+    for id in ["coast", "command", "brake"] {
         assert!(ids.contains(id), "required branch {id} is present");
     }
 }

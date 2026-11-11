@@ -1,4 +1,9 @@
-//! Reproducible, newly generated trajectories for synthetic glider training.
+//! Reproducible, newly generated gantry trajectories for the starter and in-browser training.
+//!
+//! Each batch row is one axis of the XY gantry over one episode. Rows alternate between the x
+//! and y axes; each draws a payload and a start state, then follows a pick-and-place servo
+//! policy (proportional-derivative moves between random waypoints plus exploration) or, in
+//! every sixth row, a jog that drives into an end-stop.
 
 use burn::tensor::Device;
 use rand::rngs::StdRng;
@@ -9,30 +14,68 @@ use world_model::data::{
 };
 use world_model::dynamics::{ConfigInput, ResolvedConfig};
 
-use crate::simulator::{GliderState, step};
+use crate::simulator::{
+    ACTION_LIMIT, AXES, Axis, AxisState, PAYLOAD_MAX, PAYLOAD_MIN, VELOCITY_LIMIT, step,
+};
 
 pub const EPISODES: usize = 24;
 pub const TRANSITIONS: usize = 24;
-pub const OBS_DIM: usize = 3;
+/// Per-axis observation: displacement from the episode's measured start (dm), velocity (m/s),
+/// inverse moving mass (1/kg), travel (m) and the start position as a fraction of travel. The
+/// model predicts displacement, which is exactly zero at the first observation; the constant
+/// start position tells it where the end-stops lie.
+pub const OBS_DIM: usize = 5;
 pub const ACTION_DIM: usize = 1;
+
+const POSITION_GAIN: f32 = 5.0;
+const VELOCITY_GAIN: f32 = 1.5;
+const EXPLORATION: f32 = 0.3;
 
 pub fn action_schema() -> ActionSchema {
     ActionSchema::Continuous {
-        lower_bounds: vec![-1.0],
-        upper_bounds: vec![1.0],
-        units: vec!["normalized force".to_owned()],
+        lower_bounds: vec![-ACTION_LIMIT],
+        upper_bounds: vec![ACTION_LIMIT],
+        units: vec!["normalized motor command".to_owned()],
         preprocessing: "identity".to_owned(),
     }
 }
 
+/// Displacement observation units per metre (decimetres). A 50 ms control step moves the tool
+/// a few centimetres; in decimetres that motion sits well above the decoder's resolution.
+pub const DISPLACEMENT_SCALE: f32 = 10.0;
+
 pub fn training_config() -> Result<ResolvedConfig, Box<dyn std::error::Error>> {
     let mut layer = ConfigInput::new(OBS_DIM, ACTION_DIM);
-    layer.hidden = Field::Set(32);
-    layer.groups = Field::Set(4);
-    layer.classes = Field::Set(4);
-    layer.feature = Field::Set(32);
+    // One observation must carry displacement, velocity, mass, axis and start position
+    // through the posterior, so the categorical latent is wider than the glider's 4 x 4.
+    layer.hidden = Field::Set(48);
+    layer.groups = Field::Set(8);
+    layer.classes = Field::Set(16);
+    layer.feature = Field::Set(48);
     layer.action_schema = Field::Set(action_schema());
     Ok(ConfigInput::resolve_layers(&[layer])?)
+}
+
+/// The model's view of one axis: its state plus the constant plant conditioning features.
+pub fn axis_observation(
+    axis: &Axis,
+    payload: f32,
+    origin: f32,
+    state: AxisState,
+) -> [f32; OBS_DIM] {
+    [
+        (state.position - origin) * DISPLACEMENT_SCALE,
+        state.velocity,
+        1.0 / axis.moving_mass(payload),
+        axis.travel,
+        origin / axis.travel,
+    ]
+}
+
+/// Servo command of the pick-and-place policy toward `target`, plus exploration.
+fn servo_command(state: AxisState, target: f32, exploration: f32) -> f32 {
+    (POSITION_GAIN * (target - state.position) - VELOCITY_GAIN * state.velocity + exploration)
+        .clamp(-ACTION_LIMIT, ACTION_LIMIT)
 }
 
 pub fn generate_batch(seed: u64) -> Result<ValidatedTransitionBatch, Box<dyn std::error::Error>> {
@@ -43,32 +86,39 @@ pub fn generate_batch(seed: u64) -> Result<ValidatedTransitionBatch, Box<dyn std
     let mut actions = Vec::with_capacity(rows * ACTION_DIM);
 
     for episode in 0..EPISODES {
-        let drag = rng.random_range(0.75_f32..=0.98_f32);
-        let mut state = GliderState {
-            position: rng.random_range(-0.75_f32..=0.75_f32),
-            velocity: rng.random_range(-0.45_f32..=0.45_f32),
+        let axis = AXES[episode % AXES.len()];
+        let payload = rng.random_range(PAYLOAD_MIN..=PAYLOAD_MAX);
+        let mut state = AxisState {
+            position: rng.random_range(-0.9 * axis.travel..=0.9 * axis.travel),
+            velocity: rng.random_range(-0.5_f32..=0.5_f32),
         };
+        let jog = (episode % 6 == 5).then(|| {
+            let direction = if rng.random_bool(0.5) { 1.0 } else { -1.0 };
+            direction * rng.random_range(0.6_f32..=ACTION_LIMIT)
+        });
         let origin = state.position;
+        let mut target = origin;
         for time in 0..steps {
-            observations.extend([state.position - origin, state.velocity, drag]);
-            if time < TRANSITIONS {
-                let exploratory_force = rng.random_range(-0.55_f32..=0.55_f32);
-                let action = (exploratory_force - 0.7 * state.position - 0.4 * state.velocity)
-                    .clamp(-1.0, 1.0);
-                let next = step(state, action, drag);
-                if next.position.abs() > 1.75 || next.velocity.abs() > 1.4 {
-                    return Err(format!(
-                        "synthetic generator exceeded training bounds at episode {episode}, step {time}"
-                    )
-                    .into());
-                }
-                actions.push(action);
-                state = next;
-            } else {
+            observations.extend(axis_observation(&axis, payload, origin, state));
+            if time == TRANSITIONS {
                 // dynamics model v1 reconstructs the current observation while successor
                 // observations feed recurrent/KL terms. This is not a direct next-state target for
                 // the action. The final action slot is padding required by the dense API.
                 actions.push(0.0);
+                continue;
+            }
+            if time % 8 == 0 {
+                target = rng.random_range(-1.05 * axis.travel..=1.05 * axis.travel);
+            }
+            let exploration = rng.random_range(-EXPLORATION..=EXPLORATION);
+            let action = jog.unwrap_or_else(|| servo_command(state, target, exploration));
+            actions.push(action);
+            state = step(&axis, payload, state, action);
+            if state.velocity.abs() > VELOCITY_LIMIT {
+                return Err(format!(
+                    "gantry generator exceeded the velocity bound at episode {episode}, step {time}"
+                )
+                .into());
             }
         }
     }
@@ -95,35 +145,87 @@ pub fn autodiff_device() -> Device {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::simulator::{AXES, X_AXIS, Y_AXIS};
 
     #[test]
-    fn synthetic_batch_is_reproducible_bounded_and_transition_aligned() {
-        let first = generate_batch(91).expect("seeded synthetic batch");
-        let replay = generate_batch(91).expect("same synthetic seed");
+    fn axis_observation_measures_displacement_from_the_measured_start() {
+        let state = AxisState {
+            position: -0.21,
+            velocity: 0.4,
+        };
+        let observation = axis_observation(&Y_AXIS, 0.9, 0.14, state);
+        assert_eq!(observation, [-3.5, 0.4, 0.5, 0.35, 0.4]);
+        let at_start = axis_observation(
+            &X_AXIS,
+            0.0,
+            0.3,
+            AxisState {
+                position: 0.3,
+                velocity: 0.0,
+            },
+        );
+        assert_eq!(at_start, [0.0, 0.0, 1.0 / 3.2, 0.6, 0.5]);
+    }
+
+    #[test]
+    fn gantry_batch_is_reproducible_physical_and_transition_aligned() {
+        let first = generate_batch(91).expect("seeded gantry batch");
+        let replay = generate_batch(91).expect("same gantry seed");
         assert_eq!(first.observations(), replay.observations());
         assert_eq!(first.actions(), replay.actions());
         assert_eq!(first.valid_rows(), EPISODES * (TRANSITIONS + 1));
         let steps = TRANSITIONS + 1;
+        let mut axes_seen = [0_usize; 2];
+        let mut stop_contacts = 0_usize;
         for episode in 0..EPISODES {
+            let row = |time: usize| {
+                let offset = (episode * steps + time) * OBS_DIM;
+                &first.observations()[offset..offset + OBS_DIM]
+            };
+            let [displacement, _, inverse_mass, travel, _] =
+                row(0).try_into().expect("five features");
+            assert_eq!(displacement, 0.0);
+            let axis_index = AXES
+                .iter()
+                .position(|axis| axis.travel == travel)
+                .expect("row belongs to a declared axis");
+            axes_seen[axis_index] += 1;
+            let axis = AXES[axis_index];
+            let payload = 1.0 / inverse_mass - axis.mass;
+            assert!((-1e-4..=PAYLOAD_MAX + 1e-4).contains(&payload), "{payload}");
             for time in 0..TRANSITIONS {
-                let row = episode * steps + time;
-                let offset = row * OBS_DIM;
-                let current_position = first.observations()[offset];
-                let current_velocity = first.observations()[offset + 1];
-                let drag = first.observations()[offset + 2];
-                let action = first.actions()[row];
-                let expected_velocity = drag * current_velocity + 0.1 * action;
-                let expected_position = current_position + 0.2 * expected_velocity;
-                let next_offset = (row + 1) * OBS_DIM;
-                assert!(current_position.abs() <= 1.75);
-                assert!(current_velocity.abs() <= 1.4);
-                assert!(action.abs() <= 1.0);
-                assert!((first.observations()[next_offset] - expected_position).abs() < 1e-6);
-                assert!((first.observations()[next_offset + 1] - expected_velocity).abs() < 1e-6);
-                assert_eq!(first.observations()[next_offset + 2], drag);
+                let current = row(time);
+                let next = row(time + 1);
+                let action = first.actions()[episode * steps + time];
+                assert!(action.abs() <= ACTION_LIMIT);
+                let position = |row: &[f32]| row[0] / DISPLACEMENT_SCALE + row[4] * axis.travel;
+                assert!(position(current).abs() <= axis.travel + 1e-6);
+                assert!(current[1].abs() <= VELOCITY_LIMIT);
+                let expected = step(
+                    &axis,
+                    payload,
+                    AxisState {
+                        position: position(current),
+                        velocity: current[1],
+                    },
+                    action,
+                );
+                assert!(
+                    (position(next) - expected.position).abs() < 1e-4,
+                    "{episode} {time}"
+                );
+                assert!(
+                    (next[1] - expected.velocity).abs() < 1e-4,
+                    "{episode} {time}"
+                );
+                assert_eq!(&next[2..], &current[2..]);
+                if (position(next).abs() - axis.travel).abs() < 1e-6 {
+                    stop_contacts += 1;
+                }
             }
-            assert_eq!(first.observations()[episode * steps * OBS_DIM], 0.0);
             assert_eq!(first.actions()[episode * steps + TRANSITIONS], 0.0);
         }
+        assert_eq!(axes_seen, [EPISODES / 2, EPISODES / 2]);
+        assert!(stop_contacts > 0, "training data never touches an end-stop");
     }
 }

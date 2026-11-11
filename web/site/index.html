@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
   <meta name="theme-color" content="#1f1f1f">
-  <meta name="description" content="Fork a drifting glider's future. Compare a learned world model with its simulator.">
+  <meta name="description" content="Fork a pick-and-place gantry robot's future. Compare a learned world model with its physics simulator.">
   <title>Fork the future · world_model</title>
   <link rel="icon" href="./assets/favicon.svg" type="image/svg+xml">
   <script src="./demo-kit/theme.js"></script>
@@ -28,9 +28,9 @@
       <div class="intro-copy">
         <p class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span> WORLD MODEL / LIVE EXPERIMENT</p>
         <h1 id="page-title">Fork the <span>future.</span></h1>
-        <p class="intro-lede">Start from one measured state. Choose a push, then compare what the learned model forecasts with what the simulator does.</p>
+        <p class="intro-lede">Start an XY gantry robot from one measured state. Choose a motor command, then compare what the learned model forecasts with what the physics simulator does: motor force, damping, friction, payload and end-stops.</p>
       </div>
-      <div class="intro-note"><span class="note-index">01</span><p>Same starting state.<br> <strong>Three possible next moves.</strong></p></div>
+      <div class="intro-note"><span class="note-index">01</span><p>Same starting state.<br> <strong>Three possible motor commands.</strong></p></div>
     </section>
 
     <div class="status-line" id="model-status" role="status" aria-live="polite" data-state="loading">
@@ -39,25 +39,25 @@
       <button id="retry-button" class="text-button" type="button" hidden>Try again</button>
     </div>
 
-    <section class="lab-layout" aria-label="Glider prediction lab">
+    <section class="lab-layout" aria-label="Gantry robot prediction lab">
       <div class="left-column">
         <section class="panel arena-panel" aria-labelledby="arena-title">
           <div class="panel-heading">
-            <div><p class="eyebrow">THE ARENA</p><h2 id="arena-title">One state. Three futures.</h2></div>
+            <div><p class="eyebrow">THE WORK CELL</p><h2 id="arena-title">One state. Three futures.</h2></div>
             <button type="button" class="quiet-button" id="reset-view" aria-label="Reset camera view">Reset view <span aria-hidden="true">↺</span></button>
           </div>
           <div class="arena-frame" id="arena-frame">
-            <canvas id="arena" aria-describedby="arena-description" aria-label="Glider arena with model predictions and simulator ground truth.">Your browser does not support canvas.</canvas>
+            <canvas id="arena" aria-describedby="arena-description" aria-label="Top-down view of the gantry work cell with model predictions and simulator ground truth for the tool head.">Your browser does not support canvas.</canvas>
             <p class="sr-only" id="arena-description">Run a forecast to hear the model and simulator positions at each timeline step.</p>
             <div class="arena-empty" id="arena-empty"><span class="loader-mark" aria-hidden="true"></span><span>Preparing the arena…</span></div>
             <div class="arena-axis axis-x" aria-hidden="true">x</div><div class="arena-axis axis-y" aria-hidden="true">y</div>
-            <div class="arena-stamp"><span class="stamp-pulse"></span><span id="arena-tick">T+00</span></div>
+            <div class="arena-stamp"><span class="stamp-pulse"></span><span id="arena-tick">T+0.00 s</span></div>
           </div>
           <div class="legend" aria-label="Path legend">
             <span><i class="legend-dot observed-key"></i>Observed state</span>
             <span><i class="legend-line predicted"></i>Model prediction</span>
             <span><i class="legend-line truth"></i>Simulator ground truth</span>
-            <span><i class="legend-dot coast-key"></i>Coast</span><span><i class="legend-dot thrust-key"></i>Thrust</span><span><i class="legend-dot brake-key"></i>Reverse thrust</span>
+            <span><i class="legend-dot coast-key"></i>Motors off</span><span><i class="legend-dot command-key"></i>Motor command</span><span><i class="legend-dot brake-key"></i>Brake</span>
           </div>
           <p class="arena-caption legend-caption">Branch color names the action; line style distinguishes prediction from simulator ground truth.</p>
           <div class="timeline">
@@ -68,7 +68,7 @@
             </div>
             <label class="scrubber-wrap" for="timeline-scrubber"><span class="scrubber-label">TIMELINE</span><input id="timeline-scrubber" type="range" min="0" max="1" value="0" step="1" disabled><span id="timeline-count" class="timeline-count">—</span></label>
           </div>
-          <p class="arena-caption" id="arena-caption">Each future starts from the same observed state.</p>
+          <p class="arena-caption" id="arena-caption">Each future starts from the same measured tool-head state.</p>
         </section>
 
         <section class="panel error-panel" aria-labelledby="error-title">
@@ -91,25 +91,25 @@
 
       <aside class="right-column" id="controls" aria-label="Experiment controls">
         <section class="panel controls-panel" aria-labelledby="controls-title">
-          <div class="panel-heading control-heading"><div><p class="eyebrow">SET THE CONDITIONS</p><h2 id="controls-title">Choose a push.</h2></div><span class="control-number">02</span></div>
+          <div class="panel-heading control-heading"><div><p class="eyebrow">SET THE CONDITIONS</p><h2 id="controls-title">Command the robot.</h2></div><span class="control-number">02</span></div>
           <div class="presets" role="group" aria-label="Starting scenario">
-            <button type="button" class="preset-button is-active" data-preset="gentle" aria-pressed="true">Gentle drift</button>
-            <button type="button" class="preset-button" data-preset="crosswind" aria-pressed="false">Crosswind</button>
-            <button type="button" class="preset-button" data-preset="near-zero" aria-pressed="false">Near rest</button>
+            <button type="button" class="preset-button is-active" data-preset="pick" aria-pressed="true">Pick from rest</button>
+            <button type="button" class="preset-button" data-preset="heavy" aria-pressed="false">Heavy payload</button>
+            <button type="button" class="preset-button" data-preset="end-stop" aria-pressed="false">Into the end-stop</button>
           </div>
           <div class="control-block seed-control"><label for="seed-input"><span>Starting-state seed</span><span class="value-pair"><input id="seed-input" type="number" inputmode="numeric" min="0" max="4294967295" step="1" value="17" aria-label="Starting-state seed"></span></label><p class="control-hint">Changing seed makes a repeatable start; position and velocity can override it.</p></div>
-          <fieldset class="control-fieldset"><legend>Starting velocity <span class="legend-unit">units / step</span></legend>
-            <div class="dual-range"><label for="velocity-x"><span>vx <output id="velocity-x-value">0.68</output></span><input id="velocity-x" type="range" min="-1.5" max="1.5" step="0.01" value="0.68"></label><label for="velocity-y"><span>vy <output id="velocity-y-value">0.34</output></span><input id="velocity-y" type="range" min="-1.5" max="1.5" step="0.01" value="0.34"></label></div>
+          <fieldset class="control-fieldset"><legend>Starting velocity <span class="legend-unit">m/s</span></legend>
+            <div class="dual-range"><label for="velocity-x"><span>vx <output id="velocity-x-value">0.00</output></span><input id="velocity-x" type="range" min="-1.2" max="1.2" step="0.01" value="0"></label><label for="velocity-y"><span>vy <output id="velocity-y-value">0.00</output></span><input id="velocity-y" type="range" min="-1.2" max="1.2" step="0.01" value="0"></label></div>
           </fieldset>
-          <fieldset class="control-fieldset thrust-field"><legend>Thrust direction <span class="legend-unit">drag or use arrows</span></legend>
-            <div class="thrust-control-row"><div id="thrust-pad" class="thrust-pad" role="application" tabindex="0" aria-label="Two-dimensional thrust direction pad. Drag to aim; use arrow keys to change direction.">
+          <fieldset class="control-fieldset command-field"><legend>Motor command <span class="legend-unit">drag or use arrows</span></legend>
+            <div class="command-control-row"><div id="command-pad" class="command-pad" role="application" tabindex="0" aria-label="Two-axis motor command pad. Drag to aim; use arrow keys to change direction.">
                 <span class="pad-cross cross-h" aria-hidden="true"></span><span class="pad-cross cross-v" aria-hidden="true"></span><span class="pad-ring" aria-hidden="true"></span><svg class="pad-vector" aria-hidden="true" viewBox="0 0 100 100"><g id="pad-vector"><path d="M50 50H81M75 45L81 50L75 55"></path></g></svg><span class="pad-origin" aria-hidden="true"></span><span class="pad-words pad-left" aria-hidden="true">−X</span><span class="pad-words pad-right" aria-hidden="true">+X</span><span class="pad-words pad-up" aria-hidden="true">+Y</span><span class="pad-words pad-down" aria-hidden="true">−Y</span>
-              </div><div class="thrust-magnitude"><label for="thrust-magnitude"><span>Magnitude</span><output id="thrust-value">0.35</output></label><input id="thrust-magnitude" type="range" min="0" max="0.8" step="0.01" value="0.35"><p class="control-hint">Direction <output id="thrust-direction-value">+0.86 x, +0.51 y</output></p></div></div>
-            <p class="sr-only" id="thrust-announcement" aria-live="polite"></p>
+              </div><div class="command-magnitude"><label for="command-magnitude"><span>Magnitude</span><output id="command-value">0.70</output></label><input id="command-magnitude" type="range" min="0" max="1" step="0.01" value="0.7"><p class="control-hint">Direction <output id="command-direction-value">+0.80 x, +0.60 y</output></p></div></div>
+            <p class="sr-only" id="command-announcement" aria-live="polite"></p>
           </fieldset>
-          <div class="control-block"><label for="horizon"><span>Look ahead</span><span class="value-pair"><output id="horizon-value">8</output> <small>steps</small></span></label><input id="horizon" type="range" min="1" max="24" step="1" value="8"><div class="range-ends"><span>1</span><span>24</span></div></div>
-          <div class="control-block"><label for="drag"><span>Velocity retention <small>(drag)</small></span><span class="value-pair"><output id="drag-value">0.90</output></span></label><input id="drag" type="range" min="0.75" max="0.98" step="0.01" value="0.90"><p class="control-hint">This drag coefficient is an observed input. Higher values preserve momentum longer.</p></div>
-          <details class="advanced-details"><summary>Starting position</summary><div class="dual-range position-ranges"><label for="position-x"><span>x <output id="position-x-value">−0.20</output></span><input id="position-x" type="range" min="-2" max="2" step="0.01" value="-0.2"></label><label for="position-y"><span>y <output id="position-y-value">0.10</output></span><input id="position-y" type="range" min="-2" max="2" step="0.01" value="0.1"></label></div></details>
+          <div class="control-block"><label for="horizon"><span>Look ahead</span><span class="value-pair"><output id="horizon-value">16</output> <small>steps · <output id="horizon-seconds">0.80</output> s</small></span></label><input id="horizon" type="range" min="1" max="24" step="1" value="16"><div class="range-ends"><span>1</span><span>24</span></div></div>
+          <div class="control-block"><label for="payload"><span>Payload</span><span class="value-pair"><output id="payload-value">0.4</output> <small>kg</small></span></label><input id="payload" type="range" min="0" max="2" step="0.1" value="0.4"><p class="control-hint">The gripped part adds mass to both axes; the model sees it as an observed input. Heavier parts accelerate and stop more slowly.</p></div>
+          <details class="advanced-details"><summary>Starting tool-head position</summary><div class="dual-range position-ranges"><label for="position-x"><span>x <output id="position-x-value">−0.42</output> <small>m</small></span><input id="position-x" type="range" min="-0.6" max="0.6" step="0.01" value="-0.42"></label><label for="position-y"><span>y <output id="position-y-value">−0.20</output> <small>m</small></span><input id="position-y" type="range" min="-0.35" max="0.35" step="0.01" value="-0.2"></label></div></details>
           <div class="run-actions"><button type="button" class="primary-button" id="run-forecast" disabled><span>Fork futures</span><span aria-hidden="true">↗</span></button><button type="button" id="share-button" class="icon-action" aria-label="Copy share link" title="Copy a link to this scenario" disabled>↗</button><button type="button" id="export-button" class="icon-action" aria-label="Export forecast as JSON" title="Export forecast as JSON" disabled>{ }</button></div>
           <p class="run-hint" id="run-hint">Run a forecast to compare the model with the simulator.</p>
         </section>
@@ -117,7 +117,7 @@
         <section class="panel metrics-panel" aria-labelledby="readout-title"><div class="panel-heading compact-heading"><div><p class="eyebrow">LIVE READOUT</p><h2 id="readout-title">What the model sees.</h2></div><span class="readout-state" id="trained-badge">Loading</span></div>
           <div class="metric-grid"><div class="readout-item"><span>Backend</span><strong id="backend-value">—</strong></div><div class="readout-item"><span>Training updates</span><strong id="updates-value">—</strong></div><div class="readout-item"><span>Model state RMSE</span><strong id="rmse-value">—</strong></div><div class="readout-item"><span>Persistence RMSE</span><strong id="persistence-value">—</strong></div></div>
           <p class="metric-footnote" id="metric-footnote">Metrics appear only after a real model response.</p>
-          <details class="explain-details"><summary>What is this comparing?</summary><p>The dynamics model predicts future position and velocity from the same observed state. Simulator ground truth shows what this scenario does under its chosen action. Reverse thrust applies a fixed counter-push opposite each starting velocity component on every step, even if the glider later reverses direction. The persistence baseline holds all four observed values fixed and ignores future actions. Displayed state RMSE weights x, y, vx and vy equally; the starter’s separate held-out qualification uses position-only RMSE.</p></details>
+          <details class="explain-details"><summary>What is this comparing?</summary><p>The robot is an XY Cartesian gantry: the x axis (±0.60 m, 3.2 kg) carries the y beam (±0.35 m, 1.1 kg) and the tool head. Each axis is a DC motor with damping, Coulomb friction and stiction, ending in rigid end-stops, sampled at 20 Hz. The dynamics model sees one measured state per axis plus the payload, then predicts future tool-head position and velocity. Simulator ground truth shows what the physics does under each command. Motors off coasts until friction stops each axis; the brake drives each moving axis at full reverse, then releases before it would reverse and lets friction finish the stop; a resting axis stays put. The persistence baseline holds all four measured values fixed and ignores commands. Displayed state RMSE weights x, y, vx and vy equally; the starter’s separate held-out qualification uses position-only RMSE.</p></details>
         </section>
 
         <section class="panel teaching-panel" aria-labelledby="teaching-title"><div class="teach-top"><div><p class="eyebrow">OPTIONAL / HANDS ON</p><h2 id="teaching-title">Teach the model.</h2></div><span class="teach-spark" aria-hidden="true">✳</span></div><p class="teach-copy">Run a short burst of optimizer updates, then compare the next forecast.</p>
@@ -128,7 +128,7 @@
       </aside>
     </section>
 
-    <section class="how-it-works" aria-labelledby="how-title"><div class="how-marker">03 <span> / EXPERIMENT NOTES</span></div><div class="how-content"><h2 id="how-title">Prediction is not the same as truth.</h2><p>The dashed paths are what the learned world model predicts. Solid paths are the simulator’s outcomes for coast, thrust and reverse thrust. Reverse thrust keeps pushing opposite the starting velocity components, even after a reversal. All branches start from one observed state. Displayed state RMSE weights x, y, vx and vy equally; starter qualification uses a separate position-only held-out RMSE.</p></div><div class="how-equation" aria-label="State error is predicted state minus simulator state"><span>state error</span><b>=</b><span>prediction <i>−</i> outcome</span></div></section>
+    <section class="how-it-works" aria-labelledby="how-title"><div class="how-marker">03 <span> / EXPERIMENT NOTES</span></div><div class="how-content"><h2 id="how-title">Prediction is not the same as truth.</h2><p>The dashed paths are what the learned world model predicts. Solid paths are the simulator’s outcomes with the motors off, under your motor command, and under the brake controller. The brake drives each moving axis at full reverse, then releases before it would reverse and lets friction finish the stop; the model receives exactly the commands the brake issued. All branches start from one measured state. Displayed state RMSE weights x, y, vx and vy equally; starter qualification uses a separate position-only held-out RMSE.</p></div><div class="how-equation" aria-label="State error is predicted state minus simulator state"><span>state error</span><b>=</b><span>prediction <i>−</i> outcome</span></div></section>
     <footer class="footer"><span>Fork the future <span class="footer-dot">·</span> world_model</span><a class="demo-home" href="/demos/">More experiments <span aria-hidden="true">↗</span></a><span class="footer-right">One measured state. Three possible action paths.</span></footer>
     <noscript><p class="noscript-note">This experiment needs JavaScript to run the model. Enable JavaScript, then reload.</p></noscript>
   </main>

@@ -1,15 +1,18 @@
 import { drawArena, drawErrorChart } from "./render.js";
-import { SCHEMA, validateForecastResult } from "./protocol.js";
+import { GANTRY, SCHEMA, validateForecastResult } from "./protocol.js";
 
 const MAX_SEED = 0xffff_ffff;
 const MIN_HORIZON = 1;
 const MAX_HORIZON = 24;
 const MAX_SHARE_LENGTH = 4096;
-const BRANCH_LABELS = { coast: "Coast", thrust: "Thrust", brake: "Reverse thrust" };
+const BRANCH_LABELS = { coast: "Motors off", command: "Motor command", brake: "Brake" };
+const CONTROL_PERIOD_S = 0.05;
+const SEEDED_SPEED = 0.6;
+const [TRAVEL_X, TRAVEL_Y] = GANTRY.travel;
 const PRESETS = {
-  gentle: { seed: 17, tx: 0.72, ty: 0.42, magnitude: 0.35, horizon: 8, drag: 0.9 },
-  crosswind: { seed: 284, tx: -0.8, ty: 0.6, magnitude: 0.48, horizon: 18, drag: 0.82 },
-  "near-zero": { seed: 9021, tx: 0.9, ty: -0.22, magnitude: 0.22, horizon: 8, drag: 0.96, velocityLimit: 0.12 },
+  pick: { seed: 17, x: -0.42, y: -0.2, vx: 0, vy: 0, tx: 0.8, ty: 0.6, magnitude: 0.7, horizon: 16, payload: 0.4 },
+  heavy: { seed: 284, x: 0.3, y: 0.18, vx: -0.5, vy: 0.2, tx: -0.6, ty: -0.8, magnitude: 0.9, horizon: 20, payload: 1.8 },
+  "end-stop": { seed: 9021, x: 0.38, y: 0.22, vx: 0.7, vy: 0.4, tx: 0.9, ty: 0.44, magnitude: 0.8, horizon: 18, payload: 1.0 },
 };
 const byId = (id) => document.getElementById(id);
 const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
@@ -24,17 +27,18 @@ const el = {
   run: byId("run-forecast"), share: byId("share-button"), export: byId("export-button"), runHint: byId("run-hint"),
   timeline: byId("timeline-scrubber"), timelineCount: byId("timeline-count"), play: byId("play-toggle"), stepBack: byId("step-back"), stepForward: byId("step-forward"),
   seed: byId("seed-input"), x: byId("position-x"), y: byId("position-y"), vx: byId("velocity-x"), vy: byId("velocity-y"),
-  thrustX: 0.86, thrustY: 0.51, magnitude: byId("thrust-magnitude"), pad: byId("thrust-pad"), padVector: byId("pad-vector"),
-  thrustDirectionValue: byId("thrust-direction-value"),
-  horizon: byId("horizon"), drag: byId("drag"),
+  commandX: 0.86, commandY: 0.51, magnitude: byId("command-magnitude"), pad: byId("command-pad"), padVector: byId("pad-vector"),
+  commandDirectionValue: byId("command-direction-value"),
+  horizon: byId("horizon"), payload: byId("payload"),
   backend: byId("backend-value"), updates: byId("updates-value"), rmse: byId("rmse-value"), persistence: byId("persistence-value"),
   trained: byId("trained-badge"), metricFootnote: byId("metric-footnote"), errorSummary: byId("error-summary"),
   teach: byId("teach-button"), teachSteps: byId("teach-steps"), cancel: byId("cancel-train"), progress: byId("training-progress"), progressFill: byId("progress-fill"), progressCopy: byId("progress-copy"),
-  restore: byId("restore-starter"), resetUntrained: byId("reset-untrained"), trainNote: byId("train-note"), thrustAnnouncement: byId("thrust-announcement"),
+  restore: byId("restore-starter"), resetUntrained: byId("reset-untrained"), trainNote: byId("train-note"), commandAnnouncement: byId("command-announcement"),
 };
 
 let client = null;
 let forecastResult = null;
+let lastRequest = null;
 let currentStep = 0;
 let generation = 0;
 let scenarioRevision = 0;
@@ -49,22 +53,23 @@ let padPointer = null;
 function scenario() {
   const seedValue = clamp(Math.trunc(asNumber(el.seed, 17)), 0, MAX_SEED);
   el.seed.value = String(seedValue);
-  const magnitude = clamp(asNumber(el.magnitude, 0.35), 0, 0.8);
-  const horizon = clamp(Math.trunc(asNumber(el.horizon, 8)), MIN_HORIZON, MAX_HORIZON);
-  const drag = clamp(asNumber(el.drag, 0.9), 0.75, 0.98);
-  const tx = el.thrustX * magnitude;
-  const ty = el.thrustY * magnitude;
+  const magnitude = clamp(asNumber(el.magnitude, 0.7), 0, 1);
+  const horizon = clamp(Math.trunc(asNumber(el.horizon, 16)), MIN_HORIZON, MAX_HORIZON);
+  const payload = clamp(asNumber(el.payload, 0.4), GANTRY.payload[0], GANTRY.payload[1]);
+  const tx = el.commandX * magnitude;
+  const ty = el.commandY * magnitude;
   return {
     schema: SCHEMA,
     seed: seedValue,
-    start: [clamp(asNumber(el.x, -0.2), -2, 2), clamp(asNumber(el.y, 0.1), -2, 2), clamp(asNumber(el.vx, 0.68), -1.5, 1.5), clamp(asNumber(el.vy, 0.34), -1.5, 1.5)],
+    start: [clamp(asNumber(el.x, -0.42), -TRAVEL_X, TRAVEL_X), clamp(asNumber(el.y, -0.2), -TRAVEL_Y, TRAVEL_Y),
+      clamp(asNumber(el.vx, 0), -GANTRY.velocityLimit, GANTRY.velocityLimit), clamp(asNumber(el.vy, 0), -GANTRY.velocityLimit, GANTRY.velocityLimit)],
     horizon,
-    thrust: [tx, ty],
-    drag,
+    command: [tx, ty],
+    payload,
   };
 }
 
-function initialStateFromSeed(seed, velocityLimit = 0.85) {
+function initialStateFromSeed(seed) {
   let state = (seed >>> 0) || 0x6d2b79f5;
   const random = () => {
     state = (state + 0x6d2b79f5) >>> 0;
@@ -74,11 +79,11 @@ function initialStateFromSeed(seed, velocityLimit = 0.85) {
     return ((value ^ (value >>> 14)) >>> 0) / 4294967296;
   };
   const signed = (limit) => Number(((random() * 2 - 1) * limit).toFixed(2));
-  return { x: signed(1.2), y: signed(1.2), vx: signed(velocityLimit), vy: signed(velocityLimit) };
+  return { x: signed(0.8 * TRAVEL_X), y: signed(0.8 * TRAVEL_Y), vx: signed(SEEDED_SPEED), vy: signed(SEEDED_SPEED) };
 }
 
-function applySeededState(seed, velocityLimit = 0.85) {
-  const start = initialStateFromSeed(seed, velocityLimit);
+function applySeededState(seed) {
+  const start = initialStateFromSeed(seed);
   el.x.value = String(start.x); el.y.value = String(start.y);
   el.vx.value = String(start.vx); el.vy.value = String(start.vy);
   updateValues();
@@ -94,7 +99,7 @@ function statusFromWorker(status) {
   if (!status || typeof status !== "object") return;
   lastStatus = status;
   if (status.state === "loading") setStatus("loading", status.message || "Loading the world model…");
-  else if (status.state === "ready") setStatus("ready", status.message || "World model ready. Try a different push.");
+  else if (status.state === "ready") setStatus("ready", status.message || "World model ready. Try a different motor command.");
   else if (status.state === "training") setStatus("training", status.message || "Updating the model…");
   else if (status.state === "error") setStatus("error", status.message || "The world model is unavailable right now. Try again.");
   if (["ready", "training"].includes(status.state) && typeof status.trained === "boolean") {
@@ -122,7 +127,7 @@ function setReady(enabled) {
 
 function render() {
   const theme = window.demoTheme?.() || document.documentElement.dataset.theme || "dark";
-  const hasData = drawArena(el.canvas, forecastResult, currentStep, theme);
+  const hasData = drawArena(el.canvas, forecastResult, currentStep, theme, { payload: lastRequest?.payload ?? asNumber(el.payload, 0.4) });
   if (forecastResult && hasData) {
     el.arenaEmpty.hidden = true;
     el.timeline.max = String(forecastResult.horizon);
@@ -132,14 +137,14 @@ function render() {
     el.stepBack.disabled = currentStep <= 0;
     el.stepForward.disabled = currentStep >= forecastResult.horizon;
     el.timelineCount.textContent = `${String(currentStep).padStart(2, "0")} / ${String(forecastResult.horizon).padStart(2, "0")}`;
-    el.arenaTick.textContent = `T+${String(currentStep).padStart(2, "0")}`;
+    el.arenaTick.textContent = `T+${(currentStep * CONTROL_PERIOD_S).toFixed(2)} s`;
     el.play.setAttribute("aria-label", playback ? "Pause timeline" : "Play timeline");
     el.play.firstElementChild.textContent = playback ? "Ⅱ" : "▶";
     el.runHint.textContent = `Showing ${forecastResult.backend} forecast · seed ${forecastResult.seed}.`;
-    el.arenaDescription.textContent = `Step ${currentStep} of ${forecastResult.horizon}. Shared observed starting position ${format(forecastResult.initial[0])}, ${format(forecastResult.initial[1])}. ${forecastResult.branches.map((branch) => {
+    el.arenaDescription.textContent = `Step ${currentStep} of ${forecastResult.horizon}, ${format(currentStep * CONTROL_PERIOD_S)} seconds. Shared measured tool position ${format(forecastResult.initial[0])} m, ${format(forecastResult.initial[1])} m. ${forecastResult.branches.map((branch) => {
       const predicted = branch.predicted[Math.min(currentStep, branch.predicted.length - 1)];
       const truth = branch.truth[Math.min(currentStep, branch.truth.length - 1)];
-      return `${BRANCH_LABELS[branch.id]}: dynamics model predicts ${format(predicted[0])}, ${format(predicted[1])}; simulator ground truth is ${format(truth[0])}, ${format(truth[1])}.`;
+      return `${BRANCH_LABELS[branch.id]}: dynamics model predicts ${format(predicted[0])} m, ${format(predicted[1])} m; simulated robot reaches ${format(truth[0])} m, ${format(truth[1])} m.`;
     }).join(" ")}`;
   } else {
     el.timeline.disabled = true;
@@ -147,7 +152,7 @@ function render() {
     el.stepBack.disabled = true;
     el.stepForward.disabled = true;
     el.timelineCount.textContent = "—";
-    el.arenaTick.textContent = "T+00";
+    el.arenaTick.textContent = "T+0.00 s";
     el.errorSummary.textContent = "Awaiting forecast";
     el.backend.textContent = "—";
     el.rmse.textContent = "—";
@@ -155,7 +160,7 @@ function render() {
     if (lastStatus && ["ready", "training"].includes(lastStatus.state) && typeof lastStatus.trained === "boolean") setModelStatus(lastStatus.trained, lastStatus.updates);
     else { el.updates.textContent = "—"; el.trained.textContent = "Loading"; }
     el.metricFootnote.textContent = "Metrics appear only after a real model response.";
-    el.runHint.textContent = "Run a forecast to compare the model with the simulator.";
+    el.runHint.textContent = "Run a forecast to compare the model with the simulated robot.";
   }
   const errors = drawErrorChart(el.chart, forecastResult);
   const chartDescription = el.chart.querySelector("#chart-description");
@@ -250,6 +255,7 @@ async function requestForecast() {
     if (myGeneration !== generation) return;
     if (myRevision !== scenarioRevision) return;
     forecastResult = validateForecastResult(result, request);
+    lastRequest = request;
     currentStep = 0;
     el.arenaEmpty.hidden = true;
     setStatus("ready", forecastResult.trained ? "Trained world model ready. Futures share the same observed state." : "Untrained model loaded. Results shown are real, but not evidence of learned forecasts.");
@@ -308,12 +314,14 @@ function updateValues() {
   byId("position-y-value").value = format(asNumber(el.y, 0), 2);
   byId("velocity-x-value").value = format(asNumber(el.vx, 0), 2);
   byId("velocity-y-value").value = format(asNumber(el.vy, 0), 2);
-  byId("horizon-value").value = String(Math.trunc(asNumber(el.horizon, 8)));
-  byId("drag-value").value = format(asNumber(el.drag, 0.9), 2);
-  byId("thrust-value").value = format(asNumber(el.magnitude, 0.35), 2);
-  const angle = Math.atan2(-el.thrustY, el.thrustX);
+  const horizon = Math.trunc(asNumber(el.horizon, 16));
+  byId("horizon-value").value = String(horizon);
+  byId("horizon-seconds").value = (horizon * CONTROL_PERIOD_S).toFixed(2);
+  byId("payload-value").value = format(asNumber(el.payload, 0.4), 1);
+  byId("command-value").value = format(asNumber(el.magnitude, 0.7), 2);
+  const angle = Math.atan2(-el.commandY, el.commandX);
   el.padVector.setAttribute("transform", `rotate(${angle * 180 / Math.PI} 50 50)`);
-  el.thrustDirectionValue.value = `${el.thrustX >= 0 ? "+" : ""}${format(el.thrustX, 2)} x, ${el.thrustY >= 0 ? "+" : ""}${format(el.thrustY, 2)} y`;
+  el.commandDirectionValue.value = `${el.commandX >= 0 ? "+" : ""}${format(el.commandX, 2)} x, ${el.commandY >= 0 ? "+" : ""}${format(el.commandY, 2)} y`;
 }
 
 function markCustom() {
@@ -330,14 +338,12 @@ function changeControl() {
 
 function setScenario(values, preset = "custom") {
   el.seed.value = String(values.seed);
-  if ([values.x, values.y, values.vx, values.vy].every(Number.isFinite)) {
-    el.x.value = String(values.x); el.y.value = String(values.y);
-    el.vx.value = String(values.vx); el.vy.value = String(values.vy);
-  } else applySeededState(values.seed, values.velocityLimit ?? 0.85);
+  el.x.value = String(values.x); el.y.value = String(values.y);
+  el.vx.value = String(values.vx); el.vy.value = String(values.vy);
   el.magnitude.value = String(values.magnitude);
-  el.horizon.value = String(values.horizon); el.drag.value = String(values.drag);
+  el.horizon.value = String(values.horizon); el.payload.value = String(values.payload);
   const directionLength = Math.hypot(values.tx, values.ty) || 1;
-  el.thrustX = values.tx / directionLength; el.thrustY = values.ty / directionLength;
+  el.commandX = values.tx / directionLength; el.commandY = values.ty / directionLength;
   document.querySelectorAll("[data-preset]").forEach((button) => {
     const selected = button.dataset.preset === preset;
     button.classList.toggle("is-active", selected); button.setAttribute("aria-pressed", String(selected));
@@ -347,7 +353,7 @@ function setScenario(values, preset = "custom") {
 }
 
 function encodeScenario(request) {
-  const compact = { s: request.seed, p: request.start.slice(0, 2), v: request.start.slice(2), h: request.horizon, d: request.drag, q: [el.thrustX, el.thrustY, asNumber(el.magnitude, 0.35)] };
+  const compact = { s: request.seed, p: request.start.slice(0, 2), v: request.start.slice(2), h: request.horizon, m: request.payload, q: [el.commandX, el.commandY, asNumber(el.magnitude, 0.7)] };
   return `#scenario=${encodeURIComponent(btoa(JSON.stringify(compact)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, ""))}`;
 }
 
@@ -361,24 +367,25 @@ function restoreScenarioFromHash() {
         || !Array.isArray(decoded.p) || decoded.p.length !== 2 || !decoded.p.every(Number.isFinite)
         || !Array.isArray(decoded.v) || decoded.v.length !== 2 || !decoded.v.every(Number.isFinite)
         || !Number.isInteger(decoded.h) || decoded.h < MIN_HORIZON || decoded.h > MAX_HORIZON
-        || !Number.isFinite(decoded.d) || decoded.d < .75 || decoded.d > .98
+        || !Number.isFinite(decoded.m) || decoded.m < GANTRY.payload[0] || decoded.m > GANTRY.payload[1]
         || !Array.isArray(decoded.q) || decoded.q.length !== 3 || !decoded.q.every(Number.isFinite)
         || decoded.q[0] < -1 || decoded.q[0] > 1 || decoded.q[1] < -1 || decoded.q[1] > 1
         || Math.hypot(decoded.q[0], decoded.q[1]) < .99 || Math.hypot(decoded.q[0], decoded.q[1]) > 1.01
-        || decoded.q[2] < 0 || decoded.q[2] > .8) return false;
-    setScenario({ seed: decoded.s, x: clamp(decoded.p[0], -2, 2), y: clamp(decoded.p[1], -2, 2), vx: clamp(decoded.v[0], -1.5, 1.5), vy: clamp(decoded.v[1], -1.5, 1.5), tx: decoded.q[0], ty: decoded.q[1], magnitude: decoded.q[2], horizon: decoded.h, drag: decoded.d });
+        || decoded.q[2] < 0 || decoded.q[2] > 1) return false;
+    const v = GANTRY.velocityLimit;
+    setScenario({ seed: decoded.s, x: clamp(decoded.p[0], -TRAVEL_X, TRAVEL_X), y: clamp(decoded.p[1], -TRAVEL_Y, TRAVEL_Y), vx: clamp(decoded.v[0], -v, v), vy: clamp(decoded.v[1], -v, v), tx: decoded.q[0], ty: decoded.q[1], magnitude: decoded.q[2], horizon: decoded.h, payload: decoded.m });
     return true;
   } catch { return false; }
 }
 
-function handleThrustPointer(event) {
+function handleCommandPointer(event) {
   const rect = el.pad.getBoundingClientRect();
   const dx = (event.clientX - (rect.left + rect.width / 2)) / (rect.width / 2);
   const dy = -(event.clientY - (rect.top + rect.height / 2)) / (rect.height / 2);
   const length = Math.hypot(dx, dy);
   if (length > 0.04) {
-    el.thrustX = dx / length; el.thrustY = dy / length;
-    el.thrustAnnouncement.textContent = `Thrust direction ${format(el.thrustX, 2)} x, ${format(el.thrustY, 2)} y.`;
+    el.commandX = dx / length; el.commandY = dy / length;
+    el.commandAnnouncement.textContent = `Command direction ${format(el.commandX, 2)} x, ${format(el.commandY, 2)} y.`;
     changeControl();
   }
 }
@@ -440,7 +447,7 @@ async function teach() {
   el.progress.hidden = false;
   el.progressFill.value = 0;
   el.progressCopy.textContent = "Starting real optimizer updates…";
-  setStatus("training", "Training the dynamics model with synthetic glider experience…");
+  setStatus("training", "Training the dynamics model on freshly simulated gantry pick-and-place moves…");
   try {
     const steps = clamp(Math.trunc(asNumber(el.teachSteps, 10)), 1, 20);
     const outcome = await client.teach({ steps });
@@ -496,7 +503,9 @@ async function resetModel(trained) {
     await client.resetModel({ trained });
     clearTrainingProgress();
     const result = await client.forecast(scenario());
-    forecastResult = validateForecastResult(result, scenario());
+    const replayRequest = scenario();
+    forecastResult = validateForecastResult(result, replayRequest);
+    lastRequest = replayRequest;
     currentStep = 0;
     setStatus("ready", trained ? "Trained starter restored." : "Model reset. This model is untrained.");
     render();
@@ -510,7 +519,7 @@ async function resetModel(trained) {
 }
 
 document.querySelectorAll("[data-preset]").forEach((button) => button.addEventListener("click", () => setScenario(PRESETS[button.dataset.preset], button.dataset.preset)));
-[el.x, el.y, el.vx, el.vy, el.magnitude, el.horizon, el.drag].forEach((control) => {
+[el.x, el.y, el.vx, el.vy, el.magnitude, el.horizon, el.payload].forEach((control) => {
   control.addEventListener("input", changeControl);
   control.addEventListener("change", changeControl);
 });
@@ -526,21 +535,21 @@ el.seed.addEventListener("change", () => {
   applySeededState(seed);
   changeControl();
 });
-el.pad.addEventListener("pointerdown", (event) => { padPointer = event.pointerId; el.pad.setPointerCapture(event.pointerId); handleThrustPointer(event); });
-el.pad.addEventListener("pointermove", (event) => { if (event.pointerId === padPointer) handleThrustPointer(event); });
+el.pad.addEventListener("pointerdown", (event) => { padPointer = event.pointerId; el.pad.setPointerCapture(event.pointerId); handleCommandPointer(event); });
+el.pad.addEventListener("pointermove", (event) => { if (event.pointerId === padPointer) handleCommandPointer(event); });
 el.pad.addEventListener("pointerup", (event) => { if (event.pointerId === padPointer) padPointer = null; });
 el.pad.addEventListener("pointercancel", () => { padPointer = null; });
 el.pad.addEventListener("keydown", (event) => {
   const delta = event.shiftKey ? 0.12 : 0.05;
   if (!["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(event.key)) return;
   event.preventDefault();
-  if (event.key === "ArrowUp") el.thrustY += delta;
-  if (event.key === "ArrowDown") el.thrustY -= delta;
-  if (event.key === "ArrowRight") el.thrustX += delta;
-  if (event.key === "ArrowLeft") el.thrustX -= delta;
-  const length = Math.hypot(el.thrustX, el.thrustY) || 1;
-  el.thrustX /= length; el.thrustY /= length;
-  el.thrustAnnouncement.textContent = `Thrust direction ${format(el.thrustX, 2)} x, ${format(el.thrustY, 2)} y.`;
+  if (event.key === "ArrowUp") el.commandY += delta;
+  if (event.key === "ArrowDown") el.commandY -= delta;
+  if (event.key === "ArrowRight") el.commandX += delta;
+  if (event.key === "ArrowLeft") el.commandX -= delta;
+  const length = Math.hypot(el.commandX, el.commandY) || 1;
+  el.commandX /= length; el.commandY /= length;
+  el.commandAnnouncement.textContent = `Command direction ${format(el.commandX, 2)} x, ${format(el.commandY, 2)} y.`;
   changeControl();
 });
 el.run.addEventListener("click", requestForecast);
@@ -568,5 +577,5 @@ window.addEventListener("demo-theme", () => render());
 window.addEventListener("hashchange", () => { if (restoreScenarioFromHash()) scheduleForecast(); });
 
 updateValues();
-if (!restoreScenarioFromHash()) applySeededState(17);
+if (!restoreScenarioFromHash()) setScenario(PRESETS.pick, "pick");
 connect();

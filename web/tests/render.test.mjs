@@ -19,7 +19,7 @@ test("eight worker error points render as one move and seven line segments", () 
   }
   const svg = { querySelector(selector) { return elements.get(selector); } };
   const truth = Array.from({ length: 9 }, (_, index) => [index, index / 2, 0, 0]);
-  const branches = ["coast", "thrust", "brake"].map((id) => ({
+  const branches = ["coast", "command", "brake"].map((id) => ({
     id,
     error: Array.from({ length: 8 }, (_, index) => (index + 1) / 10),
     truth,

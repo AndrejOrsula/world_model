@@ -1,4 +1,11 @@
-export const SCHEMA = 1;
+export const SCHEMA = 2;
+
+// XY gantry plant bounds; they mirror web/model/src/simulator.rs.
+export const GANTRY = Object.freeze({
+  travel: Object.freeze([0.6, 0.35]),
+  velocityLimit: 1.5,
+  payload: Object.freeze([0, 2]),
+});
 
 export const LIMITS = Object.freeze({
   maxHorizon: 24,
@@ -8,6 +15,8 @@ export const LIMITS = Object.freeze({
   bootTimeoutMs: 60_000,
   teachIdleTimeoutMs: 30_000,
 });
+
+export const BRANCH_IDS = Object.freeze(["coast", "command", "brake"]);
 
 export function protocolError(message, code = "invalid_request") {
   const error = new Error(message);
@@ -32,9 +41,9 @@ function vector(value, length, label, min, max) {
 
 export function validateForecastRequest(request) {
   if (!request || typeof request !== "object" || Array.isArray(request) || request.schema !== SCHEMA) {
-    throw protocolError("request schema must be 1");
+    throw protocolError(`request schema must be ${SCHEMA}`);
   }
-  const fields = new Set(["schema", "seed", "start", "horizon", "thrust", "drag"]);
+  const fields = new Set(["schema", "seed", "start", "horizon", "command", "payload"]);
   if (Object.keys(request).some((field) => !fields.has(field))) {
     throw protocolError("request contains unknown fields");
   }
@@ -42,15 +51,16 @@ export function validateForecastRequest(request) {
     throw protocolError("seed must be an unsigned 32-bit integer");
   }
   if (!Array.isArray(request.start) || request.start.length !== 4 ||
-      Array.from(request.start).some((entry, index) => !finite(entry) || Math.abs(entry) > (index < 2 ? 2 : 1.5))) {
-    throw protocolError("start must contain positions within ±2 and velocities within ±1.5");
+      Array.from(request.start).some((entry, index) => !finite(entry) ||
+        Math.abs(entry) > (index < 2 ? GANTRY.travel[index] : GANTRY.velocityLimit))) {
+    throw protocolError("start must place x within ±0.6 m, y within ±0.35 m and velocities within ±1.5 m/s");
   }
   if (!Number.isInteger(request.horizon) || request.horizon < 1 || request.horizon > LIMITS.maxHorizon) {
     throw protocolError(`horizon must be an integer in [1, ${LIMITS.maxHorizon}]`);
   }
-  vector(request.thrust, 2, "thrust", -1, 1);
-  if (!finite(request.drag) || request.drag < 0.75 || request.drag > 0.98) {
-    throw protocolError("drag must be finite and in [0.75, 0.98]");
+  vector(request.command, 2, "command", -1, 1);
+  if (!finite(request.payload) || request.payload < GANTRY.payload[0] || request.payload > GANTRY.payload[1]) {
+    throw protocolError("payload must be finite and in [0, 2] kg");
   }
   if (new TextEncoder().encode(JSON.stringify(request)).byteLength > LIMITS.maxRequestBytes) {
     throw protocolError(`request must be at most ${LIMITS.maxRequestBytes} bytes`);
@@ -67,7 +77,7 @@ export function validateTeachSteps(steps) {
 
 export function validateForecastResult(result, request) {
   if (!result || typeof result !== "object" || Array.isArray(result) || result.schema !== SCHEMA) {
-    throw protocolError("forecast result schema must be 1", "invalid_response");
+    throw protocolError(`forecast result schema must be ${SCHEMA}`, "invalid_response");
   }
   const { branches, horizon } = result;
   if (!Number.isInteger(horizon) || horizon < 1 || horizon > LIMITS.maxHorizon ||
@@ -98,8 +108,8 @@ export function validateForecastResult(result, request) {
     }
     branchIds.add(branch.id);
   }
-  if (!branches.every((branch) => ["coast", "thrust", "brake"].includes(branch.id)) ||
-      !["coast", "thrust", "brake"].every((id) => branchIds.has(id))) {
+  if (!branches.every((branch) => BRANCH_IDS.includes(branch.id)) ||
+      !BRANCH_IDS.every((id) => branchIds.has(id))) {
     throw protocolError("forecast result omits a required branch", "invalid_response");
   }
   return result;

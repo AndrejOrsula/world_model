@@ -11,8 +11,8 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [[bin]]
-name = "syntheticglider"
-path = "src/bin/syntheticglider.rs"
+name = "syntheticgantry"
+path = "src/bin/syntheticgantry.rs"
 
 [features]
 default = ["flex", "training", "checkpoint"]

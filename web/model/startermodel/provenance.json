@@ -1,13 +1,13 @@
 {
   "schema": 1,
   "generator": "world_model_web::training_data::generate_batch",
-  "generator_version": 2,
+  "generator_version": 3,
   "training_seed": 20261026,
   "training_updates": 1200,
   "episodes_per_update": 24,
   "transitions_per_episode": 24,
-  "model_config": "{\"family\":\"dynamics\",\"hidden\":32,\"latent\":16,\"observationDim\":3,\"observationFeatures\":[\"relative position\",\"velocity\",\"drag\"],\"actionDim\":1,\"actionFeatures\":[\"normalized force\"],\"trained\":true,\"updates\":1200}",
-  "recipe": "dynamics_controlled_reconstruction_kl_v1_relative_position_free_bits_0.1_balance_1.0_scale_0.2",
+  "model_config": "{\"family\":\"dynamics\",\"hidden\":48,\"latent\":128,\"observationDim\":5,\"observationFeatures\":[\"displacement from start (dm)\",\"velocity\",\"inverse moving mass\",\"travel limit (m)\",\"start position (travel)\"],\"actionDim\":1,\"actionFeatures\":[\"normalized motor command\"],\"trained\":true,\"updates\":1200}",
+  "recipe": "dynamics_controlled_reconstruction_kl_v1_gantry_displacement_dm_start_conditioned_free_bits_0.1_balance_1.0_scale_0.2",
   "deterministic_replay": true,
   "checkpoint_roundtrip": true,
   "minimum_relative_improvement_h1_h4_h8": 0.15,
@@ -18,33 +18,33 @@
     "horizons": [
       {
         "horizon": 1,
-        "rmse": 0.036181066,
-        "persistence_rmse": 0.06505156,
-        "relative_improvement": 0.44380945
+        "rmse": 0.007224836,
+        "persistence_rmse": 0.015580657,
+        "relative_improvement": 0.5362945
       },
       {
         "horizon": 4,
-        "rmse": 0.081507735,
-        "persistence_rmse": 0.26469883,
-        "relative_improvement": 0.6920737
+        "rmse": 0.029936984,
+        "persistence_rmse": 0.10087254,
+        "relative_improvement": 0.70321965
       },
       {
         "horizon": 8,
-        "rmse": 0.20008065,
-        "persistence_rmse": 0.59927475,
-        "relative_improvement": 0.6661287
+        "rmse": 0.060484633,
+        "persistence_rmse": 0.2443472,
+        "relative_improvement": 0.7524644
       },
       {
         "horizon": 16,
-        "rmse": 0.82735175,
-        "persistence_rmse": 1.5334703,
-        "relative_improvement": 0.46047097
+        "rmse": 0.120532334,
+        "persistence_rmse": 0.46612364,
+        "relative_improvement": 0.7414155
       },
       {
         "horizon": 24,
-        "rmse": 1.8930379,
-        "persistence_rmse": 2.726436,
-        "relative_improvement": 0.30567306
+        "rmse": 0.19499637,
+        "persistence_rmse": 0.5640514,
+        "relative_improvement": 0.65429324
       }
     ],
     "action_response_sign_accuracy_h4": 1.0,
@@ -55,23 +55,23 @@
   "artifacts": [
     {
       "path": "manifest.json",
-      "bytes": 2827,
-      "sha256": "4cfc6ec3d6356f2af21271984c71289bb658bd37f3267f123c430b20cdd7e7d1"
+      "bytes": 2846,
+      "sha256": "72674a7cfe5162ec274addd3c27555e915976071775c633805e4b105c8b60e8e"
     },
     {
       "path": "weights.bin",
-      "bytes": 62876,
-      "sha256": "4b0b94c216799e4aef14bced0598145145c9d9b40a9a71a297d7efb1d246af17"
+      "bytes": 297492,
+      "sha256": "8f05d1952d9a27be890eed21038d40bfba909ca02685da0c5b2be4d2b2b27a69"
     },
     {
       "path": "trainer.json",
       "bytes": 1408,
-      "sha256": "85ae8e904d3eda95c8022fcce7fd81d629185bd71017234596f5c57db0b83fb3"
+      "sha256": "129b60e4731e0926fb44fa9c9a6842c2c471ac1619ad17edd541032b15c5a8c8"
     },
     {
       "path": "optimizer.bin",
-      "bytes": 106624,
-      "sha256": "986a5d07d89a51ae7bcc1c4be97fcd4388953c6094e8d3e4b084999ed793f7ae"
+      "bytes": 462016,
+      "sha256": "64e7d3e17637eb06eb079ffb02baa2bb1585ffba58e1febe985ce057c8309814"
     }
   ]
 }

@@ -1,7 +1,7 @@
 const DARK_PALETTE = {
   observed: "#70c6b0",
   coast: "#b2bdc5",
-  thrust: "#efb552",
+  command: "#efb552",
   brake: "#ec766c",
   persistence: "#a5a0b5",
   text: "#dce7e2",
@@ -9,14 +9,14 @@ const DARK_PALETTE = {
 const LIGHT_PALETTE = {
   observed: "#28735f",
   coast: "#596974",
-  thrust: "#93620a",
+  command: "#93620a",
   brake: "#a94742",
   persistence: "#746d88",
   text: "#263638",
 };
 
 const finiteRow = (row) => Array.isArray(row) && row.length >= 2 && Number.isFinite(row[0]) && Number.isFinite(row[1]);
-const colorFor = (id, palette) => id === "coast" ? palette.coast : id === "brake" ? palette.brake : palette.thrust;
+const colorFor = (id, palette) => id === "coast" ? palette.coast : id === "brake" ? palette.brake : palette.command;
 
 function canvasSize(canvas) {
   const rect = canvas.getBoundingClientRect();
@@ -32,28 +32,88 @@ function canvasSize(canvas) {
   return { context, width: rect.width, height: rect.height };
 }
 
-function collectPoints(result) {
-  const points = [];
-  for (const row of result?.history || []) if (finiteRow(row)) points.push(row);
-  for (const branch of result?.branches || []) {
-    for (const row of branch.predicted || []) if (finiteRow(row)) points.push(row);
-    for (const row of branch.truth || []) if (finiteRow(row)) points.push(row);
-  }
-  if (!points.length && finiteRow(result?.initial)) points.push(result.initial);
-  return points;
+// Gantry geometry in metres; travel mirrors web/model/src/simulator.rs.
+const TRAVEL = [0.6, 0.35];
+const RAIL_OFFSET = 0.075;
+const MARGIN = 0.15;
+const HEAD = 0.055;
+
+const MACHINE = {
+  dark: { plate: "#1c2422", rail: "#5d6b68", beam: "#8b9895", stop: "#ec766c", grid: "rgba(220,231,226,.07)", envelope: "rgba(220,231,226,.28)", head: "#dce7e2", payload: "#c99a5b" },
+  light: { plate: "#eef1ee", rail: "#93a09c", beam: "#6f7d79", stop: "#a94742", grid: "rgba(38,54,56,.08)", envelope: "rgba(38,54,56,.32)", head: "#263638", payload: "#9a6a2c" },
+};
+
+/** Fixed top-down projection of the machine: the workspace never rescales between forecasts. */
+function project(width, height) {
+  const spanX = 2 * (TRAVEL[0] + MARGIN);
+  const spanY = 2 * (TRAVEL[1] + MARGIN);
+  const scale = Math.min((width - 24) / spanX, (height - 24) / spanY);
+  const at = ([x, y]) => [width / 2 + x * scale, height / 2 - y * scale];
+  at.scale = scale;
+  return at;
 }
 
-function project(points, width, height) {
-  const xs = points.map((row) => row[0]);
-  const ys = points.map((row) => row[1]);
-  let minX = Math.min(...xs), maxX = Math.max(...xs);
-  let minY = Math.min(...ys), maxY = Math.max(...ys);
-  const spanX = Math.max(maxX - minX, 1.7);
-  const spanY = Math.max(maxY - minY, 1.3);
-  const scale = Math.min((width - 66) / spanX, (height - 48) / spanY);
-  const cx = (minX + maxX) / 2;
-  const cy = (minY + maxY) / 2;
-  return ([x, y]) => [width / 2 + (x - cx) * scale, height / 2 - (y - cy) * scale];
+function rect(ctx, at, x0, y0, x1, y1, fill, stroke = null, radius = 2) {
+  const [ax, ay] = at([x0, y1]);
+  const [bx, by] = at([x1, y0]);
+  ctx.beginPath();
+  ctx.roundRect(ax, ay, bx - ax, by - ay, radius);
+  if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+  if (stroke) { ctx.strokeStyle = stroke; ctx.stroke(); }
+}
+
+function drawMachine(ctx, at, machine) {
+  const [tx, ty] = TRAVEL;
+  const railY = ty + RAIL_OFFSET;
+  ctx.save();
+  rect(ctx, at, -tx - MARGIN + 0.02, -railY - 0.06, tx + MARGIN - 0.02, railY + 0.06, machine.plate, null, 10);
+  ctx.lineWidth = 1;
+  for (let x = -0.6; x <= 0.6001; x += 0.1) {
+    ctx.strokeStyle = machine.grid; ctx.beginPath();
+    const [gx, top] = at([x, ty]); const [, bottom] = at([x, -ty]);
+    ctx.moveTo(gx, top); ctx.lineTo(gx, bottom); ctx.stroke();
+  }
+  for (let y = -0.3; y <= 0.3001; y += 0.1) {
+    ctx.strokeStyle = machine.grid; ctx.beginPath();
+    const [left, gy] = at([-tx, y]); const [right] = at([tx, y]);
+    ctx.moveTo(left, gy); ctx.lineTo(right, gy); ctx.stroke();
+  }
+  ctx.setLineDash([4, 4]);
+  rect(ctx, at, -tx, -ty, tx, ty, null, machine.envelope, 1);
+  ctx.setLineDash([]);
+  for (const sign of [-1, 1]) {
+    rect(ctx, at, -tx - 0.07, sign * railY - 0.012, tx + 0.07, sign * railY + 0.012, machine.rail, null, 3);
+    for (const end of [-1, 1]) {
+      const x = end * (tx + 0.045);
+      rect(ctx, at, x - 0.012, sign * railY - 0.028, x + 0.012, sign * railY + 0.028, machine.stop, null, 2);
+    }
+  }
+  ctx.restore();
+}
+
+function drawRobot(ctx, at, machine, pose, payload, ghost = false) {
+  if (!finiteRow(pose)) return;
+  const [x, y] = pose;
+  const [, ty] = TRAVEL;
+  const railY = ty + RAIL_OFFSET;
+  ctx.save();
+  if (ghost) { ctx.globalAlpha = .9; ctx.setLineDash([3, 3]); ctx.lineWidth = 1.4; }
+  const fill = ghost ? null : machine.beam;
+  const stroke = ghost ? machine.head : null;
+  rect(ctx, at, x - 0.022, -railY - 0.02, x + 0.022, railY + 0.02, fill, stroke, 3);
+  if (!ghost) {
+    for (const sign of [-1, 1]) rect(ctx, at, x - 0.045, sign * railY - 0.03, x + 0.045, sign * railY + 0.03, machine.rail, null, 4);
+    for (const sign of [-1, 1]) {
+      const stopY = sign * (ty + 0.03);
+      rect(ctx, at, x - 0.03, stopY - 0.008, x + 0.03, stopY + 0.008, machine.stop, null, 2);
+    }
+  }
+  rect(ctx, at, x - HEAD, y - HEAD, x + HEAD, y + HEAD, ghost ? null : machine.head, ghost ? machine.head : null, 6);
+  if (!ghost && payload > 0) {
+    const side = 0.012 + 0.016 * Math.sqrt(payload);
+    rect(ctx, at, x - side, y - side, x + side, y + side, machine.payload, null, 3);
+  }
+  ctx.restore();
 }
 
 function strokePath(ctx, rows, at, color, dash, width, alpha = 1) {
@@ -87,35 +147,36 @@ function dot(ctx, point, at, color, radius, halo = false) {
   ctx.restore();
 }
 
-/** Draws only values returned by the worker, with model and simulator paths styled separately. */
-export function drawArena(canvas, result, step = 0, theme = "dark") {
+const rowAt = (rows, step) => rows?.[Math.min(step, (rows?.length || 1) - 1)];
+
+/**
+ * Draws the gantry robot top-down with worker values only: tool-head paths per branch (dashed
+ * model prediction, solid simulated robot), the simulated robot at the timeline step under the
+ * motor command, and an outlined ghost where the model predicts that tool head.
+ */
+export function drawArena(canvas, result, step = 0, theme = "dark", scene = {}) {
   const { context: ctx, width, height } = canvasSize(canvas);
   ctx.clearRect(0, 0, width, height);
   const palette = theme === "light" ? LIGHT_PALETTE : DARK_PALETTE;
-  const points = collectPoints(result);
-  if (!points.length || !result?.branches?.length) return false;
-  const at = project(points, width, height);
+  const machine = theme === "light" ? MACHINE.light : MACHINE.dark;
+  const at = project(width, height);
+  drawMachine(ctx, at, machine);
+  const origin = result?.initial || result?.history?.at(-1);
+  if (!result?.branches?.length || !finiteRow(origin)) return false;
   const history = result.history || [];
-
   if (history.length > 1) strokePath(ctx, history, at, palette.observed, [1, 5], 2.1, .92);
   for (const branch of result.branches) {
     const color = colorFor(branch.id, palette);
     strokePath(ctx, branch.truth, at, color, [], 1.8, .82);
     strokePath(ctx, branch.predicted, at, color, [6, 5], 2, .96);
-    const truth = branch.truth?.[Math.min(step, (branch.truth?.length || 1) - 1)];
-    const predicted = branch.predicted?.[Math.min(step, (branch.predicted?.length || 1) - 1)];
-    dot(ctx, truth, at, color, 2.6);
-    dot(ctx, predicted, at, color, 3.4, true);
+    dot(ctx, rowAt(branch.truth, step), at, color, 2.6);
+    dot(ctx, rowAt(branch.predicted, step), at, color, 3.4, true);
   }
-  const origin = result.initial || history.at(-1);
+  const commanded = result.branches.find((branch) => branch.id === "command") || result.branches[0];
+  const payload = Number.isFinite(scene.payload) ? scene.payload : 0;
+  drawRobot(ctx, at, machine, rowAt(commanded.truth, step), payload);
+  drawRobot(ctx, at, machine, rowAt(commanded.predicted, step), payload, true);
   dot(ctx, origin, at, palette.observed, 4.1, true);
-  const [ox, oy] = at(origin);
-  ctx.save();
-  ctx.strokeStyle = theme === "light" ? "rgba(28,45,43,.4)" : "rgba(235,245,240,.4)";
-  ctx.lineWidth = 1;
-  ctx.setLineDash([2, 4]);
-  ctx.beginPath(); ctx.arc(ox, oy, 10, 0, Math.PI * 2); ctx.stroke();
-  ctx.restore();
   return true;
 }
 

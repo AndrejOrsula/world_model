@@ -5,6 +5,7 @@ use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use world_model_web::AXES;
 use world_model_web::engine::{ForecastRequest, Lab};
 
 const DEFAULT_SEED: u64 = 20_261_026;
@@ -132,13 +133,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let provenance = Provenance {
         schema: 1,
         generator: "world_model_web::training_data::generate_batch",
-        generator_version: 2,
+        generator_version: 3,
         training_seed: args.seed,
         training_updates: lab.fitter().fit_steps(),
         episodes_per_update: world_model_web::training_data::EPISODES,
         transitions_per_episode: world_model_web::training_data::TRANSITIONS,
         model_config: serde_json::to_string(&lab.describe_value().model)?,
-        recipe: "dynamics_controlled_reconstruction_kl_v1_relative_position_free_bits_0.1_balance_1.0_scale_0.2",
+        recipe: "dynamics_controlled_reconstruction_kl_v1_gantry_displacement_dm_start_conditioned_free_bits_0.1_balance_1.0_scale_0.2",
         deterministic_replay: true,
         checkpoint_roundtrip: true,
         minimum_relative_improvement_h1_h4_h8: 0.15,
@@ -154,7 +155,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "{}",
         serde_json::json!({
             "type": "success",
-            "marker": "SYNTHETIC_GLIDER_STARTER_READY",
+            "marker": "SYNTHETIC_GANTRY_STARTER_READY",
             "output": args.output,
             "updates": lab.fitter().fit_steps(),
             "held_out": provenance.held_out,
@@ -179,8 +180,8 @@ fn verify_replay_and_snapshot(
         seed: 741,
         start: [0.25, -0.15, 0.2, -0.1],
         horizon: 8,
-        thrust: [0.75, -0.5],
-        drag: 0.9,
+        command: [0.75, -0.5],
+        payload: 0.8,
     };
     let first = world_model_web::block_on(lab.forecast(request.clone()))?;
     let replay = world_model_web::block_on(lab.forecast(request.clone()))?;
@@ -219,7 +220,7 @@ fn parse_args() -> Result<Args, Box<dyn std::error::Error>> {
             "--seed" => seed = args.next().ok_or("--seed needs a value")?.parse()?,
             "--steps" => steps = args.next().ok_or("--steps needs a value")?.parse()?,
             "--help" | "-h" => {
-                println!("syntheticglider --output DIR [--seed N] [--steps N]");
+                println!("syntheticgantry --output DIR [--seed N] [--steps N]");
                 std::process::exit(0);
             }
             other => return Err(format!("unknown argument: {other}").into()),
@@ -243,12 +244,12 @@ fn evaluate(lab: &Lab, seed: u64) -> Result<Metrics, Box<dyn std::error::Error>>
     let mut sign_accuracy = SignAccuracy::default();
     for episode in 0..HELD_OUT_EPISODES {
         let start = [
-            rng.random_range(-0.8_f32..=0.8_f32),
-            rng.random_range(-0.8_f32..=0.8_f32),
-            rng.random_range(-0.6_f32..=0.6_f32),
-            rng.random_range(-0.6_f32..=0.6_f32),
+            rng.random_range(-0.8 * AXES[0].travel..=0.8 * AXES[0].travel),
+            rng.random_range(-0.8 * AXES[1].travel..=0.8 * AXES[1].travel),
+            rng.random_range(-0.5_f32..=0.5_f32),
+            rng.random_range(-0.5_f32..=0.5_f32),
         ];
-        let thrust = [
+        let command = [
             if episode % 2 == 0 { 0.8 } else { -0.8 },
             if episode % 3 == 0 { -0.8 } else { 0.8 },
         ];
@@ -257,23 +258,23 @@ fn evaluate(lab: &Lab, seed: u64) -> Result<Metrics, Box<dyn std::error::Error>>
             seed: episode as u32,
             start,
             horizon: 24,
-            thrust,
-            drag: rng.random_range(0.8_f32..=0.97_f32),
+            command,
+            payload: rng.random_range(0.0_f32..=2.0_f32),
         }))?;
         let coast = &response.branches[0];
-        let thrust_branch = &response.branches[1];
+        let command_branch = &response.branches[1];
         for (index, horizon) in horizons.into_iter().enumerate() {
-            let prediction = thrust_branch.predicted[horizon];
-            let truth = thrust_branch.truth[horizon];
+            let prediction = command_branch.predicted[horizon];
+            let truth = command_branch.truth[horizon];
             let (model_error, persistence_error, position_count) =
                 position_squared_errors(prediction, truth, start);
             sums[index].0 += model_error;
             sums[index].1 += persistence_error;
             sums[index].2 += position_count;
         }
-        let predicted_delta = thrust_branch.predicted[4];
+        let predicted_delta = command_branch.predicted[4];
         let coast_delta = coast.predicted[4];
-        let true_delta = thrust_branch.truth[4];
+        let true_delta = command_branch.truth[4];
         let coast_truth = coast.truth[4];
         sign_accuracy.observe(predicted_delta, coast_delta, true_delta, coast_truth);
     }
@@ -328,18 +329,18 @@ struct SignAccuracy {
 impl SignAccuracy {
     fn observe(
         &mut self,
-        predicted_thrust: [f32; 4],
+        predicted_command: [f32; 4],
         predicted_coast: [f32; 4],
-        truth_thrust: [f32; 4],
+        truth_command: [f32; 4],
         truth_coast: [f32; 4],
     ) {
         for column in 0..2 {
-            let expected_change = truth_thrust[column] - truth_coast[column];
+            let expected_change = truth_command[column] - truth_coast[column];
             if expected_change.abs() <= 1e-6 {
                 continue;
             }
             self.cases += 1;
-            let predicted_change = predicted_thrust[column] - predicted_coast[column];
+            let predicted_change = predicted_command[column] - predicted_coast[column];
             if predicted_change.abs() > 1e-6
                 && predicted_change.signum() == expected_change.signum()
             {
@@ -377,6 +378,37 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), Box<dyn std::error::Err
 #[cfg(test)]
 mod metric_tests {
     use super::*;
+
+    #[test]
+    fn held_out_set_matches_the_committed_starter_evaluation() {
+        // Persistence error and the expected-response count depend only on the simulator, so
+        // an untrained lab must reproduce the committed starter's held-out set exactly.
+        let lab = Lab::with_seed(DEFAULT_SEED).expect("untrained lab");
+        let metrics = evaluate(&lab, 5_207_652_400_416_586_914).expect("held-out evaluation");
+        assert_eq!(metrics.held_out_episodes, HELD_OUT_EPISODES);
+        assert_eq!(metrics.action_response_expected_cases_h4, 96);
+        let persistence: Vec<_> = metrics
+            .horizons
+            .iter()
+            .map(|metric| (metric.horizon, metric.persistence_rmse))
+            .collect();
+        assert_eq!(
+            persistence,
+            [
+                (1, 0.015_580_657),
+                (4, 0.100_872_54),
+                (8, 0.244_347_2),
+                (16, 0.466_123_64),
+                (24, 0.564_051_4),
+            ]
+        );
+        assert!(
+            metrics
+                .horizons
+                .iter()
+                .all(|metric| metric.rmse.is_finite())
+        );
+    }
 
     #[test]
     fn position_gate_ignores_velocity_errors() {

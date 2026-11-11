@@ -25,8 +25,8 @@ MODEL = WEB / "model"
 STARTER = MODEL / "startermodel"
 LOCK = MODEL / "Cargo.lock"
 SCHEMA = "world-model-web-build-v1"
-STARTER_GENERATOR_VERSION = 2
-STARTER_RECIPE = "dynamics_controlled_reconstruction_kl_v1_relative_position_free_bits_0.1_balance_1.0_scale_0.2"
+STARTER_GENERATOR_VERSION = 3
+STARTER_RECIPE = "dynamics_controlled_reconstruction_kl_v1_gantry_displacement_dm_start_conditioned_free_bits_0.1_balance_1.0_scale_0.2"
 CSP = ("default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; "
        "img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'")
 MODEL_FILES = (
@@ -225,7 +225,7 @@ def validate_starter(directory: Path = STARTER) -> dict[str, str]:
     if (generator != "world_model_web::training_data::generate_batch"
             or isinstance(generator_version, bool)
             or generator_version != STARTER_GENERATOR_VERSION):
-        raise BuildError("starter provenance does not identify synthetic glider generator version 2")
+        raise BuildError(f"starter provenance does not identify synthetic gantry generator version {STARTER_GENERATOR_VERSION}")
     for key in ("training_seed", "training_updates", "episodes_per_update", "transitions_per_episode"):
         value = provenance.get(key)
         if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
@@ -281,7 +281,7 @@ def validate_starter(directory: Path = STARTER) -> dict[str, str]:
         raise BuildError("starter failed the recorded h4 action-response sign threshold of 95%")
     hashes = {name: sha256_file(path) for name, path in paths.items()}
     if provenance.get("recipe") != STARTER_RECIPE:
-        raise BuildError("starter provenance does not identify the qualified v2 training recipe")
+        raise BuildError("starter provenance does not identify the qualified v3 training recipe")
     if not isinstance(provenance.get("model_config"), str) or not provenance["model_config"]:
         raise BuildError("starter provenance must record its resolved model configuration")
     if provenance.get("minimum_relative_improvement_h1_h4_h8") != 0.15:

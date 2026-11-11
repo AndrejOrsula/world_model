@@ -8,9 +8,12 @@ use world_model::dynamics::{Fitter, Init, Noise, NoiseKey, Objective, Recipe, St
 
 use crate::PROTOCOL_SCHEMA;
 use crate::simulator::{
-    ACTION_LIMIT, GliderState, POSITION_LIMIT, VELOCITY_LIMIT, step as simulator_step,
+    ACTION_LIMIT, AXES, AxisState, COULOMB_FRICTION, DAMPING, DT, MOTOR_FORCE, PAYLOAD_MAX,
+    PAYLOAD_MIN, STICTION, VELOCITY_LIMIT, step as simulator_step,
 };
-use crate::training_data::{autodiff_device, generate_batch, training_config};
+use crate::training_data::{
+    DISPLACEMENT_SCALE, OBS_DIM, autodiff_device, axis_observation, generate_batch, training_config,
+};
 
 pub const MAX_REQUEST_BYTES: usize = 16 * 1024;
 pub const MAX_TRAIN_UPDATES: u64 = 2_000;
@@ -24,8 +27,10 @@ pub struct ForecastRequest {
     pub seed: u32,
     pub start: [f32; 4],
     pub horizon: usize,
-    pub thrust: [f32; 2],
-    pub drag: f32,
+    /// Normalized motor command per axis, held over the forecast.
+    pub command: [f32; 2],
+    /// Payload carried by the tool head, in kilograms.
+    pub payload: f32,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -46,7 +51,7 @@ pub struct ModelDescription {
     pub hidden: usize,
     pub latent: usize,
     pub observation_dim: usize,
-    pub observation_features: [&'static str; 3],
+    pub observation_features: [&'static str; OBS_DIM],
     pub action_dim: usize,
     pub action_features: [&'static str; 1],
     pub trained: bool,
@@ -55,12 +60,23 @@ pub struct ModelDescription {
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct SimulatorDescription {
-    pub position_step: f32,
-    pub force_scale: f32,
-    pub drag_default: f32,
-    pub position_limit: f32,
-    pub velocity_limit: f32,
+    pub plant: &'static str,
+    pub control_period_s: f32,
+    pub motor_force_n: f32,
+    pub damping_n_s_per_m: f32,
+    pub coulomb_friction_n: f32,
+    pub stiction_n: f32,
+    pub axes: [AxisDescription; 2],
+    pub payload_kg: [f32; 2],
+    pub velocity_limit_m_per_s: f32,
     pub action_limit: f32,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct AxisDescription {
+    pub name: &'static str,
+    pub travel_m: f32,
+    pub moving_mass_kg: f32,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -162,11 +178,19 @@ impl Lab {
             updates: self.fitter.fit_steps(),
             model,
             simulator: SimulatorDescription {
-                position_step: 0.2,
-                force_scale: 0.1,
-                drag_default: 0.9,
-                position_limit: POSITION_LIMIT,
-                velocity_limit: VELOCITY_LIMIT,
+                plant: "xy cartesian gantry",
+                control_period_s: DT,
+                motor_force_n: MOTOR_FORCE,
+                damping_n_s_per_m: DAMPING,
+                coulomb_friction_n: COULOMB_FRICTION,
+                stiction_n: STICTION,
+                axes: AXES.map(|axis| AxisDescription {
+                    name: axis.name,
+                    travel_m: axis.travel,
+                    moving_mass_kg: axis.mass,
+                }),
+                payload_kg: [PAYLOAD_MIN, PAYLOAD_MAX],
+                velocity_limit_m_per_s: VELOCITY_LIMIT,
                 action_limit: ACTION_LIMIT,
             },
             history_observations: 1,
@@ -179,9 +203,15 @@ impl Lab {
             hidden: self.config.hidden(),
             latent: self.config.latent_dim(),
             observation_dim: self.config.obs_dim(),
-            observation_features: ["relative position", "velocity", "drag"],
+            observation_features: [
+                "displacement from start (dm)",
+                "velocity",
+                "inverse moving mass",
+                "travel limit (m)",
+                "start position (travel)",
+            ],
             action_dim: self.config.action_dim(),
-            action_features: ["normalized force"],
+            action_features: ["normalized motor command"],
             trained: self.fitter.fit_steps() > 0,
             updates: self.fitter.fit_steps(),
         }
@@ -236,12 +266,19 @@ impl Lab {
         request: ForecastRequest,
     ) -> Result<ForecastResponse, Box<dyn std::error::Error>> {
         validate_request(&request)?;
-        let [x, y, vx, vy] = request.start;
-        let axis_observations = vec![0.0, vx, request.drag, 0.0, vy, request.drag];
+        let axis_observations: Vec<f32> = start_states(request.start)
+            .iter()
+            .zip(AXES)
+            .flat_map(|(state, axis)| {
+                axis_observation(&axis, request.payload, state.position, *state)
+            })
+            .collect();
         let model = self.fitter.model();
         let carry = model.initial_carry(NonZeroUsize::new(2).expect("two axes"))?;
-        let observation =
-            Tensor::from_data(TensorData::new(axis_observations, [2, 3]), &self.device);
+        let observation = Tensor::from_data(
+            TensorData::new(axis_observations, [2, OBS_DIM]),
+            &self.device,
+        );
         let posterior = model.observe_mean_field(&carry, observation)?;
         let plans = branch_actions(&request);
         let mut branches = Vec::with_capacity(plans.len());
@@ -259,19 +296,8 @@ impl Lab {
             {
                 return Err("dynamics model forecast contains a non-finite value".into());
             }
-            let mut predicted = Vec::with_capacity(request.horizon + 1);
-            predicted.push(request.start);
-            for index in 0..request.horizon {
-                let x_index = index * 3;
-                let y_index = request.horizon * 3 + index * 3;
-                predicted.push([
-                    x + predicted_observations[x_index],
-                    y + predicted_observations[y_index],
-                    predicted_observations[x_index + 1],
-                    predicted_observations[y_index + 1],
-                ]);
-            }
-            let truth = simulate_truth(request.start, request.drag, &actions);
+            let predicted = predicted_states(request.start, &predicted_observations);
+            let truth = simulate_truth(request.start, request.payload, &actions);
             let (error, rmse, persistence_rmse) = score_branch(&predicted, &truth);
             branches.push(ForecastBranch {
                 id,
@@ -364,6 +390,12 @@ fn parse_request(request_json: &str) -> Result<ForecastRequest, Box<dyn std::err
 }
 
 pub fn validate_request(request: &ForecastRequest) -> Result<(), &'static str> {
+    validate_request_form(request)?;
+    validate_gantry_bounds(request)
+}
+
+/// Schema, horizon and finiteness: what any forecast request must satisfy.
+fn validate_request_form(request: &ForecastRequest) -> Result<(), &'static str> {
     if request.schema != PROTOCOL_SCHEMA {
         return Err("unsupported forecast schema");
     }
@@ -371,41 +403,82 @@ pub fn validate_request(request: &ForecastRequest) -> Result<(), &'static str> {
         return Err("horizon must be in 1..=24");
     }
     if request.start.iter().any(|value| !value.is_finite())
-        || request.thrust.iter().any(|value| !value.is_finite())
-        || !request.drag.is_finite()
+        || request.command.iter().any(|value| !value.is_finite())
+        || !request.payload.is_finite()
     {
         return Err("forecast values must be finite");
     }
-    if request.start[0].abs() > POSITION_LIMIT || request.start[1].abs() > POSITION_LIMIT {
-        return Err("position exceeds simulator bounds");
+    Ok(())
+}
+
+/// The physical envelope of the gantry: travel, speed, motor command and payload.
+fn validate_gantry_bounds(request: &ForecastRequest) -> Result<(), &'static str> {
+    if request.start[0].abs() > AXES[0].travel || request.start[1].abs() > AXES[1].travel {
+        return Err("position is outside the gantry travel");
     }
     if request.start[2].abs() > VELOCITY_LIMIT || request.start[3].abs() > VELOCITY_LIMIT {
         return Err("velocity exceeds simulator bounds");
     }
     if request
-        .thrust
+        .command
         .iter()
         .any(|value| value.abs() > ACTION_LIMIT)
     {
-        return Err("thrust exceeds action bounds");
+        return Err("motor command exceeds action bounds");
     }
-    if !(0.75..=0.98).contains(&request.drag) {
-        return Err("drag must be in 0.75..=0.98");
+    if !(PAYLOAD_MIN..=PAYLOAD_MAX).contains(&request.payload) {
+        return Err("payload must be in 0..=2 kg");
     }
     Ok(())
 }
 
-fn branch_actions(request: &ForecastRequest) -> [(&'static str, Vec<[f32; 2]>); 3] {
-    let coast = vec![[0.0, 0.0]; request.horizon];
-    let thrust = vec![request.thrust; request.horizon];
-    let brake = (0..request.horizon)
-        .map(|_| [brake_force(request.start[2]), brake_force(request.start[3])])
-        .collect();
-    [("coast", coast), ("thrust", thrust), ("brake", brake)]
+/// Decodes the model's per-axis observations (x rows, then y rows) into gantry states,
+/// adding each axis's predicted displacement back onto its measured start.
+fn predicted_states(start: [f32; 4], observations: &[f32]) -> Vec<[f32; 4]> {
+    let horizon = observations.len() / (2 * OBS_DIM);
+    let (x_rows, y_rows) = observations.split_at(horizon * OBS_DIM);
+    let (x_rows, y_rows) = (
+        x_rows.as_chunks::<OBS_DIM>().0,
+        y_rows.as_chunks::<OBS_DIM>().0,
+    );
+    let mut states = Vec::with_capacity(horizon + 1);
+    states.push(start);
+    for (x_row, y_row) in x_rows.iter().zip(y_rows) {
+        states.push([
+            start[0] + x_row[0] / DISPLACEMENT_SCALE,
+            start[1] + y_row[0] / DISPLACEMENT_SCALE,
+            x_row[1],
+            y_row[1],
+        ]);
+    }
+    states
 }
 
-fn brake_force(velocity: f32) -> f32 {
-    -velocity.signum()
+fn branch_actions(request: &ForecastRequest) -> [(&'static str, Vec<[f32; 2]>); 3] {
+    let coast = vec![[0.0, 0.0]; request.horizon];
+    let command = vec![request.command; request.horizon];
+    let brake = brake_actions(request.start, request.payload, request.horizon);
+    [("coast", coast), ("command", command), ("brake", brake)]
+}
+
+/// The brake controller's commands as it runs on the plant: full reverse on each moving axis
+/// while one more step would not reverse it, then release so friction finishes the stop.
+fn brake_actions(start: [f32; 4], payload: f32, horizon: usize) -> Vec<[f32; 2]> {
+    let mut states = start_states(start);
+    (0..horizon)
+        .map(|_| {
+            let mut commands = [0.0; 2];
+            for ((state, axis), command) in states.iter_mut().zip(&AXES).zip(&mut commands) {
+                let reverse = -state.velocity.signum();
+                let braked = simulator_step(axis, payload, *state, reverse);
+                if braked.velocity * state.velocity > 0.0 {
+                    *command = reverse;
+                }
+                *state = simulator_step(axis, payload, *state, *command);
+            }
+            commands
+        })
+        .collect()
 }
 
 fn actions_to_tensor(actions: &[[f32; 2]], device: &burn::tensor::Device) -> Tensor<3> {
@@ -419,20 +492,21 @@ fn actions_to_tensor(actions: &[[f32; 2]], device: &burn::tensor::Device) -> Ten
     Tensor::from_data(TensorData::new(values, [2, horizon, 1]), device)
 }
 
-fn simulate_truth(start: [f32; 4], drag: f32, actions: &[[f32; 2]]) -> Vec<[f32; 4]> {
-    let mut x = GliderState {
-        position: start[0],
-        velocity: start[2],
-    };
-    let mut y = GliderState {
-        position: start[1],
-        velocity: start[3],
-    };
+/// Splits the `[x, y, vx, vy]` wire state into per-axis states in [`AXES`] order.
+fn start_states(start: [f32; 4]) -> [AxisState; 2] {
+    [0, 1].map(|axis| AxisState {
+        position: start[axis],
+        velocity: start[axis + 2],
+    })
+}
+
+fn simulate_truth(start: [f32; 4], payload: f32, actions: &[[f32; 2]]) -> Vec<[f32; 4]> {
+    let [mut x, mut y] = start_states(start);
     let mut rows = Vec::with_capacity(actions.len() + 1);
     rows.push(start);
     for [ax, ay] in actions {
-        x = simulator_step(x, *ax, drag);
-        y = simulator_step(y, *ay, drag);
+        x = simulator_step(&AXES[0], payload, x, *ax);
+        y = simulator_step(&AXES[1], payload, y, *ay);
         rows.push([x.position, y.position, x.velocity, y.velocity]);
     }
     rows
@@ -519,73 +593,131 @@ mod tests {
             seed: 3,
             start: [0.1, -0.2, 0.3, -0.4],
             horizon: 8,
-            thrust: [0.8, -0.6],
-            drag: 0.9,
+            command: [0.8, -0.6],
+            payload: 0.5,
         }
     }
 
     #[test]
-    fn forecast_request_enforces_schema_and_numeric_bounds() {
+    fn forecast_request_enforces_schema_and_gantry_bounds() {
         assert!(validate_request(&request()).is_ok());
-        let mut invalid = request();
-        invalid.horizon = 25;
-        assert!(validate_request(&invalid).is_err());
-        let mut invalid = request();
-        invalid.start[2] = f32::NAN;
-        assert!(validate_request(&invalid).is_err());
-        let mut invalid = request();
-        invalid.thrust[0] = 1.01;
-        assert!(validate_request(&invalid).is_err());
-        let mut invalid = request();
-        invalid.drag = 0.7;
-        assert!(validate_request(&invalid).is_err());
-    }
-
-    #[test]
-    fn simulator_uses_declared_inertial_transition() {
-        let next = simulator_step(
-            GliderState {
-                position: 0.4,
-                velocity: 0.5,
-            },
-            0.6,
-            0.9,
-        );
-        assert!((next.velocity - 0.51).abs() < 1e-6);
-        assert!((next.position - 0.502).abs() < 1e-6);
-    }
-
-    #[test]
-    fn translating_start_shifts_positions_without_changing_learned_motion() {
-        let lab = Lab::with_seed(57).expect("seeded dynamics model");
-        let base_request = request();
-        let mut translated_request = base_request.clone();
-        let shift = [0.3, -0.25];
-        translated_request.start[0] += shift[0];
-        translated_request.start[1] += shift[1];
-
-        let base = crate::block_on(lab.forecast(base_request)).expect("base forecast");
-        let translated =
-            crate::block_on(lab.forecast(translated_request)).expect("translated forecast");
-        for (base_branch, translated_branch) in base.branches.iter().zip(&translated.branches) {
-            assert_eq!(base_branch.actions, translated_branch.actions);
-            for (base_row, translated_row) in base_branch
-                .predicted
-                .iter()
-                .zip(&translated_branch.predicted)
-            {
-                assert!((translated_row[0] - base_row[0] - shift[0]).abs() < 1e-5);
-                assert!((translated_row[1] - base_row[1] - shift[1]).abs() < 1e-5);
-                assert!((translated_row[2] - base_row[2]).abs() < 1e-6);
-                assert!((translated_row[3] - base_row[3]).abs() < 1e-6);
-            }
-            for (base_row, translated_row) in base_branch.truth.iter().zip(&translated_branch.truth)
-            {
-                assert!((translated_row[0] - base_row[0] - shift[0]).abs() < 1e-5);
-                assert!((translated_row[1] - base_row[1] - shift[1]).abs() < 1e-5);
-                assert!((translated_row[2] - base_row[2]).abs() < 1e-6);
-                assert!((translated_row[3] - base_row[3]).abs() < 1e-6);
-            }
+        let mut edge = request();
+        edge.start[0] = AXES[0].travel;
+        edge.start[1] = -AXES[1].travel;
+        edge.payload = PAYLOAD_MAX;
+        assert!(validate_request(&edge).is_ok());
+        type Mutation = fn(&mut ForecastRequest);
+        let cases: [(Mutation, &str); 7] = [
+            (|r| r.schema = 1, "unsupported forecast schema"),
+            (|r| r.horizon = 25, "horizon must be in 1..=24"),
+            (|r| r.start[2] = f32::NAN, "forecast values must be finite"),
+            (
+                |r| r.start[1] = 0.36,
+                "position is outside the gantry travel",
+            ),
+            (|r| r.start[3] = -1.6, "velocity exceeds simulator bounds"),
+            (
+                |r| r.command[0] = 1.01,
+                "motor command exceeds action bounds",
+            ),
+            (|r| r.payload = -0.1, "payload must be in 0..=2 kg"),
+        ];
+        for (mutate, message) in cases {
+            let mut invalid = request();
+            mutate(&mut invalid);
+            assert_eq!(validate_request(&invalid), Err(message));
         }
+    }
+
+    #[test]
+    fn truth_rolls_each_axis_through_its_own_plant() {
+        let actions = vec![[1.0, -1.0]; 30];
+        let truth = simulate_truth([0.5, -0.3, 0.0, 0.0], 1.0, &actions);
+        assert_eq!(truth[0], [0.5, -0.3, 0.0, 0.0]);
+        assert_eq!(truth.len(), 31);
+        let last = truth[30];
+        assert_eq!(last, [AXES[0].travel, -AXES[1].travel, 0.0, 0.0]);
+        let first = truth[1];
+        let x = simulator_step(
+            &AXES[0],
+            1.0,
+            AxisState {
+                position: 0.5,
+                velocity: 0.0,
+            },
+            1.0,
+        );
+        let y = simulator_step(
+            &AXES[1],
+            1.0,
+            AxisState {
+                position: -0.3,
+                velocity: 0.0,
+            },
+            -1.0,
+        );
+        assert_eq!(first, [x.position, y.position, x.velocity, y.velocity]);
+    }
+
+    #[test]
+    fn predicted_displacement_is_added_to_each_axis_start() {
+        let x_rows = [[5.0, 0.7, 9.0, 9.0, 9.0], [10.0, 0.8, 9.0, 9.0, 9.0]];
+        let y_rows = [[-2.0, -0.1, 9.0, 9.0, 9.0], [-4.0, -0.2, 9.0, 9.0, 9.0]];
+        let observations: Vec<f32> = x_rows.iter().chain(&y_rows).flatten().copied().collect();
+        let start = [0.1, -0.2, 0.3, 0.4];
+        assert_eq!(
+            predicted_states(start, &observations),
+            vec![start, [0.6, -0.4, 0.7, -0.1], [1.1, -0.6, 0.8, -0.2]]
+        );
+    }
+
+    #[test]
+    fn forecast_replays_and_holds_each_branch_action() {
+        let lab = Lab::with_seed(57).expect("seeded dynamics model");
+        let first = crate::block_on(lab.forecast(request())).expect("forecast");
+        let replay = crate::block_on(lab.forecast(request())).expect("replay");
+        assert_eq!(first, replay);
+        let ids: Vec<_> = first.branches.iter().map(|branch| branch.id).collect();
+        assert_eq!(ids, ["coast", "command", "brake"]);
+        assert_eq!(first.branches[1].actions, vec![[0.8, -0.6]; 8]);
+    }
+
+    #[test]
+    fn brake_servo_stops_each_moving_axis_and_holds_a_resting_one() {
+        let lab = Lab::with_seed(57).expect("seeded dynamics model");
+        let mut moving = request();
+        moving.start = [0.0, 0.0, 0.9, -1.2];
+        moving.horizon = 24;
+        let brake = &crate::block_on(lab.forecast(moving))
+            .expect("forecast")
+            .branches[2];
+        assert_eq!(brake.actions[0], [-1.0, 1.0]);
+        for (axis, start_velocity) in [(2, 0.9_f32), (3, -1.2)] {
+            assert!(
+                brake
+                    .truth
+                    .iter()
+                    .all(|state| state[axis] * start_velocity >= 0.0),
+                "brake reversed axis {axis}"
+            );
+            assert_eq!(brake.truth[24][axis], 0.0, "axis {axis} still moving");
+        }
+        assert!(
+            brake
+                .actions
+                .iter()
+                .flatten()
+                .all(|command| command.abs() <= 1.0)
+        );
+        assert_eq!(brake.actions[23], [0.0, 0.0]);
+
+        let mut resting = request();
+        resting.start = [0.1, -0.2, 0.0, 0.0];
+        let rest = resting.start;
+        let brake = &crate::block_on(lab.forecast(resting))
+            .expect("forecast")
+            .branches[2];
+        assert_eq!(brake.actions, vec![[0.0, 0.0]; 8]);
+        assert!(brake.truth.iter().all(|state| *state == rest));
     }
 }

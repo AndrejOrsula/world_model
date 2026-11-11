@@ -120,14 +120,14 @@ class DistributionTests(unittest.TestCase):
             build.validate_starter(root)
             provenance["recipe"] = "dynamics_controlled_reconstruction_kl_v1"
             (root / "provenance.json").write_text(json.dumps(provenance), encoding="utf-8")
-            with self.assertRaisesRegex(build.BuildError, "qualified v2 training recipe"):
+            with self.assertRaisesRegex(build.BuildError, "qualified v3 training recipe"):
                 build.validate_starter(root)
             provenance["recipe"] = build.STARTER_RECIPE
             provenance["generator_version"] = 1
             (root / "provenance.json").write_text(json.dumps(provenance), encoding="utf-8")
-            with self.assertRaisesRegex(build.BuildError, "generator version 2"):
+            with self.assertRaisesRegex(build.BuildError, "generator version 3"):
                 build.validate_starter(root)
-            provenance["generator_version"] = 2
+            provenance["generator_version"] = build.STARTER_GENERATOR_VERSION
             provenance["held_out"]["horizons"][1].update({"rmse": -0.15, "relative_improvement": 1.15})
             (root / "provenance.json").write_text(json.dumps(provenance), encoding="utf-8")
             with self.assertRaisesRegex(build.BuildError, "invalid position RMSE"):
