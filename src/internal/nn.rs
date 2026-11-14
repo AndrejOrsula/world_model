@@ -333,30 +333,8 @@ impl MixedComponentDescriptor {
         }
         let mut width = 0usize;
         for part in parts {
-            let len = match *part {
-                ObservationPart::State { dim } => Some(dim),
-                ObservationPart::Pixels {
-                    channels,
-                    height,
-                    width,
-                } => channels
-                    .checked_mul(height)
-                    .and_then(|pixels| pixels.checked_mul(width)),
-            }
-            .ok_or(ConfigError::DimensionOverflow { field: "mixed" })?;
-            let positive = match *part {
-                ObservationPart::State { dim } => dim > 0,
-                ObservationPart::Pixels {
-                    channels,
-                    height,
-                    width,
-                } => channels > 0 && height > 0 && width > 0,
-            };
-            if !positive {
-                return Err(invalid("mixed", "component dimensions must be positive"));
-            }
             width = width
-                .checked_add(len)
+                .checked_add(Self::part_len(part)?)
                 .ok_or(ConfigError::DimensionOverflow { field: "mixed" })?;
         }
         if width != flat_dim {
@@ -366,6 +344,26 @@ impl MixedComponentDescriptor {
             ));
         }
         Ok(())
+    }
+
+    /// The flat width of one configured `part`: its overflow check, then its positivity check,
+    /// both reported under the configuration field `mixed`.
+    fn part_len(part: &ObservationPart) -> Result<usize, ConfigError> {
+        let (len, positive) = match *part {
+            ObservationPart::State { dim } => (dim, dim > 0),
+            ObservationPart::Pixels {
+                channels,
+                height,
+                width,
+            } => {
+                let dims = [channels, height, width];
+                (checked_product(&dims, "mixed")?, !dims.contains(&0))
+            }
+        };
+        if !positive {
+            return Err(invalid("mixed", "component dimensions must be positive"));
+        }
+        Ok(len)
     }
 
     /// The descriptors of `parts` packed end to end from offset zero. The caller has checked
@@ -405,6 +403,115 @@ impl MixedComponentDescriptor {
             } => channels * height * width,
         }
     }
+
+    /// Checks this component's own dimensions for a mixed encoder with the given `hidden` and
+    /// `latent` widths and returns `(offset, len, parameter_count)` for its branch. The offset
+    /// is returned unchecked; [`MixedEncoder::check`] checks the range.
+    fn check_branch(
+        self,
+        hidden: usize,
+        latent: usize,
+    ) -> Result<(usize, usize, usize), ConfigError> {
+        match self {
+            Self::State { offset, dim } => {
+                let count = state_branch_parameters(dim, hidden, latent)?;
+                Ok((offset, dim, count))
+            }
+            Self::Pixels {
+                offset,
+                channels,
+                height,
+                width,
+            } => {
+                let (len, count) = pixel_branch(channels, height, width, latent)?;
+                Ok((offset, len, count))
+            }
+        }
+    }
+}
+
+/// Parameter count of a mixed encoder's state branch, a `dim -> hidden -> latent` [`Mlp`], after
+/// checking that `dim` is positive.
+fn state_branch_parameters(dim: usize, hidden: usize, latent: usize) -> Result<usize, ConfigError> {
+    require_positive("mixed state dimensions", &[dim])?;
+    let first = linear_parameters(dim, hidden, "mixed parameter count")?;
+    let second = linear_parameters(hidden, latent, "mixed parameter count")?;
+    checked_sum(&[first, second], "mixed parameter count")
+}
+
+/// `(len, parameter_count)` of a mixed encoder's pixel branch: the flat width of a positive
+/// `channels x height x width` image and the parameters of its [`ConvEncoder`].
+fn pixel_branch(
+    channels: usize,
+    height: usize,
+    width: usize,
+    latent: usize,
+) -> Result<(usize, usize), ConfigError> {
+    let dims = [channels, height, width];
+    require_positive("mixed pixel dimensions", &dims)?;
+    let len = checked_product(&dims, "mixed pixel component width")?;
+    let count = pixel_branch_parameters(channels, height, width, latent)?;
+    Ok((len, count))
+}
+
+/// Parameter count of the [`ConvEncoder`] in a mixed encoder's pixel branch. The caller has
+/// checked the image dimensions.
+fn pixel_branch_parameters(
+    channels: usize,
+    height: usize,
+    width: usize,
+    latent: usize,
+) -> Result<usize, ConfigError> {
+    let h = height.div_ceil(2).div_ceil(2);
+    let w = width.div_ceil(2).div_ceil(2);
+    let head_width = checked_product(&[32, h, w], "mixed pixel derived width")?;
+    let conv1 = channels
+        .checked_mul(144)
+        .and_then(|n| n.checked_add(16))
+        .ok_or(ConfigError::DimensionOverflow {
+            field: "mixed parameter count",
+        })?;
+    let conv2 = 32 * 16 * 9 + 32;
+    let head = linear_parameters(head_width, latent, "mixed parameter count")?;
+    checked_sum(&[conv1, conv2, head], "mixed parameter count")
+}
+
+/// Parameter count of the layer that fuses `branches` latent-wide features back to one latent.
+fn fuse_parameters(branches: usize, latent: usize) -> Result<usize, ConfigError> {
+    let fuse_width = branches
+        .checked_mul(latent)
+        .ok_or(ConfigError::DimensionOverflow {
+            field: "mixed fuse width",
+        })?;
+    linear_parameters(fuse_width, latent, "mixed parameter count")
+}
+
+/// The end of a component at `offset` spanning `len` columns, given that the components before
+/// it end at `cursor`: the component must start there and end within `flat_dim`.
+fn component_end(
+    cursor: usize,
+    offset: usize,
+    len: usize,
+    flat_dim: usize,
+) -> Result<usize, ConfigError> {
+    if offset != cursor {
+        return Err(invalid(
+            "mixed component offset",
+            "components must be contiguous and ordered",
+        ));
+    }
+    let end = cursor
+        .checked_add(len)
+        .ok_or(ConfigError::DimensionOverflow {
+            field: "mixed observation width",
+        })?;
+    if end > flat_dim {
+        return Err(invalid(
+            "mixed observation width",
+            "component range exceeds flat width",
+        ));
+    }
+    Ok(end)
 }
 
 /// State branch of a mixed encoder.
@@ -465,67 +572,26 @@ impl MixedEncoder {
         if parts.is_empty() {
             return Err(invalid("mixed encoder components", "must not be empty"));
         }
+        let mut parameters = Self::check_branches(parts, flat_dim, hidden, latent)?;
+        parameters.push(fuse_parameters(parts.len(), latent)?);
+        checked_parameter_bytes(&parameters, "mixed parameter bytes")?;
+        checked_sum(&parameters, "mixed parameter bytes")
+    }
+
+    /// The parameter count of each branch in `parts` order, after checking each component and
+    /// that their ranges tile `0..flat_dim` in declaration order. The vector has room for the
+    /// fuse layer's count.
+    fn check_branches(
+        parts: &[MixedComponentDescriptor],
+        flat_dim: usize,
+        hidden: usize,
+        latent: usize,
+    ) -> Result<Vec<usize>, ConfigError> {
         let mut cursor = 0usize;
         let mut parameters = Vec::with_capacity(parts.len() + 1);
         for part in parts {
-            let (offset, len, count) = match *part {
-                MixedComponentDescriptor::State { offset, dim } => {
-                    require_positive("mixed state dimensions", &[dim])?;
-                    (
-                        offset,
-                        dim,
-                        linear_parameters(dim, hidden, "mixed parameter count")?
-                            .checked_add(linear_parameters(
-                                hidden,
-                                latent,
-                                "mixed parameter count",
-                            )?)
-                            .ok_or(ConfigError::DimensionOverflow {
-                                field: "mixed parameter count",
-                            })?,
-                    )
-                }
-                MixedComponentDescriptor::Pixels {
-                    offset,
-                    channels,
-                    height,
-                    width,
-                } => {
-                    require_positive("mixed pixel dimensions", &[channels, height, width])?;
-                    let len =
-                        checked_product(&[channels, height, width], "mixed pixel component width")?;
-                    let h = height.div_ceil(2).div_ceil(2);
-                    let w = width.div_ceil(2).div_ceil(2);
-                    let head_width = checked_product(&[32, h, w], "mixed pixel derived width")?;
-                    let conv1 = channels
-                        .checked_mul(144)
-                        .and_then(|n| n.checked_add(16))
-                        .ok_or(ConfigError::DimensionOverflow {
-                            field: "mixed parameter count",
-                        })?;
-                    let conv2 = 32 * 16 * 9 + 32;
-                    let head = linear_parameters(head_width, latent, "mixed parameter count")?;
-                    let count = checked_sum(&[conv1, conv2, head], "mixed parameter count")?;
-                    (offset, len, count)
-                }
-            };
-            if offset != cursor {
-                return Err(invalid(
-                    "mixed component offset",
-                    "components must be contiguous and ordered",
-                ));
-            }
-            cursor = cursor
-                .checked_add(len)
-                .ok_or(ConfigError::DimensionOverflow {
-                    field: "mixed observation width",
-                })?;
-            if cursor > flat_dim {
-                return Err(invalid(
-                    "mixed observation width",
-                    "component range exceeds flat width",
-                ));
-            }
+            let (offset, len, count) = part.check_branch(hidden, latent)?;
+            cursor = component_end(cursor, offset, len, flat_dim)?;
             parameters.push(count);
         }
         if cursor != flat_dim {
@@ -534,16 +600,7 @@ impl MixedEncoder {
                 "component ranges must cover flat width",
             ));
         }
-        let fuse_width = parts
-            .len()
-            .checked_mul(latent)
-            .ok_or(ConfigError::DimensionOverflow {
-                field: "mixed fuse width",
-            })?;
-        let fuse = linear_parameters(fuse_width, latent, "mixed parameter count")?;
-        parameters.push(fuse);
-        checked_parameter_bytes(&parameters, "mixed parameter bytes")?;
-        checked_sum(&parameters, "mixed parameter bytes")
+        Ok(parameters)
     }
 
     /// Builds the branches in `parts` order and then the fuse layer with Burn's initializers.
@@ -884,4 +941,231 @@ fn keyed_tensor<const D: usize>(
         })
         .collect();
     Tensor::from_data(burn::tensor::TensorData::new(values, dims), device)
+}
+
+/// Pins every refusal of [`MixedEncoder::check`] and [`MixedComponentDescriptor::check_parts`]:
+/// the error value and the order the checks run in. Neither check creates a parameter, so no
+/// device is needed. The overflow cases derive their sizes from `usize::MAX`, so they hold on
+/// every pointer width.
+#[cfg(test)]
+mod mixed_check_tests {
+    use super::{MixedComponentDescriptor, MixedEncoder, invalid};
+    use crate::config::ObservationPart;
+    use crate::error::ConfigError;
+
+    const MAX: usize = usize::MAX;
+    const ZERO: &str = "dimensions must be greater than zero";
+
+    fn overflow<T>(field: &'static str) -> Result<T, ConfigError> {
+        Err(ConfigError::DimensionOverflow { field })
+    }
+
+    fn state(offset: usize, dim: usize) -> MixedComponentDescriptor {
+        MixedComponentDescriptor::State { offset, dim }
+    }
+
+    fn pixels(
+        offset: usize,
+        channels: usize,
+        height: usize,
+        width: usize,
+    ) -> MixedComponentDescriptor {
+        MixedComponentDescriptor::Pixels {
+            offset,
+            channels,
+            height,
+            width,
+        }
+    }
+
+    fn part_pixels(channels: usize, height: usize, width: usize) -> ObservationPart {
+        ObservationPart::Pixels {
+            channels,
+            height,
+            width,
+        }
+    }
+
+    #[test]
+    fn mixed_encoder_check_counts_branch_and_fuse_parameters() {
+        // State MLP: (2*4 + 4) + (4*2 + 2) = 22. Pixels: conv1 1*144 + 16 = 160, conv2 4640,
+        // head 32*2 + 2 = 66. Fuse over two branches: (2*2)*2 + 2 = 10.
+        assert_eq!(
+            MixedEncoder::check(&[state(0, 2), pixels(2, 1, 4, 4)], 18, 4, 2),
+            Ok(22 + 160 + 4640 + 66 + 10)
+        );
+    }
+
+    #[test]
+    fn mixed_encoder_check_refuses_zero_dimensions_and_empty_components() {
+        for [flat_dim, hidden, latent] in [[0, 1, 1], [1, 0, 1], [1, 1, 0]] {
+            assert_eq!(
+                MixedEncoder::check(&[state(0, 1)], flat_dim, hidden, latent),
+                Err(invalid("mixed encoder dimensions", ZERO))
+            );
+        }
+        // The encoder dimensions are checked before the component list.
+        assert_eq!(
+            MixedEncoder::check(&[], 0, 1, 1),
+            Err(invalid("mixed encoder dimensions", ZERO))
+        );
+        assert_eq!(
+            MixedEncoder::check(&[], 1, 1, 1),
+            Err(invalid("mixed encoder components", "must not be empty"))
+        );
+        // A component is checked before its offset, so the misplaced offset is not reported.
+        assert_eq!(
+            MixedEncoder::check(&[state(1, 0)], 1, 1, 1),
+            Err(invalid("mixed state dimensions", ZERO))
+        );
+        for [channels, height, width] in [[0, 1, 1], [1, 0, 1], [1, 1, 0]] {
+            assert_eq!(
+                MixedEncoder::check(&[pixels(1, channels, height, width)], 1, 1, 1),
+                Err(invalid("mixed pixel dimensions", ZERO))
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_encoder_check_refuses_ranges_that_do_not_tile_the_flat_width() {
+        let contiguous = Err(invalid(
+            "mixed component offset",
+            "components must be contiguous and ordered",
+        ));
+        let exceeds = Err(invalid(
+            "mixed observation width",
+            "component range exceeds flat width",
+        ));
+        // A gap before the first component, a gap between two, and an overlap.
+        assert_eq!(MixedEncoder::check(&[state(1, 2)], 3, 2, 1), contiguous);
+        assert_eq!(
+            MixedEncoder::check(&[state(0, 2), state(3, 1)], 4, 2, 1),
+            contiguous
+        );
+        assert_eq!(
+            MixedEncoder::check(&[state(0, 2), pixels(1, 1, 1, 2)], 4, 2, 1),
+            contiguous
+        );
+        // The offset is checked before the range end.
+        assert_eq!(MixedEncoder::check(&[state(1, 4)], 3, 2, 1), contiguous);
+        assert_eq!(MixedEncoder::check(&[state(0, 4)], 3, 2, 1), exceeds);
+        assert_eq!(
+            MixedEncoder::check(&[state(0, 2), pixels(2, 1, 1, 2)], 3, 2, 1),
+            exceeds
+        );
+        assert_eq!(
+            MixedEncoder::check(&[state(0, 2)], 3, 2, 1),
+            Err(invalid(
+                "mixed observation width",
+                "component ranges must cover flat width",
+            ))
+        );
+        // Both components and their parameter counts are representable; only the end of the
+        // second range overflows.
+        assert_eq!(
+            MixedEncoder::check(&[state(0, MAX - 4), state(MAX - 4, 5)], MAX, 1, 1),
+            overflow("mixed observation width")
+        );
+    }
+
+    #[test]
+    fn mixed_encoder_check_reports_state_parameter_overflow() {
+        let count = overflow("mixed parameter count");
+        // First layer: MAX*1 + 1.
+        assert_eq!(MixedEncoder::check(&[state(0, MAX)], MAX, 1, 1), count);
+        // Second layer: the first holds 2*(MAX/2) weights and biases, the second (MAX/2)*3.
+        assert_eq!(MixedEncoder::check(&[state(0, 1)], 1, MAX / 2, 3), count);
+        // Their sum: MAX + 2.
+        assert_eq!(
+            MixedEncoder::check(&[state(0, MAX - 1)], MAX - 1, 1, 1),
+            count
+        );
+    }
+
+    #[test]
+    fn mixed_encoder_check_reports_pixel_overflow_by_field() {
+        let count = overflow("mixed parameter count");
+        assert_eq!(
+            MixedEncoder::check(&[pixels(0, MAX, 2, 1)], 1, 2, 1),
+            overflow("mixed pixel component width")
+        );
+        // MAX pixels are representable; the 32 head channels over a quarter of the rows are not.
+        assert_eq!(
+            MixedEncoder::check(&[pixels(0, 1, MAX, 1)], MAX, 1, 1),
+            overflow("mixed pixel derived width")
+        );
+        // First convolution: (MAX/100)*144.
+        assert_eq!(
+            MixedEncoder::check(&[pixels(0, MAX / 100, 1, 1)], MAX / 100, 1, 1),
+            count
+        );
+        // Head: 32*(MAX/16).
+        assert_eq!(
+            MixedEncoder::check(&[pixels(0, 1, 1, 1)], 1, 1, MAX / 16),
+            count
+        );
+        // The first convolution alone is representable and within 144 of MAX, so adding the
+        // second convolution's 4640 parameters overflows.
+        let channels = (MAX - 16) / 144;
+        assert_eq!(
+            MixedEncoder::check(&[pixels(0, channels, 1, 1)], channels, 1, 1),
+            count
+        );
+    }
+
+    #[test]
+    fn mixed_encoder_check_reports_fuse_and_parameter_byte_limits() {
+        // Each state branch holds 2 + 2*latent = MAX - 1 parameters; three latents overflow.
+        let thirds = [state(0, 1), state(1, 1), state(2, 1)];
+        assert_eq!(
+            MixedEncoder::check(&thirds, 3, 1, MAX / 2 - 1),
+            overflow("mixed fuse width")
+        );
+        // The fuse layer's (MAX/4)*(MAX/4) weights.
+        assert_eq!(
+            MixedEncoder::check(&[state(0, 1)], 1, 1, MAX / 4),
+            overflow("mixed parameter count")
+        );
+        // MAX/2 + 5 parameters are countable, but four bytes each are not.
+        assert_eq!(
+            MixedEncoder::check(&[state(0, MAX / 2)], MAX / 2, 1, 1),
+            overflow("mixed parameter bytes")
+        );
+        // MAX/4 parameters need 4*(MAX/4) bytes: representable, above `isize::MAX`.
+        assert_eq!(
+            MixedEncoder::check(&[state(0, MAX / 4 - 5)], MAX / 4 - 5, 1, 1),
+            Err(invalid(
+                "mixed parameter bytes",
+                "F32 parameter allocation exceeds isize::MAX bytes",
+            ))
+        );
+    }
+
+    #[test]
+    fn mixed_parts_check_reports_each_refusal_in_order() {
+        let check = MixedComponentDescriptor::check_parts;
+        let state = |dim| ObservationPart::State { dim };
+        let positive = Err(invalid("mixed", "component dimensions must be positive"));
+        let sum = Err(invalid(
+            "mixed",
+            "component widths must sum to the observation width",
+        ));
+        assert_eq!(
+            check(&[], 4),
+            Err(invalid("mixed", "must list at least one component"))
+        );
+        assert_eq!(check(&[state(0), state(4)], 4), positive);
+        for [channels, height, width] in [[0, 2, 2], [2, 0, 2], [2, 2, 0]] {
+            assert_eq!(check(&[part_pixels(channels, height, width)], 4), positive);
+        }
+        // A part's width overflow is reported before its zero dimension.
+        assert_eq!(check(&[part_pixels(MAX, 2, 0)], 4), overflow("mixed"));
+        // Parts are checked in order, so the first one's refusal wins.
+        assert_eq!(check(&[state(0), part_pixels(MAX, 2, 1)], 4), positive);
+        assert_eq!(check(&[state(MAX), state(1)], 4), overflow("mixed"));
+        let parts = [state(2), part_pixels(1, 1, 2)];
+        assert_eq!(check(&parts, 5), sum);
+        assert_eq!(check(&parts, 3), sum);
+        assert_eq!(check(&parts, 4), Ok(()));
+    }
 }

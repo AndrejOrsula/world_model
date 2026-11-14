@@ -720,4 +720,33 @@ mod tests {
         assert_eq!(brake.actions, vec![[0.0, 0.0]; 8]);
         assert!(brake.truth.iter().all(|state| *state == rest));
     }
+
+    #[test]
+    fn async_training_step_matches_the_sync_step() {
+        let mut sync_lab = Lab::with_seed(57).expect("seeded dynamics model");
+        let mut async_lab = Lab::with_seed(57).expect("seeded dynamics model");
+        let sync = sync_lab.train_step_sync().expect("sync step");
+        let async_report = crate::block_on(async_lab.train_step_async()).expect("async step");
+        assert!(async_report.trained);
+        assert_eq!(async_report.updates, 1);
+        assert_eq!(async_report, sync);
+        assert!(async_lab.describe_value().trained);
+    }
+
+    #[test]
+    fn forecast_json_accepts_a_request_at_the_byte_limit_and_refuses_one_past_it() {
+        let lab = Lab::with_seed(57).expect("seeded dynamics model");
+        let json = serde_json::to_string(&request()).expect("request JSON");
+        let at_limit = format!("{json:<MAX_REQUEST_BYTES$}");
+        assert_eq!(at_limit.len(), MAX_REQUEST_BYTES);
+        let response = crate::block_on(lab.forecast_json(&at_limit)).expect("request at the limit");
+        let expected = crate::block_on(lab.forecast(request())).expect("forecast");
+        assert_eq!(
+            response,
+            serde_json::to_string(&expected).expect("response JSON")
+        );
+        let past_limit = format!("{at_limit} ");
+        let error = crate::block_on(lab.forecast_json(&past_limit)).expect_err("over the limit");
+        assert_eq!(error.to_string(), "forecast request exceeds byte limit");
+    }
 }

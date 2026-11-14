@@ -515,46 +515,8 @@ impl Fitter {
             limits,
         )?;
         let model = Model::load_checkpoint_with_limits(&config, device, inference, limits)?;
-        let optimizer_bytes = burn::tensor::Bytes::from_bytes_vec(optimizer_bytes);
-        let (record_is_empty, record_tensors) =
-            crate::internal::record::inspect_optimizer_record(optimizer_bytes.clone())?;
-        if fit_steps == 0 && !record_is_empty {
-            return Err(crate::error::SnapshotError::OptimizerProgressMismatch {
-                fit_steps,
-                state_tensors: record_tensors,
-            });
-        }
-        let optimizer = if record_is_empty {
-            if fit_steps != 0 {
-                return Err(crate::error::SnapshotError::MissingOptimizerState {
-                    path: first_parameter_path(&model, &recipe)
-                        .unwrap_or_else(|| "<unknown>".into()),
-                });
-            }
-            AdamConfig::new().init()
-        } else {
-            let (optimizer_bytes, expected_parameters) =
-                remap_optimizer_param_ids(optimizer_bytes, &model, &recipe, &declared_paths)?;
-            let expected_tensors =
-                expected_parameters
-                    .checked_mul(2)
-                    .ok_or(crate::error::SnapshotError::Limit {
-                        what: "optimizer state count",
-                    })?;
-            let record = burn::optim::OptimizerRecord::from_bytes(optimizer_bytes)
-                .map_err(crate::error::SnapshotError::BurnRecord)?;
-            let record_tensors = record.len();
-            let optimizer = AdamConfig::new().init().load_record(record);
-            let state_tensors = optimizer.to_record().len();
-            if record_tensors != expected_tensors || state_tensors != record_tensors {
-                return Err(crate::error::SnapshotError::Optimizer {
-                    reason: format!(
-                        "optimizer state contains {state_tensors} tensors; expected {expected_tensors} for all trainable parameters"
-                    ),
-                });
-            }
-            optimizer
-        };
+        let optimizer =
+            restore_optimizer(optimizer_bytes, fit_steps, &model, &recipe, &declared_paths)?;
         Ok((
             Self {
                 model,
@@ -565,6 +527,65 @@ impl Fitter {
             rng,
         ))
     }
+}
+
+/// The optimizer for a restored `model` after `fit_steps` updates: a fresh Adam for an empty
+/// record at step zero, the record's moments for a populated one after progress. An empty record
+/// after progress and a populated one at step zero are refused.
+#[cfg(feature = "checkpoint")]
+fn restore_optimizer(
+    optimizer_bytes: Vec<u8>,
+    fit_steps: u64,
+    model: &Model,
+    recipe: &Recipe,
+    declared_paths: &[String],
+) -> Result<burn::optim::ModuleOptimizer, crate::error::SnapshotError> {
+    let optimizer_bytes = burn::tensor::Bytes::from_bytes_vec(optimizer_bytes);
+    let (record_is_empty, record_tensors) =
+        crate::internal::record::inspect_optimizer_record(optimizer_bytes.clone())?;
+    match (record_is_empty, fit_steps) {
+        (true, 0) => Ok(AdamConfig::new().init()),
+        (true, _) => Err(crate::error::SnapshotError::MissingOptimizerState {
+            path: first_parameter_path(model, recipe).unwrap_or_else(|| "<unknown>".into()),
+        }),
+        (false, 0) => Err(crate::error::SnapshotError::OptimizerProgressMismatch {
+            fit_steps,
+            state_tensors: record_tensors,
+        }),
+        (false, _) => load_optimizer_record(optimizer_bytes, model, recipe, declared_paths),
+    }
+}
+
+/// Loads a populated optimizer record after rebinding it to `model`'s parameter IDs, requiring
+/// exactly two Adam moment tensors for each parameter the rebinding expects.
+#[cfg(feature = "checkpoint")]
+fn load_optimizer_record(
+    optimizer_bytes: burn::tensor::Bytes,
+    model: &Model,
+    recipe: &Recipe,
+    declared_paths: &[String],
+) -> Result<burn::optim::ModuleOptimizer, crate::error::SnapshotError> {
+    let (optimizer_bytes, expected_parameters) =
+        remap_optimizer_param_ids(optimizer_bytes, model, recipe, declared_paths)?;
+    let expected_tensors =
+        expected_parameters
+            .checked_mul(2)
+            .ok_or(crate::error::SnapshotError::Limit {
+                what: "optimizer state count",
+            })?;
+    let record = burn::optim::OptimizerRecord::from_bytes(optimizer_bytes)
+        .map_err(crate::error::SnapshotError::BurnRecord)?;
+    let record_tensors = record.len();
+    let optimizer = AdamConfig::new().init().load_record(record);
+    let state_tensors = optimizer.to_record().len();
+    if record_tensors != expected_tensors || state_tensors != record_tensors {
+        return Err(crate::error::SnapshotError::Optimizer {
+            reason: format!(
+                "optimizer state contains {state_tensors} tensors; expected {expected_tensors} for all trainable parameters"
+            ),
+        });
+    }
+    Ok(optimizer)
 }
 
 #[cfg(feature = "checkpoint")]

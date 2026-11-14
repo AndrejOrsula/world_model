@@ -47,7 +47,8 @@ pub const DISPLACEMENT_SCALE: f32 = 10.0;
 pub fn training_config() -> Result<ResolvedConfig, Box<dyn std::error::Error>> {
     let mut layer = ConfigInput::new(OBS_DIM, ACTION_DIM);
     // One observation must carry displacement, velocity, mass, axis and start position
-    // through the posterior, so the categorical latent is wider than the glider's 4 x 4.
+    // through the posterior, so the categorical latent is 8 groups of 16 classes (latent
+    // width 128), wider than the library default of 8 x 8.
     layer.hidden = Field::Set(48);
     layer.groups = Field::Set(8);
     layer.classes = Field::Set(16);

@@ -203,58 +203,14 @@ impl ValidatedBatch {
     /// that can drive the backend's asynchronous readbacks. Tensor dimension errors are
     /// returned before readback; value errors are returned after readback.
     pub async fn try_from_device(input: DeviceTransitionBatchInput) -> Result<Self, DataError> {
-        let [batch, steps, obs_dim] = input.observations.dims();
-        let [action_batch, action_steps, action_dim] = input.actions.dims();
-        let [reward_batch, reward_steps, reward_dim] = input.rewards.dims();
-        let [continue_batch, continue_steps, continue_dim] = input.continues.dims();
-        let [mask_batch, mask_steps] = input.mask.dims();
-        if batch == 0 || steps == 0 {
-            return Err(DataError::Shape {
-                field: "batch/steps",
-                expected: vec![1],
-                actual: vec![batch.min(steps)],
-            });
-        }
-        if obs_dim == 0 {
-            return Err(DataError::Shape {
-                field: "obs_dim",
-                expected: vec![1],
-                actual: vec![0],
-            });
-        }
-        check_dense_sizes(batch, steps, obs_dim, action_dim)?;
-        for (field, actual) in [
-            ("actions", vec![action_batch, action_steps, action_dim]),
-            ("rewards", vec![reward_batch, reward_steps, reward_dim]),
-            (
-                "continues",
-                vec![continue_batch, continue_steps, continue_dim],
-            ),
-            ("mask", vec![mask_batch, mask_steps]),
-        ] {
-            let expected = if field == "actions" {
-                vec![batch, steps, action_dim]
-            } else if field == "rewards" || field == "continues" {
-                vec![batch, steps, 1]
-            } else {
-                vec![batch, steps]
-            };
-            if actual != expected {
-                return Err(DataError::Shape {
-                    field,
-                    expected,
-                    actual,
-                });
-            }
-        }
-
+        let shape = batch_device_shape(&input)?;
         let observations = readback("observations", input.observations).await?;
         let actions = readback("actions", input.actions).await?;
         let rewards = readback("rewards", input.rewards).await?;
         let continues = readback("continues", input.continues).await?;
         let mask = readback("mask", input.mask).await?;
         Self::try_from(TransitionBatchInput {
-            shape: BatchShape::new(batch, steps, obs_dim, action_dim),
+            shape,
             observations,
             actions,
             rewards,
@@ -307,58 +263,133 @@ async fn readback<const D: usize>(
 impl TryFrom<TransitionBatchInput> for ValidatedBatch {
     type Error = DataError;
     fn try_from(input: TransitionBatchInput) -> Result<Self, Self::Error> {
-        let b = input.shape.batch;
-        let t = input.shape.steps;
-        if input.shape.obs_dim == 0 {
-            return Err(DataError::Shape {
-                field: "obs_dim",
-                expected: vec![1],
-                actual: vec![0],
-            });
-        }
-        let obs_size = b
-            .checked_mul(t)
-            .and_then(|x| x.checked_mul(input.shape.obs_dim))
-            .ok_or(DataError::DimensionOverflow {
-                field: "observations",
-            })?;
-        let action_size = b
-            .checked_mul(t)
-            .and_then(|x| x.checked_mul(input.shape.action_dim))
-            .ok_or(DataError::DimensionOverflow { field: "actions" })?;
-        let scalar_size = b.checked_mul(t).ok_or(DataError::DimensionOverflow {
-            field: "batch/steps",
-        })?;
-        validate::shape("observations", vec![input.observations.len()], &[obs_size])?;
-        validate::shape("actions", vec![input.actions.len()], &[action_size])?;
-        validate::shape("rewards", vec![input.rewards.len()], &[scalar_size])?;
-        validate::shape("continues", vec![input.continues.len()], &[scalar_size])?;
-        validate::shape("mask", vec![input.mask.len()], &[scalar_size])?;
-        for (name, values) in [
-            ("observations", &input.observations),
-            ("actions", &input.actions),
-            ("rewards", &input.rewards),
-            ("continues", &input.continues),
-            ("mask", &input.mask),
-        ] {
-            validate::finite(name, values)?;
-        }
-        if b == 0 || t == 0 {
-            return Err(DataError::Shape {
-                field: "batch/steps",
-                expected: vec![1],
-                actual: vec![b.min(t)],
-            });
-        }
-        // Continuation targets are binary, as `dynamics::sequence_objective::SequenceInputs`
-        // documents and the transition path checks; the mask is binary loss weights.
-        for (field, values) in [("continues", &input.continues), ("mask", &input.mask)] {
-            if let Some(index) = values.iter().position(|x| *x != 0.0 && *x != 1.0) {
-                return Err(DataError::InvalidValue { field, index });
-            }
-        }
+        let shape = input.shape;
+        require_observation_width(shape.obs_dim)?;
+        let sizes = batch_column_sizes(shape)?;
+        validate_batch_lengths(&input, sizes)?;
+        validate_batch_finite(&input)?;
+        require_batch_and_steps(shape.batch, shape.steps)?;
+        validate_batch_binary(&input)?;
         Ok(Self(input))
     }
+}
+
+/// The compatibility batch path requires a positive observation width.
+fn require_observation_width(obs_dim: usize) -> Result<(), DataError> {
+    if obs_dim == 0 {
+        return Err(DataError::Shape {
+            field: "obs_dim",
+            expected: vec![1],
+            actual: vec![0],
+        });
+    }
+    Ok(())
+}
+
+/// The compatibility batch path reports an empty batch or sequence as one `batch/steps`
+/// dimension: `expected [1]` means at least one.
+fn require_batch_and_steps(batch: usize, steps: usize) -> Result<(), DataError> {
+    if batch == 0 || steps == 0 {
+        return Err(DataError::Shape {
+            field: "batch/steps",
+            expected: vec![1],
+            actual: vec![batch.min(steps)],
+        });
+    }
+    Ok(())
+}
+
+/// Observation, action and per-row element counts of a compatibility batch. A row count
+/// that overflows is reported against observations, the first column it sizes.
+fn batch_column_sizes(shape: BatchShape) -> Result<[usize; 3], DataError> {
+    let rows = shape
+        .batch
+        .checked_mul(shape.steps)
+        .ok_or(DataError::DimensionOverflow {
+            field: "observations",
+        })?;
+    let observations = rows
+        .checked_mul(shape.obs_dim)
+        .ok_or(DataError::DimensionOverflow {
+            field: "observations",
+        })?;
+    let actions = rows
+        .checked_mul(shape.action_dim)
+        .ok_or(DataError::DimensionOverflow { field: "actions" })?;
+    Ok([observations, actions, rows])
+}
+
+/// Each compatibility column holds exactly the element count its shape requires.
+fn validate_batch_lengths(
+    input: &TransitionBatchInput,
+    [observations, actions, rows]: [usize; 3],
+) -> Result<(), DataError> {
+    validate::shape(
+        "observations",
+        vec![input.observations.len()],
+        &[observations],
+    )?;
+    validate::shape("actions", vec![input.actions.len()], &[actions])?;
+    validate::shape("rewards", vec![input.rewards.len()], &[rows])?;
+    validate::shape("continues", vec![input.continues.len()], &[rows])?;
+    validate::shape("mask", vec![input.mask.len()], &[rows])
+}
+
+/// Every compatibility column is finite, checked in column order.
+fn validate_batch_finite(input: &TransitionBatchInput) -> Result<(), DataError> {
+    for (name, values) in [
+        ("observations", &input.observations),
+        ("actions", &input.actions),
+        ("rewards", &input.rewards),
+        ("continues", &input.continues),
+        ("mask", &input.mask),
+    ] {
+        validate::finite(name, values)?;
+    }
+    Ok(())
+}
+
+/// Continuation targets are binary, as `dynamics::sequence_objective::SequenceInputs` documents
+/// and the transition path checks; the mask is binary loss weights.
+fn validate_batch_binary(input: &TransitionBatchInput) -> Result<(), DataError> {
+    for (field, values) in [("continues", &input.continues), ("mask", &input.mask)] {
+        if let Some(index) = values.iter().position(|x| *x != 0.0 && *x != 1.0) {
+            return Err(DataError::InvalidValue { field, index });
+        }
+    }
+    Ok(())
+}
+
+/// Dense dimensions of compatibility device input: nonzero, overflow-free and consistently
+/// laid out.
+fn batch_device_shape(input: &DeviceTransitionBatchInput) -> Result<BatchShape, DataError> {
+    let [batch, steps, obs_dim] = input.observations.dims();
+    let [_, _, action_dim] = input.actions.dims();
+    require_batch_and_steps(batch, steps)?;
+    require_observation_width(obs_dim)?;
+    check_dense_sizes(batch, steps, obs_dim, action_dim)?;
+    check_batch_device_layout(input, [batch, steps, action_dim])?;
+    Ok(BatchShape::new(batch, steps, obs_dim, action_dim))
+}
+
+/// Compatibility device actions, rewards, continuations and mask share the observations'
+/// batch and step dimensions; rewards and continuations have width one.
+fn check_batch_device_layout(
+    input: &DeviceTransitionBatchInput,
+    [batch, steps, action_dim]: [usize; 3],
+) -> Result<(), DataError> {
+    validate::shape(
+        "actions",
+        input.actions.dims().to_vec(),
+        &[batch, steps, action_dim],
+    )?;
+    validate::shape("rewards", input.rewards.dims().to_vec(), &[batch, steps, 1])?;
+    validate::shape(
+        "continues",
+        input.continues.dims().to_vec(),
+        &[batch, steps, 1],
+    )?;
+    validate::shape("mask", input.mask.dims().to_vec(), &[batch, steps])
 }
 
 /// Meaning of the required action columns in the additive transition-data path.
@@ -1133,46 +1164,53 @@ fn enforce_device_data_limits(
     targets: [Option<DeviceTargetSpec<'_>>; 3],
     metadata: &TransitionMetadata,
 ) -> Result<(), DataError> {
-    let rows = shape
-        .batch
-        .checked_mul(shape.steps)
-        .ok_or(DataError::DimensionOverflow {
-            field: "batch/steps",
-        })?;
-    let mut footprint = PayloadFootprint::default();
-    footprint.add_floats(rows.checked_mul(shape.obs_dim).ok_or(
-        DataError::DimensionOverflow {
-            field: "observations",
-        },
-    )?)?;
-    footprint.add_floats(
-        rows.checked_mul(shape.action_dim)
-            .ok_or(DataError::DimensionOverflow { field: "actions" })?,
-    )?;
-    // Device validity is read back as F32 before host boolean validation.
-    footprint.add_floats(rows)?;
+    let mut footprint = device_dense_footprint(shape)?;
     for target in targets.into_iter().flatten() {
-        let expected_values =
-            target
-                .indices
-                .len()
-                .checked_mul(target.width)
-                .ok_or(DataError::DimensionOverflow {
-                    field: "packed targets",
-                })?;
-        if expected_values != target.values_len {
-            return Err(DataError::Shape {
-                field: "packed targets",
-                expected: vec![target.indices.len(), target.width],
-                actual: vec![target.values_len],
-            });
-        }
-        footprint.add_floats(target.values_len)?;
-        footprint.add_indices(target.indices.len())?;
+        add_device_target_footprint(&mut footprint, target)?;
     }
     add_schema_footprint(&mut footprint, schema)?;
     add_metadata_footprint(&mut footprint, metadata)?;
     footprint.enforce(limits)
+}
+
+/// Footprint of the dense device tensors read back as floats: observations, actions and
+/// validity.
+fn device_dense_footprint(shape: BatchShape) -> Result<PayloadFootprint, DataError> {
+    let [rows, observations, actions] =
+        check_dense_sizes(shape.batch, shape.steps, shape.obs_dim, shape.action_dim)?;
+    let mut footprint = PayloadFootprint {
+        floats: observations,
+        ..PayloadFootprint::default()
+    };
+    footprint.add_floats(actions)?;
+    // Device validity is read back as F32 before host boolean validation.
+    footprint.add_floats(rows)?;
+    Ok(footprint)
+}
+
+/// Counts one packed device target after confirming its value count matches its indices
+/// and width.
+fn add_device_target_footprint(
+    footprint: &mut PayloadFootprint,
+    target: DeviceTargetSpec<'_>,
+) -> Result<(), DataError> {
+    let expected_values =
+        target
+            .indices
+            .len()
+            .checked_mul(target.width)
+            .ok_or(DataError::DimensionOverflow {
+                field: "packed targets",
+            })?;
+    if expected_values != target.values_len {
+        return Err(DataError::Shape {
+            field: "packed targets",
+            expected: vec![target.indices.len(), target.width],
+            actual: vec![target.values_len],
+        });
+    }
+    footprint.add_floats(target.values_len)?;
+    footprint.add_indices(target.indices.len())
 }
 
 impl TryFrom<TransitionDataInput> for ValidatedTransitionBatch {
@@ -1458,13 +1496,7 @@ fn validate_action_schema_metadata(
     schema: &ActionSchema,
     action_dim: usize,
 ) -> Result<(), DataError> {
-    if schema.width() != action_dim {
-        return Err(DataError::Shape {
-            field: "action_schema",
-            expected: vec![action_dim],
-            actual: vec![schema.width()],
-        });
-    }
+    validate::shape("action_schema", vec![schema.width()], &[action_dim])?;
     match schema {
         ActionSchema::DiscreteOneHot { cardinality } if *cardinality == 0 => {
             Err(DataError::InvalidValue {
@@ -1479,36 +1511,62 @@ fn validate_action_schema_metadata(
             units,
             preprocessing,
         } => {
-            validate::shape(
-                "action_schema.lower_bounds",
-                vec![lower_bounds.len()],
-                &[action_dim],
-            )?;
-            validate::shape(
-                "action_schema.upper_bounds",
-                vec![upper_bounds.len()],
-                &[action_dim],
-            )?;
-            validate::shape("action_schema.units", vec![units.len()], &[action_dim])?;
-            validate::finite("action_schema.lower_bounds", lower_bounds)?;
-            validate::finite("action_schema.upper_bounds", upper_bounds)?;
-            if preprocessing.trim().is_empty() || units.iter().any(|unit| unit.trim().is_empty()) {
-                return Err(DataError::InvalidValue {
-                    field: "action_schema.preprocessing_or_units",
-                    index: 0,
-                });
-            }
-            for dim in 0..action_dim {
-                if lower_bounds[dim] > upper_bounds[dim] {
-                    return Err(DataError::InvalidValue {
-                        field: "action_schema.bounds",
-                        index: dim,
-                    });
-                }
-            }
-            Ok(())
+            validate_schema_columns(lower_bounds, upper_bounds, units.len(), action_dim)?;
+            validate_schema_labels(units, preprocessing)?;
+            validate_bound_order(lower_bounds, upper_bounds, action_dim)
         }
     }
+}
+
+/// A continuous schema has one finite lower bound, one finite upper bound and one unit per
+/// action dimension. Lengths are checked before values.
+fn validate_schema_columns(
+    lower_bounds: &[f32],
+    upper_bounds: &[f32],
+    unit_count: usize,
+    action_dim: usize,
+) -> Result<(), DataError> {
+    validate::shape(
+        "action_schema.lower_bounds",
+        vec![lower_bounds.len()],
+        &[action_dim],
+    )?;
+    validate::shape(
+        "action_schema.upper_bounds",
+        vec![upper_bounds.len()],
+        &[action_dim],
+    )?;
+    validate::shape("action_schema.units", vec![unit_count], &[action_dim])?;
+    validate::finite("action_schema.lower_bounds", lower_bounds)?;
+    validate::finite("action_schema.upper_bounds", upper_bounds)
+}
+
+/// A continuous schema names its preprocessing and every unit with non-blank text.
+fn validate_schema_labels(units: &[String], preprocessing: &str) -> Result<(), DataError> {
+    if preprocessing.trim().is_empty() || units.iter().any(|unit| unit.trim().is_empty()) {
+        return Err(DataError::InvalidValue {
+            field: "action_schema.preprocessing_or_units",
+            index: 0,
+        });
+    }
+    Ok(())
+}
+
+/// No lower bound exceeds its upper bound; the first inverted dimension is reported.
+fn validate_bound_order(
+    lower_bounds: &[f32],
+    upper_bounds: &[f32],
+    action_dim: usize,
+) -> Result<(), DataError> {
+    for dim in 0..action_dim {
+        if lower_bounds[dim] > upper_bounds[dim] {
+            return Err(DataError::InvalidValue {
+                field: "action_schema.bounds",
+                index: dim,
+            });
+        }
+    }
+    Ok(())
 }
 
 fn validate_packed_target(
@@ -1594,4 +1652,440 @@ fn validate_continuations(input: &TransitionDataInput) -> Result<(), DataError> 
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ActionSchema, BatchShape, DataLimits, DeviceTargetSpec, TransitionBatchInput,
+        TransitionMetadata, ValidatedBatch, enforce_device_data_limits,
+        validate_action_schema_metadata,
+    };
+    use crate::error::DataError;
+
+    /// Shape, column names and column lengths of the compatibility batch `columns` builds.
+    const SHAPE: [usize; 4] = [1, 2, 3, 2];
+    const COLUMNS: [&str; 5] = ["observations", "actions", "rewards", "continues", "mask"];
+    const LENGTHS: [usize; 5] = [6, 4, 2, 2, 2];
+
+    fn columns() -> [Vec<f32>; 5] {
+        [
+            vec![0.25; 6],
+            vec![0.5; 4],
+            vec![-1.0; 2],
+            vec![1.0, 0.0],
+            vec![-0.0, 1.0],
+        ]
+    }
+
+    fn batch(shape: [usize; 4], columns: [Vec<f32>; 5]) -> Result<ValidatedBatch, DataError> {
+        let [batch, steps, obs_dim, action_dim] = shape;
+        let [observations, actions, rewards, continues, mask] = columns;
+        ValidatedBatch::try_from(TransitionBatchInput::new(
+            BatchShape::new(batch, steps, obs_dim, action_dim),
+            observations,
+            actions,
+            rewards,
+            continues,
+            mask,
+        ))
+    }
+
+    fn shape_error(field: &'static str, expected: &[usize], actual: &[usize]) -> DataError {
+        DataError::Shape {
+            field,
+            expected: expected.to_vec(),
+            actual: actual.to_vec(),
+        }
+    }
+
+    #[test]
+    fn batch_dimension_errors_name_the_first_failing_check() {
+        // A zero observation width is reported before any size is computed.
+        for shape in [[1, 2, 0, 2], [0, 0, 0, 0], [usize::MAX, 2, 0, 1]] {
+            assert_eq!(
+                batch(shape, columns()).err(),
+                Some(shape_error("obs_dim", &[1], &[0])),
+                "{shape:?}"
+            );
+        }
+        // A row count that overflows is reported against observations, the first column it sizes.
+        for (shape, field) in [
+            ([usize::MAX, 2, 1, 1], "observations"),
+            ([usize::MAX, 2, 1, 0], "observations"),
+            ([1, 2, usize::MAX, usize::MAX], "observations"),
+            ([1, 2, 1, usize::MAX], "actions"),
+        ] {
+            assert_eq!(
+                batch(shape, columns()).err(),
+                Some(DataError::DimensionOverflow { field }),
+                "{shape:?}"
+            );
+        }
+        // Column lengths come before the batch and step counts, which then need empty columns.
+        assert_eq!(
+            batch([0, 2, 3, 2], columns()).err(),
+            Some(shape_error("observations", &[0], &[6]))
+        );
+        for shape in [[0, 2, 3, 2], [2, 0, 3, 2], [0, 0, 3, 2]] {
+            assert_eq!(
+                batch(shape, std::array::from_fn(|_| Vec::new())).err(),
+                Some(shape_error("batch/steps", &[1], &[0])),
+                "{shape:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn batch_columns_are_checked_in_order_for_length_then_finiteness_then_binary_values() {
+        let accepted = batch(SHAPE, columns()).expect("the base batch is valid");
+        assert_eq!(accepted.continues(), &[1.0, 0.0]);
+        assert_eq!(accepted.mask(), &[-0.0, 1.0]);
+        for (first, (name, len)) in COLUMNS.into_iter().zip(LENGTHS).enumerate() {
+            // Every column from `first` on is one value short; the others hold a NaN.
+            let mut short = columns();
+            for column in &mut short[..first] {
+                column[0] = f32::NAN;
+            }
+            for column in &mut short[first..] {
+                column.pop();
+            }
+            assert_eq!(
+                batch(SHAPE, short).err(),
+                Some(shape_error(name, &[len], &[len - 1])),
+                "{name} length"
+            );
+            // Every column from `first` on ends in an infinity; continuations are not binary.
+            let mut infinite = columns();
+            infinite[3][0] = 0.5;
+            for column in &mut infinite[first..] {
+                let last = column.len() - 1;
+                column[last] = f32::INFINITY;
+            }
+            assert_eq!(
+                batch(SHAPE, infinite).err(),
+                Some(DataError::NonFinite {
+                    field: name,
+                    index: len - 1
+                }),
+                "{name} finiteness"
+            );
+        }
+        let mut soft = columns();
+        soft[4][0] = 0.5;
+        assert_eq!(
+            batch(SHAPE, soft.clone()).err(),
+            Some(DataError::InvalidValue {
+                field: "mask",
+                index: 0
+            })
+        );
+        soft[3][1] = 2.0;
+        assert_eq!(
+            batch(SHAPE, soft).err(),
+            Some(DataError::InvalidValue {
+                field: "continues",
+                index: 1
+            })
+        );
+    }
+
+    fn device_limits(
+        shape: [usize; 4],
+        targets: [Option<DeviceTargetSpec<'_>>; 3],
+        limits: DataLimits,
+    ) -> Result<(), DataError> {
+        let [batch, steps, obs_dim, action_dim] = shape;
+        enforce_device_data_limits(
+            limits,
+            BatchShape::new(batch, steps, obs_dim, action_dim),
+            Some(&ActionSchema::DiscreteOneHot {
+                cardinality: action_dim,
+            }),
+            targets,
+            &TransitionMetadata::default(),
+        )
+    }
+
+    #[test]
+    fn device_limits_report_dense_overflow_in_column_order() {
+        for (shape, field) in [
+            ([usize::MAX, 2, usize::MAX, usize::MAX], "batch/steps"),
+            ([1, 2, usize::MAX, usize::MAX], "observations"),
+            ([1, 2, 1, usize::MAX], "actions"),
+            // Each count fits, but not observations plus actions, or those plus validity.
+            ([1, 1, usize::MAX, 1], "payload elements"),
+            ([1, 1, usize::MAX - 1, 1], "payload elements"),
+        ] {
+            assert_eq!(
+                device_limits(shape, [None; 3], DataLimits::default()),
+                Err(DataError::DimensionOverflow { field }),
+                "{shape:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn device_limits_check_then_count_each_packed_target() {
+        let indices = [0, 1];
+        let spec = |width, values_len| {
+            Some(DeviceTargetSpec {
+                indices: &indices,
+                width,
+                values_len,
+            })
+        };
+        let unlimited = DataLimits::default();
+        assert_eq!(
+            device_limits(SHAPE, [None, spec(usize::MAX, 0), None], unlimited),
+            Err(DataError::DimensionOverflow {
+                field: "packed targets"
+            })
+        );
+        assert_eq!(
+            device_limits(SHAPE, [None, None, spec(3, 5)], unlimited),
+            Err(shape_error("packed targets", &[2, 3], &[5]))
+        );
+        assert_eq!(
+            device_limits(SHAPE, [spec(3, 7), spec(usize::MAX, 0), None], unlimited),
+            Err(shape_error("packed targets", &[2, 3], &[7]))
+        );
+        // Twelve dense floats with validity, eight target floats and four target indices.
+        let targets = [spec(3, 6), spec(1, 2), None];
+        let bytes = 20 * size_of::<f32>() + 4 * size_of::<usize>();
+        assert_eq!(
+            device_limits(SHAPE, targets, DataLimits::new(24, bytes)),
+            Ok(())
+        );
+        assert_eq!(
+            device_limits(SHAPE, targets, DataLimits::new(23, bytes)),
+            Err(DataError::Limit {
+                what: "transition payload elements"
+            })
+        );
+        assert_eq!(
+            device_limits(SHAPE, targets, DataLimits::new(24, bytes - 1)),
+            Err(DataError::Limit {
+                what: "transition payload bytes"
+            })
+        );
+    }
+
+    fn continuous(
+        lower: &[f32],
+        upper: &[f32],
+        units: &[&str],
+        preprocessing: &str,
+    ) -> ActionSchema {
+        ActionSchema::Continuous {
+            lower_bounds: lower.to_vec(),
+            upper_bounds: upper.to_vec(),
+            units: units.iter().map(|unit| (*unit).to_owned()).collect(),
+            preprocessing: preprocessing.to_owned(),
+        }
+    }
+
+    #[test]
+    fn action_schema_metadata_reports_the_first_failing_check() {
+        let invalid = |field, index| Err(DataError::InvalidValue { field, index });
+        let non_finite = |field, index| Err(DataError::NonFinite { field, index });
+        let metres = ["m", "m"];
+        let cases = [
+            (
+                ActionSchema::DiscreteOneHot { cardinality: 3 },
+                2,
+                Err(shape_error("action_schema", &[2], &[3])),
+            ),
+            (
+                ActionSchema::DiscreteOneHot { cardinality: 0 },
+                0,
+                invalid("action_schema.cardinality", 0),
+            ),
+            (ActionSchema::DiscreteOneHot { cardinality: 2 }, 2, Ok(())),
+            // The schema width is the lower bounds' length; it is checked before the other columns.
+            (
+                continuous(&[0.0], &[1.0, 1.0, 1.0], &["m"; 3], "identity"),
+                2,
+                Err(shape_error("action_schema", &[2], &[1])),
+            ),
+            (
+                continuous(&[0.0, f32::NAN], &[1.0], &["m"], " "),
+                2,
+                Err(shape_error("action_schema.upper_bounds", &[2], &[1])),
+            ),
+            (
+                continuous(&[f32::NAN, 0.0], &[1.0, 1.0], &["m"], "identity"),
+                2,
+                Err(shape_error("action_schema.units", &[2], &[1])),
+            ),
+            (
+                continuous(&[0.0, f32::NAN], &[f32::INFINITY, 1.0], &metres, " "),
+                2,
+                non_finite("action_schema.lower_bounds", 1),
+            ),
+            (
+                continuous(&[0.0, 0.0], &[1.0, f32::INFINITY], &metres, " "),
+                2,
+                non_finite("action_schema.upper_bounds", 1),
+            ),
+            (
+                continuous(&[1.0, 1.0], &[0.0, 0.0], &metres, " \t"),
+                2,
+                invalid("action_schema.preprocessing_or_units", 0),
+            ),
+            (
+                continuous(&[1.0, 1.0], &[0.0, 0.0], &["m", " "], "identity"),
+                2,
+                invalid("action_schema.preprocessing_or_units", 0),
+            ),
+            // Equal bounds are accepted; the first inverted pair is reported.
+            (
+                continuous(&[0.0, 2.0], &[0.0, 1.0], &metres, "identity"),
+                2,
+                invalid("action_schema.bounds", 1),
+            ),
+            (
+                continuous(&[1.0, 2.0], &[0.0, 1.0], &metres, "identity"),
+                2,
+                invalid("action_schema.bounds", 0),
+            ),
+            (
+                continuous(&[-1.0, 0.0], &[1.0, 0.0], &metres, "identity"),
+                2,
+                Ok(()),
+            ),
+            (continuous(&[], &[], &[], "identity"), 0, Ok(())),
+        ];
+        for (schema, action_dim, expected) in cases {
+            assert_eq!(
+                validate_action_schema_metadata(&schema, action_dim),
+                expected,
+                "{schema:?} with action width {action_dim}"
+            );
+        }
+    }
+
+    #[cfg(feature = "flex")]
+    mod device {
+        use super::{DataError, ValidatedBatch, shape_error};
+        use crate::data::DeviceTransitionBatchInput;
+        use burn::tensor::{Device, Tensor, TensorData};
+        use std::task::{Context, Poll, Waker};
+
+        /// Flex readbacks resolve without a wake, so polling in a loop is enough.
+        fn block_on<F: Future>(future: F) -> F::Output {
+            let mut future = std::pin::pin!(future);
+            let mut context = Context::from_waker(Waker::noop());
+            loop {
+                if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
+                    return output;
+                }
+                std::thread::yield_now();
+            }
+        }
+
+        fn zeros<const D: usize>(dims: [usize; D], device: &Device) -> Tensor<D> {
+            let values = vec![0.0f32; dims.iter().product()];
+            Tensor::from_data(TensorData::new(values, dims), device)
+        }
+
+        /// Validates zero tensors shaped as observations, actions, rewards, continuations, mask.
+        fn device_batch(
+            dense: [[usize; 3]; 4],
+            mask: [usize; 2],
+        ) -> Result<ValidatedBatch, DataError> {
+            let device = Device::flex();
+            let [observations, actions, rewards, continues] =
+                dense.map(|dims| zeros(dims, &device));
+            block_on(ValidatedBatch::try_from_device(
+                DeviceTransitionBatchInput::new(
+                    observations,
+                    actions,
+                    rewards,
+                    continues,
+                    zeros(mask, &device),
+                ),
+            ))
+        }
+
+        #[test]
+        fn device_batch_dimensions_are_checked_in_order_before_readback() {
+            let accepted = device_batch([[1, 2, 4], [1, 2, 2], [1, 2, 1], [1, 2, 1]], [1, 2])
+                .expect("matching dimensions are valid");
+            assert_eq!(
+                [
+                    accepted.batch_size(),
+                    accepted.steps(),
+                    accepted.obs_dim(),
+                    accepted.action_dim()
+                ],
+                [1, 2, 4, 2]
+            );
+            let cases = [
+                // An empty batch or sequence is reported before a zero observation width.
+                (
+                    [[0, 2, 0], [0, 2, 2], [0, 2, 1], [0, 2, 1]],
+                    [0, 2],
+                    shape_error("batch/steps", &[1], &[0]),
+                ),
+                (
+                    [[2, 0, 4], [2, 0, 2], [2, 0, 1], [2, 0, 1]],
+                    [2, 0],
+                    shape_error("batch/steps", &[1], &[0]),
+                ),
+                // A zero observation width is reported before any layout mismatch.
+                (
+                    [[1, 2, 0], [1, 2, 2], [1, 2, 1], [1, 2, 1]],
+                    [1, 2],
+                    shape_error("obs_dim", &[1], &[0]),
+                ),
+                (
+                    [[1, 2, 0], [1, 1, 2], [1, 2, 1], [1, 2, 1]],
+                    [1, 2],
+                    shape_error("obs_dim", &[1], &[0]),
+                ),
+                // Layout mismatches are reported in the order actions, rewards, continues, mask.
+                (
+                    [[1, 2, 4], [1, 1, 2], [1, 2, 2], [1, 2, 1]],
+                    [1, 2],
+                    shape_error("actions", &[1, 2, 2], &[1, 1, 2]),
+                ),
+                (
+                    [[1, 2, 4], [1, 2, 2], [1, 2, 2], [1, 1, 1]],
+                    [1, 2],
+                    shape_error("rewards", &[1, 2, 1], &[1, 2, 2]),
+                ),
+                (
+                    [[1, 2, 4], [1, 2, 2], [1, 2, 1], [1, 1, 1]],
+                    [2, 1],
+                    shape_error("continues", &[1, 2, 1], &[1, 1, 1]),
+                ),
+                (
+                    [[1, 2, 4], [1, 2, 2], [1, 2, 1], [1, 2, 1]],
+                    [2, 1],
+                    shape_error("mask", &[1, 2], &[2, 1]),
+                ),
+            ];
+            for (dense, mask, expected) in cases {
+                assert_eq!(
+                    device_batch(dense, mask).err(),
+                    Some(expected),
+                    "{dense:?} with mask {mask:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn device_batch_size_overflow_is_reported_before_layout() {
+            // An empty action tensor can carry a width whose product with the rows overflows.
+            assert_eq!(
+                device_batch(
+                    [[1, 2, 4], [0, 0, usize::MAX], [1, 2, 1], [1, 2, 1]],
+                    [1, 2]
+                )
+                .err(),
+                Some(DataError::DimensionOverflow { field: "actions" })
+            );
+        }
+    }
 }
