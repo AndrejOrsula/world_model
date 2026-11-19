@@ -1,6 +1,9 @@
 #![cfg(all(feature = "flex", feature = "training"))]
 
+use std::num::NonZeroUsize;
+
 use burn::tensor::{Device, Tensor, TensorData};
+use world_model::config::Field;
 use world_model::dynamics::{ConfigInput as DynamicsConfig, Init as DynamicsInit, NoiseKey};
 
 // A central difference of an f32 loss has two error terms. Rounding each loss evaluation to within
@@ -74,17 +77,15 @@ fn assert_gradient_matches_central_difference(
 fn dynamics_mean_field_forecast_gradients_match_central_differences() {
     let device = Device::flex().autodiff();
     let mut layer = DynamicsConfig::new(3, 2);
-    layer.hidden = world_model::config::Field::Set(5);
-    layer.groups = world_model::config::Field::Set(2);
-    layer.classes = world_model::config::Field::Set(3);
-    layer.feature = world_model::config::Field::Set(5);
+    layer.hidden = Field::Set(5);
+    layer.groups = Field::Set(2);
+    layer.classes = Field::Set(3);
+    layer.feature = Field::Set(5);
     let config = DynamicsConfig::resolve_layers(&[layer]).unwrap();
     let model = config
         .build_model_with_init(&device, DynamicsInit::Keyed(NoiseKey::new(19)))
         .unwrap();
-    let carry = model
-        .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
-        .unwrap();
+    let carry = model.initial_carry(NonZeroUsize::new(1).unwrap()).unwrap();
     // Larger coordinates keep several keyed encoder ReLUs away from their kink.
     let observation_values = [1.7, -3.1, 4.3];
     let action_values = [0.28, -0.36];

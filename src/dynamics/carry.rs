@@ -1,3 +1,6 @@
+//! Recurrent state handles ([`Carry`], [`Posterior`]) and the [`WeightRevision`] that binds
+//! them to the model weights that produced them.
+
 use burn::tensor::{Device, Tensor};
 
 /// Opaque identity for one model weight state.
@@ -34,12 +37,17 @@ impl Carry {
     pub(crate) fn new(h: Tensor<2>, binding: Binding, step: u64) -> Self {
         Self { h, binding, step }
     }
+    /// Number of independent sequences in this state, the leading axis of its recurrent tensor.
     pub fn batch_size(&self) -> usize {
         self.h.dims()[0]
     }
+    /// Weight revision of the model that created this carry; it must equal the model's current
+    /// revision for the carry to be accepted.
     pub fn revision(&self) -> WeightRevision {
         self.binding.revision
     }
+    /// Whether the carry was created on an autodiff device; a model accepts it only when the
+    /// model's own device has the same mode.
     pub fn is_autodiff(&self) -> bool {
         self.binding.autodiff
     }
@@ -66,9 +74,12 @@ impl Posterior {
             step,
         }
     }
+    /// Number of independent sequences in this state, the leading axis of its latent tensors.
     pub fn batch_size(&self) -> usize {
         self.h.dims()[0]
     }
+    /// Weight revision of the model that produced this posterior; it must equal the model's
+    /// current revision for the posterior to be accepted.
     pub fn revision(&self) -> WeightRevision {
         self.binding.revision
     }

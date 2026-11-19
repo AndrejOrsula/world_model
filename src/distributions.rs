@@ -1,8 +1,8 @@
 //! Categorical sampling, KL, and continuation-loss primitives shared by the model families.
 
+use burn::tensor::{Device, Int, Tensor, TensorData, activation};
+
 use crate::error::ModelError;
-use burn::tensor::activation::{log_softmax, relu, softmax};
-use burn::tensor::{Device, Tensor, TensorData};
 
 /// Expected (soft) grouped-categorical latent: per-group class probabilities,
 /// flattened to `[batch, groups*classes]`. Differentiable and low-variance — used
@@ -11,7 +11,7 @@ use burn::tensor::{Device, Tensor, TensorData};
 /// horizon.
 pub fn soft_latent(logits: Tensor<3>) -> Tensor<2> {
     let [b, g, c] = logits.dims();
-    softmax(logits, 2).reshape([b, g * c])
+    activation::softmax(logits, 2).reshape([b, g * c])
 }
 
 /// Mix a uniform categorical into each group's softmax and flatten the result.
@@ -23,7 +23,7 @@ pub fn soft_latent_unimix(logits: Tensor<3>, unimix: f32) -> Tensor<2> {
         return soft_latent(logits);
     }
     let [b, g, c] = logits.dims();
-    let mixed = softmax(logits, 2)
+    let mixed = activation::softmax(logits, 2)
         .mul_scalar(1.0 - unimix)
         .add_scalar(unimix / c as f32);
     mixed.reshape([b, g * c])
@@ -96,7 +96,7 @@ fn sampler_dims(logits: &Tensor<3>) -> Result<[usize; 3], ModelError> {
 
 /// Per-group class probabilities, mixed with a uniform floor when `unimix > 0`.
 fn categorical_probs(logits: Tensor<3>, unimix: f32, classes: usize) -> Tensor<3> {
-    let probs = softmax(logits, 2);
+    let probs = activation::softmax(logits, 2);
     if unimix <= 0.0 {
         return probs;
     }
@@ -143,8 +143,8 @@ pub(crate) fn sample_categorical(probs: Tensor<3>, draws: Tensor<1>) -> Tensor<3
         .sum_dim(2);
     // Softmax totals can round below a high draw. Falling back to a zero-mass tail would
     // introduce impossible samples. Keep every ordinary inverse-CDF comparison unchanged.
-    let class_indices = Tensor::<1, burn::tensor::Int>::arange(0..classes as i64, &probs.device())
-        .reshape([1, 1, classes]);
+    let class_indices =
+        Tensor::<1, Int>::arange(0..classes as i64, &probs.device()).reshape([1, 1, classes]);
     // A row with no positive mass (invalid input) keeps the previous last-class fallback.
     let last_positive =
         (probs.greater_elem(0.0).int() * (class_indices.clone() + 1)).max_dim(2) - 1;
@@ -180,7 +180,7 @@ pub fn kl_balanced(
     balance: f64,
 ) -> Tensor<1> {
     balanced_kl(post_logits, prior_logits, free_bits, balance, |logits| {
-        log_softmax(logits, 2)
+        activation::log_softmax(logits, 2)
     })
 }
 
@@ -205,7 +205,7 @@ pub fn kl_balanced_unimix(
     }
     let [_, _, c] = post_logits.dims();
     balanced_kl(post_logits, prior_logits, free_bits, balance, |logits| {
-        softmax(logits, 2)
+        activation::softmax(logits, 2)
             .mul_scalar(1.0 - unimix)
             .add_scalar(unimix / c as f32)
             .log()
@@ -248,7 +248,7 @@ pub fn continue_bce(logit: Tensor<2>, target: Tensor<2>, pos_weight: f64) -> Ten
     let [batch, _] = logit.dims();
     // bce = max(l,0) - l*t + log(1 + exp(-|l|))
     let stable = logit.clone().abs().neg().exp().add_scalar(1.0).log();
-    let bce = relu(logit.clone()) - logit * target.clone() + stable;
+    let bce = activation::relu(logit.clone()) - logit * target.clone() + stable;
     // weight = 1 + (pos_weight-1)*(1-target)  -> falls weighted up
     let weight = target
         .neg()
@@ -260,17 +260,20 @@ pub fn continue_bce(logit: Tensor<2>, target: Tensor<2>, pos_weight: f64) -> Ten
 
 #[cfg(all(test, feature = "flex"))]
 mod soft_unimix_tests {
-    use super::{
-        ModelError, categorical_probs, sample_categorical, soft_latent_unimix,
-        straight_through_unimix, straight_through_unimix_async,
-    };
-    use burn::tensor::{Device, Tensor, TensorData};
-    use rand::rngs::StdRng;
-    use rand::{Rng, RngExt, SeedableRng};
     use std::future::Future;
     use std::sync::Arc;
     use std::task::{Context, Poll, Wake, Waker};
     use std::thread;
+    use std::thread::Thread;
+
+    use burn::tensor::{Device, Tensor, TensorData};
+    use rand::rngs::StdRng;
+    use rand::{Rng, RngExt, SeedableRng};
+
+    use super::{
+        ModelError, categorical_probs, sample_categorical, soft_latent_unimix,
+        straight_through_unimix, straight_through_unimix_async,
+    };
 
     #[test]
     fn categorical_row_without_positive_mass_keeps_the_last_class() {
@@ -507,7 +510,7 @@ mod soft_unimix_tests {
     }
 
     fn block_on<F: Future>(future: F) -> F::Output {
-        struct ThreadWake(thread::Thread);
+        struct ThreadWake(Thread);
         impl Wake for ThreadWake {
             fn wake(self: Arc<Self>) {
                 self.0.unpark();
@@ -532,8 +535,9 @@ mod soft_unimix_tests {
 
 #[cfg(all(test, feature = "flex"))]
 mod categorical_boundary_tests {
-    use super::sample_categorical;
     use burn::tensor::{Device, Tensor, TensorData};
+
+    use super::sample_categorical;
 
     #[test]
     fn inverse_cdf_class_boundaries_select_the_following_class() {

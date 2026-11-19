@@ -1,32 +1,55 @@
 //! model-specific snapshot DTOs, strict codecs, and checkpoint validation.
 
-use crate::error::SnapshotError;
-#[cfg(feature = "checkpoint")]
-use crate::snapshot::ACCEPTED_INFERENCE_PRODUCERS;
 #[cfg(all(feature = "training", feature = "checkpoint"))]
-use crate::snapshot::BURN_VERSION;
-#[cfg(feature = "checkpoint")]
-pub(crate) use crate::snapshot::codec::ProducerInput;
-use crate::snapshot::{Checkpoint, SnapshotLimits};
+use std::collections::BTreeSet;
 #[cfg(all(feature = "training", feature = "checkpoint"))]
-use crate::snapshot::{RngSnapshot, StreamCursor, TrainerCheckpoint, TrainerStream};
+use std::collections::HashSet;
+
 #[cfg(feature = "checkpoint")]
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "checkpoint")]
 use sha2::{Digest, Sha256};
 
 #[cfg(feature = "checkpoint")]
-use crate::config::ObservationPart;
-#[cfg(all(test, feature = "checkpoint", feature = "flex"))]
-use crate::snapshot::codec::WEIGHT_PARSES;
+use super::identity::SemanticFields;
 #[cfg(feature = "checkpoint")]
-use crate::snapshot::codec::{
-    ActionSchemaV1, ActionV1, ObservationPartV1, ObservationV1, Producer, WeightSpec, digest,
-    f32_weight_specs, hex, is_json_exact_integer, parse_json, present_option, required_option,
-    validate_hex, validate_manifest_size, validate_weights,
+use crate::config::Field;
+#[cfg(feature = "checkpoint")]
+use crate::config::ObservationPart;
+#[cfg(feature = "checkpoint")]
+use crate::data::ActionSchema;
+#[cfg(feature = "checkpoint")]
+use crate::dynamics::ConfigInput;
+#[cfg(all(feature = "training", feature = "checkpoint"))]
+use crate::dynamics::NoiseKey;
+#[cfg(all(feature = "training", feature = "checkpoint"))]
+use crate::dynamics::Recipe;
+#[cfg(feature = "checkpoint")]
+use crate::dynamics::ResolvedConfig;
+#[cfg(all(feature = "training", feature = "checkpoint"))]
+use crate::dynamics::StreamId;
+#[cfg(feature = "checkpoint")]
+use crate::error::ConfigError;
+use crate::error::SnapshotError;
+#[cfg(feature = "checkpoint")]
+use crate::internal::codec;
+#[cfg(feature = "checkpoint")]
+pub(crate) use crate::internal::codec::ProducerInput;
+#[cfg(all(test, feature = "checkpoint", feature = "flex"))]
+use crate::internal::codec::WEIGHT_PARSES;
+#[cfg(feature = "checkpoint")]
+use crate::internal::codec::{
+    ActionSchemaV1, ActionV1, ObservationPartV1, ObservationV1, Producer, WeightSpec,
 };
 #[cfg(all(feature = "training", feature = "checkpoint"))]
-use crate::snapshot::codec::{MAX_JSON_EXACT_INTEGER, MAX_TENSOR_COUNT};
+use crate::internal::codec::{MAX_JSON_EXACT_INTEGER, MAX_TENSOR_COUNT};
+#[cfg(feature = "checkpoint")]
+use crate::snapshot::ACCEPTED_INFERENCE_PRODUCERS;
+#[cfg(all(feature = "training", feature = "checkpoint"))]
+use crate::snapshot::BURN_VERSION;
+use crate::snapshot::{Checkpoint, SnapshotLimits};
+#[cfg(all(feature = "training", feature = "checkpoint"))]
+use crate::snapshot::{RngSnapshot, StreamCursor, TrainerCheckpoint, TrainerStream};
 
 const INFERENCE_FORMAT: &str = "world_model.inference";
 #[cfg(all(feature = "training", feature = "checkpoint"))]
@@ -37,9 +60,12 @@ impl Checkpoint {
     pub(crate) fn into_weights(self) -> Vec<u8> {
         self.weights
     }
+    /// The JSON manifest: format, weight revision, resolved architecture, observation and
+    /// action schemas, weight tensor specs, the weights' SHA-256 and the producer.
     pub fn manifest_json(&self) -> &str {
         &self.manifest
     }
+    /// The `SafeTensors` weights payload whose tensor metadata and SHA-256 the manifest records.
     pub fn weights(&self) -> &[u8] {
         &self.weights
     }
@@ -69,9 +95,13 @@ impl Checkpoint {
 
 #[cfg(all(feature = "training", feature = "checkpoint"))]
 impl TrainerCheckpoint {
+    /// The JSON manifest, bound to its inference checkpoint by that manifest's SHA-256 and the
+    /// weight revision; it also records the recipe, optimizer payload metadata, fit steps and
+    /// optional keyed RNG state.
     pub fn manifest_json(&self) -> &str {
         &self.manifest
     }
+    /// The serialized optimizer record, whose length and SHA-256 the manifest records.
     pub fn optimizer_bytes(&self) -> &[u8] {
         &self.optimizer
     }
@@ -102,20 +132,20 @@ pub(crate) fn validate_trainer_pair(
     inference: &Checkpoint,
     trainer_manifest: &str,
     optimizer: &[u8],
-    recipe: &crate::dynamics::Recipe,
+    recipe: &Recipe,
     limits: SnapshotLimits,
 ) -> Result<(u64, Option<RngSnapshot>, Vec<String>), SnapshotError> {
     let inference_dto =
         parse_inference_manifest(inference.manifest_json(), inference.weights(), limits)?;
     let trainer = parse_trainer_manifest(trainer_manifest, optimizer, limits)?;
-    if trainer.inference_manifest_sha256 != digest(inference.manifest_json().as_bytes())
+    if trainer.inference_manifest_sha256 != codec::digest(inference.manifest_json().as_bytes())
         || trainer.model_revision != inference_dto.model_revision
     {
         return Err(SnapshotError::ConfigMismatch);
     }
     let expected = recipe_v1(recipe);
     let expected_bytes = serde_json::to_vec(&RecipeCanonicalV1::from(&expected))?;
-    if hex(&Sha256::digest(expected_bytes)) != trainer.recipe.recipe_identity {
+    if codec::hex(&Sha256::digest(expected_bytes)) != trainer.recipe.recipe_identity {
         return Err(SnapshotError::RecipeMismatch);
     }
     Ok((
@@ -137,14 +167,14 @@ pub(crate) struct ConfigV1 {
     obs_dim: usize,
     n_actions: usize,
     action_schema: ActionSchemaV1,
-    #[serde(deserialize_with = "required_option")]
+    #[serde(deserialize_with = "codec::required_option")]
     pixel: Option<(usize, usize, usize)>,
     /// Omitted for the vector and pixel encoders, so their manifests keep their bytes; when
     /// present it must be a non-empty array (`null` is rejected: one canonical form).
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "present_option"
+        deserialize_with = "codec::present_option"
     )]
     mixed: Option<Vec<ObservationPartV1>>,
     unimix: f32,
@@ -250,9 +280,9 @@ struct AdamConfigV1 {
     beta_2: f64,
     epsilon: f64,
     amsgrad: bool,
-    #[serde(deserialize_with = "required_option")]
+    #[serde(deserialize_with = "codec::required_option")]
     weight_decay: Option<f64>,
-    #[serde(deserialize_with = "required_option")]
+    #[serde(deserialize_with = "codec::required_option")]
     grad_clipping: Option<f64>,
 }
 
@@ -307,11 +337,13 @@ impl RngStreamV1 {
 
 #[cfg(all(feature = "training", feature = "checkpoint"))]
 impl RngSnapshot {
-    pub fn try_new(
-        key: crate::dynamics::NoiseKey,
-        streams: Vec<StreamCursor>,
-    ) -> Result<Self, SnapshotError> {
-        let mut seen = std::collections::HashSet::new();
+    /// Pair `key` with the cursors of the streams drawn from it, keeping their order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SnapshotError::DuplicateRngStream`] when two cursors name the same stream.
+    pub fn try_new(key: NoiseKey, streams: Vec<StreamCursor>) -> Result<Self, SnapshotError> {
+        let mut seen = HashSet::new();
         for cursor in &streams {
             if !seen.insert(cursor.stream) {
                 return Err(SnapshotError::DuplicateRngStream {
@@ -321,9 +353,11 @@ impl RngSnapshot {
         }
         Ok(Self { key, streams })
     }
-    pub const fn key(&self) -> crate::dynamics::NoiseKey {
+    /// The key shared by every stream; the manifest stores its seed as 16 hex digits.
+    pub const fn key(&self) -> NoiseKey {
         self.key
     }
+    /// The cursors in the order given to [`Self::try_new`], each naming a distinct stream.
     pub fn streams(&self) -> &[StreamCursor] {
         &self.streams
     }
@@ -331,21 +365,19 @@ impl RngSnapshot {
 
 #[cfg(all(feature = "training", feature = "checkpoint"))]
 impl StreamCursor {
-    pub const fn new(
-        stream: TrainerStream,
-        id: crate::dynamics::StreamId,
-        next_counter: u64,
-    ) -> Self {
+    /// Unvalidated; [`RngSnapshot::try_new`] rejects two cursors for the same `stream`.
+    pub const fn new(stream: TrainerStream, id: StreamId, next_counter: u64) -> Self {
         Self {
             stream,
             id,
             next_counter,
         }
     }
+    /// The trainer stream this cursor positions, unique within one [`RngSnapshot`].
     pub const fn stream(&self) -> TrainerStream {
         self.stream
     }
-    pub const fn id(&self) -> crate::dynamics::StreamId {
+    pub const fn id(&self) -> StreamId {
         self.id
     }
     pub const fn next_counter(&self) -> u64 {
@@ -388,14 +420,14 @@ impl RngSnapshotV1 {
     }
 
     fn into_domain(self) -> Result<RngSnapshot, SnapshotError> {
-        let key = parse_hex_u64(&self.key).map(crate::dynamics::NoiseKey::new)?;
+        let key = parse_hex_u64(&self.key).map(NoiseKey::new)?;
         let streams = self
             .streams
             .into_iter()
             .map(|stream| {
                 Ok(StreamCursor::new(
                     TrainerStream::parse_wire_name(&stream.stream)?,
-                    crate::dynamics::StreamId::new(parse_hex_u64(&stream.stream_id)?),
+                    StreamId::new(parse_hex_u64(&stream.stream_id)?),
                     stream.next_counter,
                 ))
             })
@@ -405,7 +437,7 @@ impl RngSnapshotV1 {
 }
 
 #[cfg(feature = "checkpoint")]
-pub(crate) fn config_v1(config: &crate::dynamics::ResolvedConfig) -> ConfigV1 {
+pub(crate) fn config_v1(config: &ResolvedConfig) -> ConfigV1 {
     let raw = &config.raw;
     ConfigV1 {
         defaults_version: crate::dynamics::DYNAMICS_DEFAULTS_VERSION.into(),
@@ -431,12 +463,12 @@ pub(crate) fn config_v1(config: &crate::dynamics::ResolvedConfig) -> ConfigV1 {
 /// ([`SemanticFields::manifest_json_v1`](super::identity::SemanticFields::manifest_json_v1)).
 #[cfg(feature = "checkpoint")]
 pub(crate) fn semantic_identity(config: &ConfigV1) -> String {
-    let action_schema = crate::data::ActionSchema::from(&config.action_schema);
+    let action_schema = ActionSchema::from(&config.action_schema);
     let mixed = config
         .mixed
         .as_ref()
         .map(|parts| parts.iter().map(ObservationPart::from).collect::<Vec<_>>());
-    let fields = super::identity::SemanticFields {
+    let fields = SemanticFields {
         hidden: config.hidden,
         groups: config.groups,
         classes: config.classes,
@@ -450,7 +482,7 @@ pub(crate) fn semantic_identity(config: &ConfigV1) -> String {
         reward_bins: config.reward_bins,
         reward_symlog_range: config.reward_symlog_range,
     };
-    hex(&Sha256::digest(fields.manifest_json_v1().as_bytes()))
+    codec::hex(&Sha256::digest(fields.manifest_json_v1().as_bytes()))
 }
 
 /// The inference checkpoint of a model's freshly serialized `weights`. The payload is parsed and
@@ -461,12 +493,16 @@ pub(crate) fn semantic_identity(config: &ConfigV1) -> String {
 #[cfg(feature = "checkpoint")]
 pub(crate) fn inference_checkpoint(
     revision: u128,
-    config: &crate::dynamics::ResolvedConfig,
+    config: &ResolvedConfig,
     weights: Vec<u8>,
     producer: ProducerInput,
 ) -> Result<Checkpoint, SnapshotError> {
-    let specs = f32_weight_specs(validate_weights(&weights, SnapshotLimits::default())?)?;
-    let manifest = encode_inference_manifest(revision, config, specs, digest(&weights), producer)?;
+    let specs = codec::f32_weight_specs(codec::validate_weights(
+        &weights,
+        SnapshotLimits::default(),
+    )?)?;
+    let manifest =
+        encode_inference_manifest(revision, config, specs, codec::digest(&weights), producer)?;
     parse_inference_metadata(&manifest)?;
     Ok(Checkpoint { manifest, weights })
 }
@@ -476,7 +512,7 @@ pub(crate) fn inference_checkpoint(
 #[cfg(feature = "checkpoint")]
 fn encode_inference_manifest(
     revision: u128,
-    config: &crate::dynamics::ResolvedConfig,
+    config: &ResolvedConfig,
     specs: Vec<WeightSpec>,
     weights_sha256: String,
     producer: ProducerInput,
@@ -514,7 +550,7 @@ fn encode_inference_manifest(
         },
     };
     let text = serde_json::to_string(&dto)?;
-    validate_manifest_size(&text)?;
+    codec::validate_manifest_size(&text)?;
     Ok(text)
 }
 
@@ -525,11 +561,11 @@ pub(crate) fn parse_inference_manifest(
     limits: SnapshotLimits,
 ) -> Result<InferenceManifestV1, SnapshotError> {
     let dto = parse_inference_metadata(text)?;
-    let specs = validate_weights(weights, limits)?;
-    if digest(weights) != dto.weights_sha256 {
+    let specs = codec::validate_weights(weights, limits)?;
+    if codec::digest(weights) != dto.weights_sha256 {
         return Err(SnapshotError::Digest);
     }
-    if dto.weights != f32_weight_specs(specs)? {
+    if dto.weights != codec::f32_weight_specs(specs)? {
         return Err(SnapshotError::Weights {
             reason: "manifest tensor metadata does not match payload",
         });
@@ -540,8 +576,8 @@ pub(crate) fn parse_inference_manifest(
 /// Every check of [`parse_inference_manifest`] that does not read the weight payload.
 #[cfg(feature = "checkpoint")]
 fn parse_inference_metadata(text: &str) -> Result<InferenceManifestV1, SnapshotError> {
-    validate_manifest_size(text)?;
-    let dto: InferenceManifestV1 = parse_json(text)?;
+    codec::validate_manifest_size(text)?;
+    let dto: InferenceManifestV1 = codec::parse_json(text)?;
     if dto.format != INFERENCE_FORMAT {
         return Err(SnapshotError::Manifest {
             reason: "unknown inference format".into(),
@@ -550,9 +586,9 @@ fn parse_inference_metadata(text: &str) -> Result<InferenceManifestV1, SnapshotE
     if dto.format_version != FORMAT_VERSION {
         return Err(SnapshotError::Version(dto.format_version));
     }
-    validate_hex(&dto.model_revision, 32)?;
-    validate_hex(&dto.architecture.semantic_identity, 64)?;
-    validate_hex(&dto.weights_sha256, 64)?;
+    codec::validate_hex(&dto.model_revision, 32)?;
+    codec::validate_hex(&dto.architecture.semantic_identity, 64)?;
+    codec::validate_hex(&dto.weights_sha256, 64)?;
     if dto.architecture.family != "dynamics"
         || dto.architecture.output_meaning != "categorical latent, reconstructed observation"
         || dto.observation.dtype != "F32"
@@ -568,7 +604,9 @@ fn parse_inference_metadata(text: &str) -> Result<InferenceManifestV1, SnapshotE
         });
     }
     validate_config_v1(&dto.architecture.resolved_config)?;
-    if !is_json_exact_integer(dto.observation.dim) || !is_json_exact_integer(dto.action.dim) {
+    if !codec::is_json_exact_integer(dto.observation.dim)
+        || !codec::is_json_exact_integer(dto.action.dim)
+    {
         return Err(SnapshotError::Manifest {
             reason: "JSON dimensions must be below 2^53".into(),
         });
@@ -612,7 +650,9 @@ fn validate_config_v1(config: &ConfigV1) -> Result<(), SnapshotError> {
         config.reward_bins,
     ];
     if config.defaults_version != crate::dynamics::DYNAMICS_DEFAULTS_VERSION
-        || integers.iter().any(|value| !is_json_exact_integer(*value))
+        || integers
+            .iter()
+            .any(|value| !codec::is_json_exact_integer(*value))
     {
         return Err(SnapshotError::Manifest {
             reason: "invalid or unsupported resolved config".into(),
@@ -621,7 +661,7 @@ fn validate_config_v1(config: &ConfigV1) -> Result<(), SnapshotError> {
     if let Some((channels, height, width)) = config.pixel
         && [channels, height, width]
             .iter()
-            .any(|value| !is_json_exact_integer(*value))
+            .any(|value| !codec::is_json_exact_integer(*value))
     {
         return Err(SnapshotError::Manifest {
             reason: "invalid pixel dimensions".into(),
@@ -631,46 +671,42 @@ fn validate_config_v1(config: &ConfigV1) -> Result<(), SnapshotError> {
         parts
             .iter()
             .flat_map(|part| part.integers())
-            .any(|value| !is_json_exact_integer(value))
+            .any(|value| !codec::is_json_exact_integer(value))
     }) {
         return Err(SnapshotError::Manifest {
             reason: "invalid mixed components".into(),
         });
     }
-    let action_schema = crate::data::ActionSchema::from(&config.action_schema);
-    crate::dynamics::ConfigInput::resolve_layers(&[crate::dynamics::ConfigInput {
-        hidden: crate::config::Field::Set(config.hidden),
-        groups: crate::config::Field::Set(config.groups),
-        classes: crate::config::Field::Set(config.classes),
-        feature: crate::config::Field::Set(config.feature),
-        obs_dim: crate::config::Field::Set(config.obs_dim),
-        n_actions: crate::config::Field::Set(config.n_actions),
-        action_schema: crate::config::Field::Set(action_schema),
-        pixel: crate::config::Field::Set(config.pixel),
-        mixed: crate::config::Field::Set(
+    let action_schema = ActionSchema::from(&config.action_schema);
+    ConfigInput::resolve_layers(&[ConfigInput {
+        hidden: Field::Set(config.hidden),
+        groups: Field::Set(config.groups),
+        classes: Field::Set(config.classes),
+        feature: Field::Set(config.feature),
+        obs_dim: Field::Set(config.obs_dim),
+        n_actions: Field::Set(config.n_actions),
+        action_schema: Field::Set(action_schema),
+        pixel: Field::Set(config.pixel),
+        mixed: Field::Set(
             config
                 .mixed
                 .as_ref()
                 .map(|parts| parts.iter().map(ObservationPart::from).collect()),
         ),
-        unimix: crate::config::Field::Set(config.unimix),
-        reward_bins: crate::config::Field::Set(config.reward_bins),
-        reward_symlog_range: crate::config::Field::Set(config.reward_symlog_range),
+        unimix: Field::Set(config.unimix),
+        reward_bins: Field::Set(config.reward_bins),
+        reward_symlog_range: Field::Set(config.reward_symlog_range),
     }])
     .map_err(|error| {
         let reason = match error {
-            crate::error::ConfigError::Invalid {
+            ConfigError::Invalid {
                 field: "action_schema",
                 ..
             } => "invalid action schema",
-            crate::error::ConfigError::Invalid { field: "pixel", .. }
-            | crate::error::ConfigError::DimensionOverflow { field: "pixel" } => {
-                "invalid pixel dimensions"
-            }
-            crate::error::ConfigError::Invalid { field: "mixed", .. }
-            | crate::error::ConfigError::DimensionOverflow { field: "mixed" } => {
-                "invalid mixed components"
-            }
+            ConfigError::Invalid { field: "pixel", .. }
+            | ConfigError::DimensionOverflow { field: "pixel" } => "invalid pixel dimensions",
+            ConfigError::Invalid { field: "mixed", .. }
+            | ConfigError::DimensionOverflow { field: "mixed" } => "invalid mixed components",
             _ => "invalid or unsupported resolved config",
         };
         SnapshotError::Manifest {
@@ -684,7 +720,7 @@ fn validate_config_v1(config: &ConfigV1) -> Result<(), SnapshotError> {
 pub(crate) fn encode_trainer_manifest(
     inference: &str,
     revision: u128,
-    recipe: &crate::dynamics::Recipe,
+    recipe: &Recipe,
     optimizer: &[u8],
     parameter_paths: &[String],
     fit_steps: u64,
@@ -702,17 +738,17 @@ pub(crate) fn encode_trainer_manifest(
     let dto = TrainerManifestV1 {
         format: TRAINER_FORMAT.into(),
         format_version: FORMAT_VERSION,
-        inference_manifest_sha256: digest(inference.as_bytes()),
+        inference_manifest_sha256: codec::digest(inference.as_bytes()),
         model_revision: format!("{revision:032x}"),
         recipe: RecipeV1 {
-            recipe_identity: hex(&Sha256::digest(recipe_json)),
+            recipe_identity: codec::hex(&Sha256::digest(recipe_json)),
             ..recipe_dto
         },
         optimizer: OptimizerV1 {
             codec: "burnpack".into(),
             burn_version: BURN_VERSION.into(),
             len: optimizer.len(),
-            sha256: digest(optimizer),
+            sha256: codec::digest(optimizer),
             parameter_paths: parameter_paths.to_vec(),
         },
         progress: ProgressV1 { fit_steps },
@@ -720,7 +756,7 @@ pub(crate) fn encode_trainer_manifest(
     };
     validate_rng(dto.rng.as_ref())?;
     let text = serde_json::to_string(&dto)?;
-    validate_manifest_size(&text)?;
+    codec::validate_manifest_size(&text)?;
     Ok(text)
 }
 
@@ -730,13 +766,13 @@ pub(crate) fn parse_trainer_manifest(
     optimizer: &[u8],
     limits: SnapshotLimits,
 ) -> Result<TrainerManifestV1, SnapshotError> {
-    validate_manifest_size(text)?;
+    codec::validate_manifest_size(text)?;
     if optimizer.len() > limits.max_optimizer_bytes {
         return Err(SnapshotError::Limit {
             what: "optimizer bytes",
         });
     }
-    let dto: TrainerManifestV1 = parse_json(text)?;
+    let dto: TrainerManifestV1 = codec::parse_json(text)?;
     if dto.format != TRAINER_FORMAT {
         return Err(SnapshotError::Manifest {
             reason: "unknown trainer format".into(),
@@ -745,22 +781,22 @@ pub(crate) fn parse_trainer_manifest(
     if dto.format_version != FORMAT_VERSION {
         return Err(SnapshotError::Version(dto.format_version));
     }
-    validate_hex(&dto.inference_manifest_sha256, 64)?;
-    validate_hex(&dto.model_revision, 32)?;
-    validate_hex(&dto.recipe.recipe_identity, 64)?;
+    codec::validate_hex(&dto.inference_manifest_sha256, 64)?;
+    codec::validate_hex(&dto.model_revision, 32)?;
+    codec::validate_hex(&dto.recipe.recipe_identity, 64)?;
     if dto.optimizer.codec != "burnpack" || dto.optimizer.burn_version != BURN_VERSION {
         return Err(SnapshotError::Manifest {
             reason: "unsupported optimizer codec or Burn version".into(),
         });
     }
-    validate_hex(&dto.optimizer.sha256, 64)?;
-    if dto.optimizer.len != optimizer.len() || dto.optimizer.sha256 != digest(optimizer) {
+    codec::validate_hex(&dto.optimizer.sha256, 64)?;
+    if dto.optimizer.len != optimizer.len() || dto.optimizer.sha256 != codec::digest(optimizer) {
         return Err(SnapshotError::Digest);
     }
     validate_optimizer_paths(&dto.optimizer.parameter_paths, dto.progress.fit_steps)?;
     validate_recipe(&dto.recipe)?;
     let canonical_recipe = serde_json::to_vec(&RecipeCanonicalV1::from(&dto.recipe))?;
-    if hex(&Sha256::digest(canonical_recipe)) != dto.recipe.recipe_identity {
+    if codec::hex(&Sha256::digest(canonical_recipe)) != dto.recipe.recipe_identity {
         return Err(SnapshotError::RecipeMismatch);
     }
     validate_rng(dto.rng.as_ref())?;
@@ -790,7 +826,7 @@ fn validate_optimizer_paths(paths: &[String], fit_steps: u64) -> Result<(), Snap
 }
 
 #[cfg(all(feature = "training", feature = "checkpoint"))]
-fn recipe_v1(recipe: &crate::dynamics::Recipe) -> RecipeV1 {
+fn recipe_v1(recipe: &Recipe) -> RecipeV1 {
     let objective = recipe.objective();
     RecipeV1 {
         name: recipe.recipe_name().to_owned(),
@@ -804,8 +840,8 @@ fn recipe_v1(recipe: &crate::dynamics::Recipe) -> RecipeV1 {
         reconstruction_weight: recipe.reconstruction_weight(),
         learning_rate: recipe.learning_rate(),
         optimizer: AdamConfigV1 {
-            id: crate::dynamics::Recipe::optimizer_id().to_owned(),
-            version: crate::dynamics::Recipe::optimizer_version(),
+            id: Recipe::optimizer_id().to_owned(),
+            version: Recipe::optimizer_version(),
             beta_1: 0.9,
             beta_2: 0.999,
             epsilon: 0.00001,
@@ -858,15 +894,15 @@ fn validate_rng(rng: Option<&RngSnapshotV1>) -> Result<(), SnapshotError> {
                 reason: "unsupported RNG algorithm or transform".into(),
             });
         }
-        validate_hex(&rng.key, 16)?;
-        let mut seen = std::collections::BTreeSet::new();
+        codec::validate_hex(&rng.key, 16)?;
+        let mut seen = BTreeSet::new();
         for stream in &rng.streams {
             if stream.stream != "minibatch" {
                 return Err(SnapshotError::Manifest {
                     reason: "unknown RNG stream".into(),
                 });
             }
-            validate_hex(&stream.stream_id, 16)?;
+            codec::validate_hex(&stream.stream_id, 16)?;
             if stream.next_counter > MAX_JSON_EXACT_INTEGER {
                 return Err(SnapshotError::Manifest {
                     reason: "RNG next_counter must be below 2^53".into(),
@@ -884,7 +920,7 @@ fn validate_rng(rng: Option<&RngSnapshotV1>) -> Result<(), SnapshotError> {
 
 #[cfg(all(feature = "training", feature = "checkpoint"))]
 fn parse_hex_u64(value: &str) -> Result<u64, SnapshotError> {
-    validate_hex(value, 16)?;
+    codec::validate_hex(value, 16)?;
     u64::from_str_radix(value, 16).map_err(|_| SnapshotError::Manifest {
         reason: "invalid hexadecimal integer".into(),
     })
@@ -892,35 +928,39 @@ fn parse_hex_u64(value: &str) -> Result<u64, SnapshotError> {
 
 #[cfg(all(test, feature = "checkpoint", feature = "flex"))]
 mod tests {
+    use std::cell::Cell;
+
+    use burn::tensor::Device;
+    use serde_json::Value;
+
     use super::{
         ActionSchemaV1, ActionV1, ArchitectureV1, ConfigV1, FORMAT_VERSION, INFERENCE_FORMAT,
-        InferenceManifestV1, ObservationV1, Producer, digest, semantic_identity,
+        InferenceManifestV1, ObservationV1, Producer, semantic_identity,
     };
-    use crate::dynamics::ConfigInput;
+    #[cfg(feature = "training")]
+    use crate::dynamics::Recipe;
+    use crate::dynamics::core::DynamicsConfig;
+    use crate::dynamics::{ConfigInput, Init, Model, NoiseKey};
     use crate::error::SnapshotError;
-    use crate::snapshot::{ACCEPTED_INFERENCE_PRODUCERS, BURN_VERSION, Checkpoint};
-    use burn::tensor::Device;
+    use crate::internal::codec;
+    #[cfg(feature = "training")]
+    use crate::snapshot::TrainerCheckpoint;
+    use crate::snapshot::{ACCEPTED_INFERENCE_PRODUCERS, BURN_VERSION, Checkpoint, SnapshotLimits};
 
     /// A default-configuration model with keyed initialization, which leaves Flex's global RNG
     /// alone.
-    fn keyed_model(device: &Device) -> crate::dynamics::Model {
+    fn keyed_model(device: &Device) -> Model {
         ConfigInput::resolve_layers(&[])
             .expect("the default configuration should resolve")
-            .build_model_with_init(
-                device,
-                crate::dynamics::Init::Keyed(crate::dynamics::NoiseKey::new(53)),
-            )
+            .build_model_with_init(device, Init::Keyed(NoiseKey::new(53)))
             .expect("the default configuration should build a keyed model")
     }
 
     /// `SafeTensors` payload parses on this thread while `run` executes.
     fn weight_parses<T>(run: impl FnOnce() -> T) -> (T, usize) {
-        let before = super::WEIGHT_PARSES.with(std::cell::Cell::get);
+        let before = super::WEIGHT_PARSES.with(Cell::get);
         let value = run();
-        (
-            value,
-            super::WEIGHT_PARSES.with(std::cell::Cell::get) - before,
-        )
+        (value, super::WEIGHT_PARSES.with(Cell::get) - before)
     }
 
     /// A save parses its serialized weights once, while public ingestion of the saved
@@ -950,14 +990,14 @@ mod tests {
     fn from_parts_rejects_each_malformed_variant_of_a_saved_checkpoint() {
         let device = Device::flex();
         let checkpoint = keyed_model(&device).save_checkpoint().unwrap();
-        let manifest: serde_json::Value = serde_json::from_str(checkpoint.manifest_json()).unwrap();
+        let manifest: Value = serde_json::from_str(checkpoint.manifest_json()).unwrap();
         let weights = checkpoint.weights().to_vec();
         let with_digest = |weights: &[u8]| {
             let mut manifest = manifest.clone();
-            manifest["weights_sha256"] = digest(weights).into();
+            manifest["weights_sha256"] = codec::digest(weights).into();
             manifest
         };
-        let with_config = |fields: &[(&str, serde_json::Value)]| {
+        let with_config = |fields: &[(&str, Value)]| {
             let mut manifest = manifest.clone();
             for (field, value) in fields {
                 manifest["architecture"]["resolved_config"][*field] = value.clone();
@@ -1117,7 +1157,7 @@ mod tests {
         }
         // `mixed` is absent or a non-empty array of known parts; anything else fails to parse.
         for (name, value) in [
-            ("null mixed", serde_json::Value::Null),
+            ("null mixed", Value::Null),
             ("mixed object", serde_json::json!({"state": {"dim": 4}})),
             ("unknown part", serde_json::json!([{"audio": {"dim": 4}}])),
             (
@@ -1139,7 +1179,7 @@ mod tests {
         let error = Checkpoint::from_parts_with_limits(
             checkpoint.manifest_json().to_owned(),
             checkpoint.weights().to_vec(),
-            crate::snapshot::SnapshotLimits::default().with_max_weights_bytes(16),
+            SnapshotLimits::default().with_max_weights_bytes(16),
         )
         .unwrap_err();
         assert_eq!(format!("{error:?}"), "Limit { what: \"weights bytes\" }");
@@ -1171,8 +1211,7 @@ mod tests {
     fn scalar_reward_manifest_requires_default_symlog_range_after_identity_recompute() {
         let device = Device::flex();
         let checkpoint = keyed_model(&device).save_checkpoint().unwrap();
-        let mut manifest: serde_json::Value =
-            serde_json::from_str(checkpoint.manifest_json()).unwrap();
+        let mut manifest: Value = serde_json::from_str(checkpoint.manifest_json()).unwrap();
         let resolved_config = &mut manifest["architecture"]["resolved_config"];
         resolved_config["reward_bins"] = serde_json::json!(1);
         resolved_config["reward_symlog_range"] = serde_json::json!(-1.0);
@@ -1207,8 +1246,7 @@ mod tests {
             mixed: None,
             unimix: 0.0,
             reward_bins: 0,
-            reward_symlog_range: crate::dynamics::core::DynamicsConfig::default()
-                .reward_symlog_range,
+            reward_symlog_range: DynamicsConfig::default().reward_symlog_range,
         };
         let mut weights = (19_u64).to_le_bytes().to_vec();
         weights.extend_from_slice(br#"{"__metadata__":{}}"#);
@@ -1233,7 +1271,7 @@ mod tests {
                 encoding: "real_vector".into(),
             },
             weights: Vec::new(),
-            weights_sha256: digest(&weights),
+            weights_sha256: codec::digest(&weights),
             producer: Producer {
                 package_version: env!("CARGO_PKG_VERSION").into(),
                 burn_version: BURN_VERSION.into(),
@@ -1294,7 +1332,7 @@ mod tests {
             "the accepted list names BURN_VERSION once"
         );
         let checkpoint = keyed_model(&Device::flex()).save_checkpoint().unwrap();
-        let manifest: serde_json::Value = serde_json::from_str(checkpoint.manifest_json()).unwrap();
+        let manifest: Value = serde_json::from_str(checkpoint.manifest_json()).unwrap();
         let with_version = |version: &str| {
             let mut manifest = manifest.clone();
             manifest["producer"]["burn_version"] = version.into();
@@ -1306,7 +1344,7 @@ mod tests {
         for version in ACCEPTED_INFERENCE_PRODUCERS {
             let parsed = with_version(version)
                 .unwrap_or_else(|error| panic!("listed {version:?} rejected: {error:?}"));
-            let parsed: serde_json::Value = serde_json::from_str(parsed.manifest_json()).unwrap();
+            let parsed: Value = serde_json::from_str(parsed.manifest_json()).unwrap();
             assert_eq!(parsed["producer"]["burn_version"], *version);
         }
         for version in unlisted_burn_versions() {
@@ -1330,22 +1368,22 @@ mod tests {
         let manifest = super::encode_trainer_manifest(
             "inference manifest",
             1,
-            &crate::dynamics::Recipe::default(),
+            &Recipe::default(),
             &optimizer,
             &[],
             0,
             None,
         )
         .unwrap();
-        let manifest: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+        let manifest: Value = serde_json::from_str(&manifest).unwrap();
         assert_eq!(manifest["optimizer"]["burn_version"], BURN_VERSION);
         let with_version = |version: &str| {
             let mut manifest = manifest.clone();
             manifest["optimizer"]["burn_version"] = version.into();
-            crate::snapshot::TrainerCheckpoint::from_parts(
+            TrainerCheckpoint::from_parts(
                 serde_json::to_string(&manifest).unwrap(),
                 optimizer.clone(),
-                crate::snapshot::SnapshotLimits::default(),
+                SnapshotLimits::default(),
             )
         };
         with_version(BURN_VERSION).unwrap();

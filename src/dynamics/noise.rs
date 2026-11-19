@@ -1,10 +1,13 @@
 //! Explicit randomness for inference and keyed sequence losses.
 
-pub(crate) use crate::internal::random::NoisePurpose;
-pub(crate) use crate::internal::random::parameter_path_id;
-pub use crate::internal::random::{NoiseKey, StreamId};
-use rand::rand_core::Rng;
+use std::convert::Infallible;
+
+use burn::tensor::{Device, Tensor, TensorData};
+use rand::rand_core::{Rng, TryRng};
 use rand::rngs::StdRng;
+
+pub use crate::internal::random::{NoiseKey, StreamId};
+pub(crate) use crate::internal::random::{NoisePurpose, parameter_path_id};
 
 pub(crate) trait UniformSource {
     fn uniform_f32(&mut self) -> f32;
@@ -27,8 +30,8 @@ pub(crate) enum SequenceRng {
     Keyed(Box<PhiloxSequence>),
 }
 
-impl rand::rand_core::TryRng for SequenceRng {
-    type Error = std::convert::Infallible;
+impl TryRng for SequenceRng {
+    type Error = Infallible;
 
     fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
         Ok(match self {
@@ -117,8 +120,8 @@ pub(crate) fn inference_uniforms(
     step: u64,
     lane_offset: usize,
     purpose: NoisePurpose,
-    device: &burn::tensor::Device,
-) -> burn::tensor::Tensor<1> {
+    device: &Device,
+) -> Tensor<1> {
     use burn::tensor::{DType, Distribution, Tensor};
     match noise {
         Noise::Compat => Tensor::<1>::random(
@@ -130,7 +133,7 @@ pub(crate) fn inference_uniforms(
             let draws = (0..count)
                 .map(|lane| key.uniform(stream, step, (lane_offset + lane) as u64, purpose))
                 .collect::<Vec<_>>();
-            Tensor::from_data(burn::tensor::TensorData::new(draws, [count]), device)
+            Tensor::from_data(TensorData::new(draws, [count]), device)
         }
     }
 }

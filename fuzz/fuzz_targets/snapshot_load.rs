@@ -2,18 +2,17 @@
 //! manifest, through `Checkpoint::from_parts` and `Model::load_checkpoint`.
 #![no_main]
 
-use libfuzzer_sys::fuzz_target;
 use std::sync::OnceLock;
+
+use libfuzzer_sys::fuzz_target;
 use world_model::dynamics::Model;
 use world_model::snapshot::Checkpoint;
-use world_model_fuzz::{
-    InferenceFixture, apply_byte_edits, apply_json_edits, digest, inference_fixture,
-};
+use world_model_fuzz::InferenceFixture;
 
 static FIXTURE: OnceLock<InferenceFixture> = OnceLock::new();
 
 fuzz_target!(|data: &[u8]| {
-    let fixture = FIXTURE.get_or_init(inference_fixture);
+    let fixture = FIXTURE.get_or_init(world_model_fuzz::inference_fixture);
     let Some((&mode, edits)) = data.split_first() else {
         return;
     };
@@ -22,19 +21,19 @@ fuzz_target!(|data: &[u8]| {
     let text = match mode % 4 {
         // SafeTensors header or tensor bytes, with the weights digest resealed.
         0 => {
-            apply_byte_edits(&mut weights, edits);
-            manifest["weights_sha256"] = digest(&weights).into();
+            world_model_fuzz::apply_byte_edits(&mut weights, edits);
+            manifest["weights_sha256"] = world_model_fuzz::digest(&weights).into();
             manifest.to_string()
         }
         // Typed manifest values.
         1 => {
-            apply_json_edits(&mut manifest, edits);
+            world_model_fuzz::apply_json_edits(&mut manifest, edits);
             manifest.to_string()
         }
         // Raw manifest bytes.
         2 => {
             let mut bytes = manifest.to_string().into_bytes();
-            apply_byte_edits(&mut bytes, edits);
+            world_model_fuzz::apply_byte_edits(&mut bytes, edits);
             String::from_utf8_lossy(&bytes).into_owned()
         }
         // Arbitrary manifest text beside the valid weights.

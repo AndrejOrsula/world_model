@@ -1,6 +1,9 @@
+//! Transition batch inputs and their validation, from host columns or device tensors.
+
+use burn::tensor::Tensor;
+
 use crate::error::DataError;
 use crate::internal::validate;
-use burn::tensor::Tensor;
 
 /// Device tensors for the compatibility batch path.
 ///
@@ -170,6 +173,8 @@ impl TransitionBatchInput {
         }
     }
 
+    /// Caller-declared dimensions; the columns are checked against them only by
+    /// [`ValidatedBatch::try_from`].
     pub const fn shape(&self) -> BatchShape {
         self.shape
     }
@@ -401,17 +406,27 @@ fn check_batch_device_layout(
 #[non_exhaustive]
 pub enum ActionSchema {
     DiscreteOneHot {
+        /// Number of categories, which is also the action width; validation requires at least
+        /// one and exactly one `1.0` among each valid row's otherwise zero actions.
         cardinality: usize,
     },
     Continuous {
+        /// Finite inclusive lower bound per action column; its length is the action width.
         lower_bounds: Vec<f32>,
+        /// Finite inclusive upper bound per action column, no lower than the matching
+        /// `lower_bounds` entry.
         upper_bounds: Vec<f32>,
+        /// Non-blank unit label per action column, in column order.
         units: Vec<String>,
+        /// Non-blank label of the preprocessing applied to the actions, such as `identity`.
+        /// Validation checks only that it is non-blank; it enters the semantic identity.
         preprocessing: String,
     },
 }
 
 impl ActionSchema {
+    /// Number of action columns described: `cardinality` for one-hot actions and the
+    /// `lower_bounds` length for continuous ones. Validation requires it to equal `action_dim`.
     pub fn width(&self) -> usize {
         match self {
             Self::DiscreteOneHot { cardinality } => *cardinality,
@@ -476,12 +491,16 @@ impl PackedTargetBlock {
         }
     }
 
+    /// Flattened transition `b * steps + t` of each packed row; validation requires them
+    /// sorted, unique, below `batch * steps`, and on valid rows.
     pub fn indices(&self) -> &[usize] {
         &self.indices
     }
+    /// Values per packed row: `obs_dim` for successors and `1` for rewards and continuations.
     pub const fn width(&self) -> usize {
         self.width
     }
+    /// Row-major values, `width` per entry of [`Self::indices`] and in the same order.
     pub fn values(&self) -> &[f32] {
         &self.values
     }
@@ -530,15 +549,25 @@ impl TransitionMetadata {
         }
     }
 
+    /// Per-row flag that the episode terminates with this row's transition, which forces a
+    /// packed continuation target of `0.0`. `None` when the episode group is omitted.
     pub fn terminated(&self) -> Option<&[bool]> {
         self.terminated.as_deref()
     }
+    /// Per-row flag that the episode is truncated with this row's transition; the
+    /// [`ContinuationConvention`] sets its continuation target. `None` when the episode group
+    /// is omitted.
     pub fn truncated(&self) -> Option<&[bool]> {
         self.truncated.as_deref()
     }
+    /// Per-row flag that this row starts a new episode. Validation requires it on a valid row
+    /// whose previous step in the same sample is valid and terminated or truncated. `None` when
+    /// the episode group is omitted.
     pub fn reset_before_current(&self) -> Option<&[bool]> {
         self.reset_before_current.as_deref()
     }
+    /// Per-row elapsed time; validation requires positive finite values on valid rows. It is
+    /// independent of the episode group.
     pub fn dt(&self) -> Option<&[f32]> {
         self.dt.as_deref()
     }
@@ -652,6 +681,7 @@ impl TransitionDataInput {
 pub struct ValidatedTransitionBatch(TransitionDataInput);
 
 impl ValidatedTransitionBatch {
+    /// Validated dimensions; batch, steps and observation width are nonzero.
     pub fn shape(&self) -> BatchShape {
         self.0.shape
     }
@@ -664,27 +694,44 @@ impl ValidatedTransitionBatch {
     pub fn valid(&self) -> &[bool] {
         &self.0.valid
     }
+    /// Number of non-padding rows across all samples, counted from [`Self::valid`] on each call.
     pub fn valid_rows(&self) -> usize {
         self.0.valid.iter().filter(|row| **row).count()
     }
+    /// Action schema, checked against `action_dim` and the actions of every valid row.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no schema is stored, which cannot happen: validation rejects input without
+    /// one.
     pub fn action_schema(&self) -> &ActionSchema {
         self.0
             .action_schema
             .as_ref()
             .expect("validated transition batch always has an action schema")
     }
+    /// Producer-supplied `o_{t+1}` targets, `obs_dim` wide, on valid rows; `None` when not
+    /// supplied.
     pub fn successors(&self) -> Option<&PackedTargetBlock> {
         self.0.successors.as_ref()
     }
+    /// Reward of each indexed transition under its action, one value per index, on valid rows;
+    /// `None` when not supplied.
     pub fn rewards(&self) -> Option<&PackedTargetBlock> {
         self.0.rewards.as_ref()
     }
+    /// Binary continuation targets, one per index, on valid rows: `0.0` at terminated rows and
+    /// set by [`Self::continuation_convention`] at truncated rows. `None` when not supplied.
     pub fn continuations(&self) -> Option<&PackedTargetBlock> {
         self.0.continuations.as_ref()
     }
+    /// Truncation semantics for continuation targets; always `Some` when
+    /// [`Self::continuations`] is, and may be `Some` without them.
     pub fn continuation_convention(&self) -> Option<ContinuationConvention> {
         self.0.continuation_convention
     }
+    /// Episode boundaries and step durations, with lengths, resets after valid boundaries and
+    /// valid-row `dt` values checked.
     pub fn metadata(&self) -> &TransitionMetadata {
         &self.0.metadata
     }
@@ -1967,10 +2014,12 @@ mod tests {
 
     #[cfg(feature = "flex")]
     mod device {
+        use std::task::{Context, Poll, Waker};
+
+        use burn::tensor::{Device, Tensor, TensorData};
+
         use super::{DataError, ValidatedBatch, shape_error};
         use crate::data::DeviceTransitionBatchInput;
-        use burn::tensor::{Device, Tensor, TensorData};
-        use std::task::{Context, Poll, Waker};
 
         /// Flex readbacks resolve without a wake, so polling in a loop is enough.
         fn block_on<F: Future>(future: F) -> F::Output {

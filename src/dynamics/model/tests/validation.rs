@@ -1,4 +1,14 @@
-use super::*;
+use std::num::NonZeroUsize;
+
+use burn::tensor::{Device, Tensor, TensorData};
+
+use super::{keyed_model, keyed_noise};
+use crate::config::Field;
+use crate::data::BatchShape;
+use crate::dynamics::config::ConfigInput;
+use crate::dynamics::losses::Objective;
+use crate::dynamics::noise::Noise;
+use crate::error::ModelError;
 
 #[test]
 fn feature_seams_return_typed_shape_and_device_errors() {
@@ -238,7 +248,7 @@ fn same_revision_with_different_semantic_config_is_rejected() {
     let device = Device::flex();
     let first_config = ConfigInput::resolve_layers(&[]).unwrap();
     let second_config = ConfigInput::resolve_layers(&[ConfigInput {
-        unimix: crate::config::Field::Set(0.25),
+        unimix: Field::Set(0.25),
         ..Default::default()
     }])
     .unwrap();

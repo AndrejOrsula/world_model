@@ -5,6 +5,8 @@
     not(target_family = "wasm")
 ))]
 
+use std::num::NonZeroUsize;
+
 use burn::backend::wgpu::graphics::AutoGraphicsApi;
 use burn::backend::wgpu::{RuntimeOptions, WgpuDevice, try_init_setup};
 use burn::tensor::{DType, Device, Tensor, TensorData};
@@ -12,7 +14,10 @@ use world_model::config::Field;
 use world_model::data::{
     ActionSchema, BatchShape, TransitionDataInput, TransitionMetadata, ValidatedTransitionBatch,
 };
-use world_model::dynamics::{ConfigInput as DynamicsConfigInput, Init as DynamicsInit, NoiseKey};
+use world_model::dynamics::{
+    ConfigInput as DynamicsConfigInput, Init as DynamicsInit, Model, Noise, NoiseKey, Objective,
+    ResolvedConfig, StreamId,
+};
 
 fn read_f32<const D: usize>(tensor: Tensor<D>) -> Vec<f32> {
     burn::tensor::try_read_sync(tensor.into_data_async())
@@ -48,11 +53,7 @@ fn tensor<const D: usize>(values: Vec<f32>, shape: [usize; D], device: &Device) 
     Tensor::from_data(TensorData::new(values, shape), device)
 }
 
-fn mixed_lane_reset_controls(
-    dynamics_config: &world_model::dynamics::ResolvedConfig,
-    dynamics: &world_model::dynamics::Model,
-    device: &Device,
-) {
+fn mixed_lane_reset_controls(dynamics_config: &ResolvedConfig, dynamics: &Model, device: &Device) {
     let reset_observation = vec![0.4, -0.2, 0.1, 0.7];
     let prior_observation = vec![-0.5, 0.6, -0.3, 0.2];
     let features = vec![
@@ -95,11 +96,11 @@ fn mixed_lane_reset_controls(
     let mixed_reset = make_reset_batch(observations.clone(), vec![false, true, false, false]);
     let unchanged_control = make_reset_batch(observations.clone(), vec![false; 4]);
     let all_reset_control = make_reset_batch(observations, vec![true; 4]);
-    let reset_noise = world_model::dynamics::Noise::Keyed {
+    let reset_noise = Noise::Keyed {
         key: NoiseKey::new(12),
-        stream: world_model::dynamics::StreamId::new(4),
+        stream: StreamId::new(4),
     };
-    let objective = world_model::dynamics::Objective::default();
+    let objective = Objective::default();
     let run_control = |batch: &ValidatedTransitionBatch, label: &str| {
         let attached_features = tensor(features.clone(), [2, 2, 8], device).require_grad();
         let losses = dynamics
@@ -244,7 +245,7 @@ fn discrete_wgpu_predictor_checkpoint_and_gradient_smoke() {
     let posterior = dynamics
         .observe_mean_field(
             &dynamics
-                .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+                .initial_carry(NonZeroUsize::new(1).unwrap())
                 .unwrap(),
             observation,
         )
@@ -267,13 +268,12 @@ fn discrete_wgpu_predictor_checkpoint_and_gradient_smoke() {
     let checkpoint = dynamics
         .save_checkpoint()
         .expect("save WGPU dynamics model checkpoint");
-    let restored =
-        world_model::dynamics::Model::load_checkpoint(&dynamics_config, &device, checkpoint)
-            .expect("restore dynamics model checkpoint onto the same WGPU device");
+    let restored = Model::load_checkpoint(&dynamics_config, &device, checkpoint)
+        .expect("restore dynamics model checkpoint onto the same WGPU device");
     let restored_posterior = restored
         .observe_mean_field(
             &restored
-                .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+                .initial_carry(NonZeroUsize::new(1).unwrap())
                 .unwrap(),
             tensor(vec![0.2, -0.1, 0.4, 0.3], [1, 4], &device),
         )
@@ -311,7 +311,7 @@ fn discrete_wgpu_predictor_checkpoint_and_gradient_smoke() {
     let action_free_posterior = action_free
         .observe_mean_field(
             &action_free
-                .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+                .initial_carry(NonZeroUsize::new(1).unwrap())
                 .unwrap(),
             tensor(vec![0.1, -0.2, 0.3, 0.4], [1, 4], &device),
         )
@@ -353,10 +353,10 @@ fn discrete_wgpu_predictor_checkpoint_and_gradient_smoke() {
     let action_free_losses = action_free
         .losses_transitions(
             &action_free_batch,
-            &world_model::dynamics::Objective::default(),
-            world_model::dynamics::Noise::Keyed {
+            &Objective::default(),
+            Noise::Keyed {
                 key: NoiseKey::new(0xacf1),
-                stream: world_model::dynamics::StreamId::new(3),
+                stream: StreamId::new(3),
             },
         )
         .expect("action-free dynamics model losses on WGPU");
@@ -381,7 +381,7 @@ fn discrete_wgpu_predictor_checkpoint_and_gradient_smoke() {
     let posterior = trainable_dynamics
         .observe_mean_field(
             &trainable_dynamics
-                .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+                .initial_carry(NonZeroUsize::new(1).unwrap())
                 .unwrap(),
             observation.clone(),
         )

@@ -1,4 +1,18 @@
+//! Error types returned by configuration, data, model, objective, recipe, snapshot and fit
+//! operations.
+
+#[cfg(feature = "training")]
+use burn::backend::ExecutionError;
+#[cfg(feature = "checkpoint")]
+use burn::store::RecordError;
+#[cfg(feature = "checkpoint")]
+use burn_store::SafetensorsStoreError;
+#[cfg(feature = "checkpoint")]
+use safetensors::SafeTensorError;
 use thiserror::Error;
+
+#[cfg(all(feature = "checkpoint", feature = "training"))]
+use crate::snapshot::TrainerStream;
 
 /// Errors raised while validating or resolving model configuration.
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
@@ -75,7 +89,7 @@ pub enum ModelError {
     #[error("state configuration identity does not match the model configuration")]
     SemanticIdentityMismatch,
     /// An input tensor or recurrent state is on a different device or autodiff mode.
-    #[error("carry belongs to a different device")]
+    #[error("tensor or state belongs to a different device or autodiff mode")]
     DeviceMismatch,
     #[error("invalid model input: {0}")]
     InvalidInput(&'static str),
@@ -113,7 +127,7 @@ pub enum SnapshotError {
     #[error("invalid checkpoint weights: {reason}")]
     Weights { reason: &'static str },
     #[error("invalid SafeTensors data")]
-    SafeTensors(#[source] safetensors::SafeTensorError),
+    SafeTensors(#[source] SafeTensorError),
     #[error("checkpoint exceeds {what} limit")]
     Limit { what: &'static str },
     #[error("checkpoint does not match requested model configuration")]
@@ -133,15 +147,13 @@ pub enum SnapshotError {
     #[error("duplicate trainer RNG stream {stream:?}")]
     #[cfg(feature = "training")]
     /// An RNG snapshot contains more than one cursor for the same trainer stream.
-    DuplicateRngStream {
-        stream: crate::snapshot::TrainerStream,
-    },
+    DuplicateRngStream { stream: TrainerStream },
     #[error("optimizer record codec failed")]
     BurnPack(#[source] burn_pack::Error),
     #[error("Burn optimizer record failed")]
-    BurnRecord(#[source] burn::store::RecordError),
+    BurnRecord(#[source] RecordError),
     #[error("checkpoint store operation failed")]
-    Store(#[source] burn_store::SafetensorsStoreError),
+    Store(#[source] SafetensorsStoreError),
     #[error(transparent)]
     Config(#[from] ConfigError),
     #[error("backend device query failed: {reason}")]
@@ -164,7 +176,7 @@ pub enum FitError {
     #[error(transparent)]
     Recipe(#[from] RecipeError),
     #[error("training loss readback failed")]
-    Readback(#[source] burn::backend::ExecutionError),
+    Readback(#[source] ExecutionError),
     #[error("recipe-weighted total is non-finite")]
     NonFiniteTotal,
     #[error("fitter step counter exhausted")]

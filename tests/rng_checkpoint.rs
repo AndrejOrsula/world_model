@@ -3,7 +3,7 @@
 mod common;
 
 use burn::tensor::{Device, Distribution, Tensor};
-use common::{FlexRngGuard, bits};
+use common::FlexRngGuard;
 use world_model::dynamics::{ConfigInput, Init, Model, NoiseKey};
 
 #[test]
@@ -17,14 +17,15 @@ fn loading_checkpoint_preserves_process_global_flex_rng() {
     let checkpoint = model.save_checkpoint().unwrap();
 
     device.seed(0x91);
-    let expected = bits(Tensor::<1>::random([8], Distribution::Default, &device));
+    let expected = common::bits(Tensor::<1>::random([8], Distribution::Default, &device));
 
     // Calibrate the observer: compatibility initialization consumes this stream when
     // its lazy parameters are materialized by checkpoint serialization.
     device.seed(0x91);
     let compatibility_model = config.build_model(&device).unwrap();
     let _compatibility_checkpoint = compatibility_model.save_checkpoint().unwrap();
-    let after_compatibility_init = bits(Tensor::<1>::random([8], Distribution::Default, &device));
+    let after_compatibility_init =
+        common::bits(Tensor::<1>::random([8], Distribution::Default, &device));
     assert_ne!(after_compatibility_init, expected);
 
     device.seed(0x91);
@@ -34,7 +35,7 @@ fn loading_checkpoint_preserves_process_global_flex_rng() {
         checkpoint.weights(),
         "no-draw construction changed restored checkpoint weights"
     );
-    let actual = bits(Tensor::<1>::random([8], Distribution::Default, &device));
+    let actual = common::bits(Tensor::<1>::random([8], Distribution::Default, &device));
 
     assert_eq!(
         actual, expected,

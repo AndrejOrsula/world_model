@@ -8,8 +8,10 @@
 //! [`model_horizon_error`] remains an unstable open-loop diagnostic. The recorded oracle below
 //! pins the implementation's random draw order, losses and gradients.
 
-use burn::tensor::activation;
-use burn::tensor::{Device, Tensor, TensorData};
+use std::task::{Context, Poll, Waker};
+
+use burn::backend::ExecutionError;
+use burn::tensor::{Device, Tensor, TensorData, activation};
 
 use super::core::{self, Dynamics, DynamicsConfig, StepInputs};
 use crate::distributions;
@@ -412,6 +414,12 @@ async fn validate_single_episode_window<R: Readback>(
 /// Uses the crate's `h_0 = 0` start-state convention (see `dynamics::core`), i.e. the SAME
 /// recursion [`run_sequence`] trains: the diagnostic must measure the model at the states the loss
 /// actually fit, not one GRU application away from them.
+///
+/// # Panics
+///
+/// Panics if no frozen prediction was captured during warmup, which cannot happen once the
+/// `warmup == 0` check passes. Burn's tensor operations may panic when `model`'s layer widths
+/// differ from `config` or the tensors are not on `device`, which this function does not check.
 pub fn model_horizon_error(
     model: &Dynamics,
     config: &DynamicsConfig,
@@ -590,7 +598,7 @@ impl Readback for AsyncRead {
 }
 
 fn host_values(
-    data: Result<TensorData, burn::backend::ExecutionError>,
+    data: Result<TensorData, ExecutionError>,
     what: &'static str,
 ) -> Result<Vec<f32>, ModelError> {
     data.ok()
@@ -600,10 +608,10 @@ fn host_values(
 
 /// Poll `future` once: `Some` when it completed, `None` when it would wait.
 fn poll_ready<F: Future>(future: F) -> Option<F::Output> {
-    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut context = Context::from_waker(Waker::noop());
     match std::pin::pin!(future).poll(&mut context) {
-        std::task::Poll::Ready(output) => Some(output),
-        std::task::Poll::Pending => None,
+        Poll::Ready(output) => Some(output),
+        Poll::Pending => None,
     }
 }
 
@@ -629,12 +637,17 @@ fn mse<const D: usize>(prediction: Tensor<D>, target: Tensor<D>) -> Tensor<1> {
 /// trimmed-core changes; a changed report is a behaviour change, never a tolerance question.
 #[cfg(all(test, feature = "flex"))]
 mod legacy_sampling_oracle {
-    use super::*;
-    use crate::internal::golden::bits;
+    use std::fmt::Write as _;
+
     use burn::module::Module;
+    #[cfg(feature = "training")]
+    use burn::tensor::Gradients;
     use rand::rngs::StdRng;
     use rand::{RngExt, SeedableRng};
-    use std::fmt::Write as _;
+
+    use super::*;
+    use crate::dynamics::noise::{NoiseKey, StreamId};
+    use crate::internal::golden;
 
     pub(super) fn fnv(hash: &mut u64, word: u32) {
         for byte in word.to_le_bytes() {
@@ -815,8 +828,8 @@ mod legacy_sampling_oracle {
         Dynamics::new_keyed(
             &case.config,
             device,
-            crate::dynamics::noise::NoiseKey::new(0x5eed_0000 + case.seed),
-            crate::dynamics::noise::StreamId::new(3),
+            NoiseKey::new(0x5eed_0000 + case.seed),
+            StreamId::new(3),
         )
         .expect("oracle model configuration is valid")
     }
@@ -884,7 +897,7 @@ mod legacy_sampling_oracle {
         ];
         let mut line = String::new();
         for (name, value) in words {
-            write!(line, " {name}={:08x}", bits(value.clone())[0])
+            write!(line, " {name}={:08x}", golden::bits(value.clone())[0])
                 .expect("writing to a String cannot fail");
         }
         line
@@ -926,7 +939,7 @@ mod legacy_sampling_oracle {
                 .unwrap();
             }
             println!("{report}");
-            crate::internal::golden::assert_report(
+            golden::assert_report(
                 &format!("legacy sequence losses and draws ({path})"),
                 &report,
                 &[
@@ -947,7 +960,7 @@ mod legacy_sampling_oracle {
         use burn::module::{ModuleVisitor, Param};
 
         struct Digest<'a> {
-            grads: &'a burn::tensor::Gradients,
+            grads: &'a Gradients,
             hash: u64,
             params: usize,
         }
@@ -955,7 +968,7 @@ mod legacy_sampling_oracle {
             fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
                 self.params += 1;
                 match param.val().grad(self.grads) {
-                    Some(grad) => bits(grad)
+                    Some(grad) => golden::bits(grad)
                         .into_iter()
                         .for_each(|word| fnv(&mut self.hash, word)),
                     None => fnv(&mut self.hash, u32::MAX),
@@ -986,7 +999,7 @@ mod legacy_sampling_oracle {
                 model.visit(&mut digest);
                 for input in std::iter::once(&inputs.observations).chain(inputs.features.as_ref()) {
                     let grad = input.grad(&grads).expect("input gradient");
-                    for word in bits(grad) {
+                    for word in golden::bits(grad) {
                         fnv(&mut digest.hash, word);
                     }
                 }
@@ -1001,7 +1014,7 @@ mod legacy_sampling_oracle {
                 .unwrap();
             }
             println!("{report}");
-            crate::internal::golden::assert_report(
+            golden::assert_report(
                 &format!("legacy sequence gradients ({path})"),
                 &report,
                 &[
@@ -1159,7 +1172,7 @@ mod legacy_sampling_oracle {
             .unwrap();
         assert_eq!(encoded.dims(), [batch, steps, 5]);
         for t in 0..steps {
-            let slice = bits(core::slice_step(&encoded, t, 5));
+            let slice = golden::bits(core::slice_step(&encoded, t, 5));
             let mut expected = Vec::new();
             for b in 0..batch {
                 let mut out = vec![0.0f32; 5];

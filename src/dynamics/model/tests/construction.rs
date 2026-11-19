@@ -1,9 +1,19 @@
-use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use burn::module::Param;
+use burn::tensor::{Device, Distribution, Tensor};
+
+use crate::config::{Field, Init};
+use crate::dynamics::config::ConfigInput;
+use crate::dynamics::model;
+use crate::dynamics::model::Model;
+use crate::dynamics::noise::NoiseKey;
+use crate::internal::test_rng::FlexRngGuard;
 
 #[test]
 fn revision_counter_reports_exhaustion_without_wrapping() {
     let counter = AtomicU64::new(u64::MAX);
-    assert_eq!(checked_next_counter(&counter), None);
+    assert_eq!(model::checked_next_counter(&counter), None);
     assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
 }
 
@@ -16,7 +26,7 @@ fn keyed_initialization_is_path_stable_and_bounded() {
         last_bound: f32,
     }
     impl ModuleVisitor for Values {
-        fn visit_float<const D: usize>(&mut self, param: &burn::module::Param<Tensor<D>>) {
+        fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
             let dims = param.val().dims();
             let fan_in = if D == 4 {
                 dims[1..].iter().product::<usize>()
@@ -44,29 +54,26 @@ fn keyed_initialization_is_path_stable_and_bounded() {
     }
 
     // The unrelated draw below advances Flex's global RNG on purpose.
-    let _rng = crate::internal::test_rng::FlexRngGuard::lock();
+    let _rng = FlexRngGuard::lock();
     let device = Device::flex();
     let config = ConfigInput::resolve_layers(&[ConfigInput {
-        hidden: crate::config::Field::Set(8),
-        groups: crate::config::Field::Set(2),
-        classes: crate::config::Field::Set(3),
-        feature: crate::config::Field::Set(8),
+        hidden: Field::Set(8),
+        groups: Field::Set(2),
+        classes: Field::Set(3),
+        feature: Field::Set(8),
         ..Default::default()
     }])
     .unwrap();
-    let key = crate::dynamics::noise::NoiseKey::new(101);
+    let key = NoiseKey::new(101);
     let first = config
         .build_model_with_init(&device, Init::Keyed(key))
         .unwrap();
-    let _unrelated = Tensor::<1>::random([37], burn::tensor::Distribution::Default, &device);
+    let _unrelated = Tensor::<1>::random([37], Distribution::Default, &device);
     let same = config
         .build_model_with_init(&device, Init::Keyed(key))
         .unwrap();
     let other = config
-        .build_model_with_init(
-            &device,
-            Init::Keyed(crate::dynamics::noise::NoiseKey::new(102)),
-        )
+        .build_model_with_init(&device, Init::Keyed(NoiseKey::new(102)))
         .unwrap();
     let first_values = values(&first);
     assert_eq!(first_values.tensors, values(&same).tensors);
@@ -77,12 +84,12 @@ fn keyed_initialization_is_path_stable_and_bounded() {
     }
 
     let pixel_config = ConfigInput::resolve_layers(&[ConfigInput {
-        hidden: crate::config::Field::Set(8),
-        groups: crate::config::Field::Set(2),
-        classes: crate::config::Field::Set(3),
-        feature: crate::config::Field::Set(8),
-        obs_dim: crate::config::Field::Set(192),
-        pixel: crate::config::Field::Set(Some((3, 8, 8))),
+        hidden: Field::Set(8),
+        groups: Field::Set(2),
+        classes: Field::Set(3),
+        feature: Field::Set(8),
+        obs_dim: Field::Set(192),
+        pixel: Field::Set(Some((3, 8, 8))),
         ..Default::default()
     }])
     .unwrap();

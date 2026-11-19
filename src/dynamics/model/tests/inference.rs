@@ -1,4 +1,17 @@
-use super::*;
+use std::num::NonZeroUsize;
+
+use burn::tensor::{Device, Tensor, TensorData};
+
+use super::{keyed_model, keyed_noise};
+use crate::config::{Field, Init};
+use crate::data::BatchShape;
+use crate::dynamics::config::ConfigInput;
+use crate::dynamics::losses::Objective;
+use crate::dynamics::model::Model;
+use crate::dynamics::noise::{Noise, NoiseKey, StreamId};
+use crate::error::ModelError;
+use crate::internal::golden;
+use crate::internal::test_rng::FlexRngGuard;
 
 #[test]
 fn step_counter_exhaustion_is_a_limit() {
@@ -65,8 +78,8 @@ fn observe_and_losses_delegate_to_feature_seams_bit_exactly() {
             &carry,
             obs,
             Noise::Keyed {
-                key: crate::dynamics::noise::NoiseKey::new(55),
-                stream: crate::dynamics::noise::StreamId::new(3),
+                key: NoiseKey::new(55),
+                stream: StreamId::new(3),
             },
         )
         .unwrap();
@@ -75,12 +88,12 @@ fn observe_and_losses_delegate_to_feature_seams_bit_exactly() {
             &carry,
             encoded,
             Noise::Keyed {
-                key: crate::dynamics::noise::NoiseKey::new(55),
-                stream: crate::dynamics::noise::StreamId::new(3),
+                key: NoiseKey::new(55),
+                stream: StreamId::new(3),
             },
         )
         .unwrap();
-    assert_eq!(bits(a.z), bits(b.z));
+    assert_eq!(golden::bits(a.z), golden::bits(b.z));
 
     let batch = ValidatedBatch::try_from(TransitionBatchInput::new(
         BatchShape::new(1, 2, 4, 2),
@@ -95,8 +108,8 @@ fn observe_and_losses_delegate_to_feature_seams_bit_exactly() {
         .encode_sequence_values(&model.upload_observations(&batch, &device))
         .unwrap();
     let key_noise = Noise::Keyed {
-        key: crate::dynamics::noise::NoiseKey::new(56),
-        stream: crate::dynamics::noise::StreamId::new(4),
+        key: NoiseKey::new(56),
+        stream: StreamId::new(4),
     };
     let built_in = model
         .losses(&batch, &Objective::default(), key_noise)
@@ -104,15 +117,18 @@ fn observe_and_losses_delegate_to_feature_seams_bit_exactly() {
     let custom = model
         .losses_with_features(&batch, features, &Objective::default(), key_noise)
         .unwrap();
-    assert_eq!(bits(built_in.reconstruction), bits(custom.reconstruction));
-    assert_eq!(bits(built_in.kl), bits(custom.kl));
+    assert_eq!(
+        golden::bits(built_in.reconstruction),
+        golden::bits(custom.reconstruction)
+    );
+    assert_eq!(golden::bits(built_in.kl), golden::bits(custom.kl));
 }
 
 #[test]
 fn transition_outputs_equal_the_heads_used_by_sequence_losses() {
     let device = Device::flex();
     let config = ConfigInput::resolve_layers(&[ConfigInput {
-        reward_bins: crate::config::Field::Set(5),
+        reward_bins: Field::Set(5),
         ..Default::default()
     }])
     .unwrap();
@@ -126,8 +142,8 @@ fn transition_outputs_equal_the_heads_used_by_sequence_losses() {
                 &device,
             ),
             Noise::Keyed {
-                key: crate::dynamics::noise::NoiseKey::new(83),
-                stream: crate::dynamics::noise::StreamId::new(2),
+                key: NoiseKey::new(83),
+                stream: StreamId::new(2),
             },
         )
         .unwrap();
@@ -139,8 +155,11 @@ fn transition_outputs_equal_the_heads_used_by_sequence_losses() {
     let expected = model.inner.reward_continue(state, action);
     assert_eq!(outputs.reward.dims(), [2, 5]);
     assert_eq!(outputs.continuation_logit.dims(), [2, 1]);
-    assert_eq!(bits(outputs.reward), bits(expected.0));
-    assert_eq!(bits(outputs.continuation_logit), bits(expected.1));
+    assert_eq!(golden::bits(outputs.reward), golden::bits(expected.0));
+    assert_eq!(
+        golden::bits(outputs.continuation_logit),
+        golden::bits(expected.1)
+    );
 }
 
 #[test]
@@ -150,8 +169,8 @@ fn keyed_sampling_tracks_recurrent_time() {
     let model = keyed_model(&config, &device, 9);
     let carry = model.initial_carry(NonZeroUsize::new(1).unwrap()).unwrap();
     let noise = Noise::Keyed {
-        key: crate::dynamics::noise::NoiseKey::new(9),
-        stream: crate::dynamics::noise::StreamId::new(2),
+        key: NoiseKey::new(9),
+        stream: StreamId::new(2),
     };
     let observation = || Tensor::from_data(TensorData::new(vec![0.0; 4], [1, 4]), &device);
     let first = model.observe(&carry, observation(), noise).unwrap();
@@ -173,12 +192,12 @@ fn cloned_models_repeat_keyed_samples_and_mark_updated_rejects_old_state() {
     let observation =
         || Tensor::from_data(TensorData::new(vec![0.2, -0.1, 0.3, 0.7], [1, 4]), &device);
     let noise = Noise::Keyed {
-        key: crate::dynamics::noise::NoiseKey::new(91),
-        stream: crate::dynamics::noise::StreamId::new(8),
+        key: NoiseKey::new(91),
+        stream: StreamId::new(8),
     };
     let first = model.observe(&carry, observation(), noise).unwrap();
     let second = twin.observe(&carry, observation(), noise).unwrap();
-    assert_eq!(bits(first.z.clone()), bits(second.z));
+    assert_eq!(golden::bits(first.z.clone()), golden::bits(second.z));
 
     let old_revision = model.revision();
     model.mark_updated();
@@ -192,7 +211,7 @@ fn cloned_models_repeat_keyed_samples_and_mark_updated_rejects_old_state() {
 #[test]
 fn compatibility_observe_and_sampled_forecast_remain_callable() {
     // Compatibility initialization and `Noise::Compat` draw from Flex's global RNG.
-    let _rng = crate::internal::test_rng::FlexRngGuard::lock();
+    let _rng = FlexRngGuard::lock();
     let device = Device::flex();
     let config = ConfigInput::resolve_layers(&[]).unwrap();
     let model = Model::build(&config, &device).unwrap();
@@ -219,18 +238,15 @@ fn compatibility_observe_and_sampled_forecast_remain_callable() {
 fn mean_field_observation_returns_unimixed_probabilities_and_uses_history() {
     let device = Device::flex();
     let config = ConfigInput::resolve_layers(&[ConfigInput {
-        hidden: crate::config::Field::Set(8),
-        groups: crate::config::Field::Set(2),
-        classes: crate::config::Field::Set(3),
-        feature: crate::config::Field::Set(8),
+        hidden: Field::Set(8),
+        groups: Field::Set(2),
+        classes: Field::Set(3),
+        feature: Field::Set(8),
         ..Default::default()
     }])
     .unwrap();
     let model = config
-        .build_model_with_init(
-            &device,
-            Init::Keyed(crate::dynamics::noise::NoiseKey::new(121)),
-        )
+        .build_model_with_init(&device, Init::Keyed(NoiseKey::new(121)))
         .unwrap();
     let initial = model.initial_carry(NonZeroUsize::new(1).unwrap()).unwrap();
     let features = Tensor::from_data(TensorData::new(vec![0.2; 8], [1, 8]), &device);
@@ -243,7 +259,7 @@ fn mean_field_observation_returns_unimixed_probabilities_and_uses_history() {
     let mean_field = model
         .observe_features_mean_field(&initial, features.clone())
         .unwrap();
-    assert_eq!(bits(expected), bits(mean_field.z.clone()));
+    assert_eq!(golden::bits(expected), golden::bits(mean_field.z.clone()));
 
     let action = Tensor::from_data(TensorData::new(vec![0.7, -0.4], [1, 2]), &device);
     let after_history = model.advance(&mean_field, action).unwrap();
@@ -260,6 +276,12 @@ fn mean_field_observation_returns_unimixed_probabilities_and_uses_history() {
     let history_mean_field = model
         .observe_features_mean_field(&after_history, features)
         .unwrap();
-    assert_eq!(bits(history_expected), bits(history_mean_field.z.clone()));
-    assert_ne!(bits(mean_field.z), bits(history_mean_field.z));
+    assert_eq!(
+        golden::bits(history_expected),
+        golden::bits(history_mean_field.z.clone())
+    );
+    assert_ne!(
+        golden::bits(mean_field.z),
+        golden::bits(history_mean_field.z)
+    );
 }

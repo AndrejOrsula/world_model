@@ -1,5 +1,7 @@
 use world_model::config::Init;
 use world_model::dynamics;
+#[cfg(feature = "flex")]
+use world_model::dynamics::NoiseKey;
 
 fn accepts_shared_init(_: Init) {}
 
@@ -20,7 +22,7 @@ const _: fn(dynamics::model::Init) = accepts_shared_init;
 fn one_shared_init_value_builds_a_model() {
     use burn::tensor::Device;
 
-    let init = Init::Keyed(dynamics::NoiseKey::new(17));
+    let init = Init::Keyed(NoiseKey::new(17));
     let device = Device::flex();
 
     let dynamics_config = dynamics::ConfigInput::resolve_layers(&[]).unwrap();

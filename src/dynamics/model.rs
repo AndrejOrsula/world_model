@@ -1,3 +1,6 @@
+//! The opaque dynamics model [`Model`]: construction, checkpoints, observation, forecasting and
+//! loss evaluation.
+
 use std::num::NonZeroUsize;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -62,7 +65,10 @@ pub struct Model {
 #[non_exhaustive]
 #[derive(Debug)]
 pub struct TransitionOutputs {
+    /// Raw reward prediction `[B, 1]` for the scalar head, or `[B, reward_bins]` logits over the
+    /// symlog two-hot grid for the categorical head.
     pub reward: Tensor<2>,
+    /// Logit whose sigmoid is the probability that the episode continues after this transition.
     pub continuation_logit: Tensor<2>,
 }
 

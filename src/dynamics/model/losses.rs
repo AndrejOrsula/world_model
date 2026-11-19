@@ -4,6 +4,7 @@ use super::{
 };
 use crate::dynamics::losses::SequenceObjectiveLosses;
 use crate::dynamics::noise::UniformSource as _;
+use crate::dynamics::sequence_objective::SequenceInputs;
 
 impl Model {
     /// Compute the full five-term dynamics model sequence objective over an aligned legacy batch.
@@ -52,7 +53,7 @@ impl Model {
         let losses = crate::dynamics::sequence_objective::run_sequence(
             self.inner(),
             &config,
-            crate::dynamics::sequence_objective::SequenceInputs {
+            SequenceInputs {
                 observations: &observations,
                 actions: &actions,
                 rewards: &rewards,

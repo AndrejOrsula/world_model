@@ -1,8 +1,8 @@
+use std::collections::HashSet;
+
 use serde_json::Value;
-use world_model_web::{
-    PROTOCOL_SCHEMA,
-    engine::{ForecastRequest, validate_request},
-};
+use world_model_web::PROTOCOL_SCHEMA;
+use world_model_web::engine::{ForecastRequest, validate_request};
 
 fn finite_vector(value: &Value, length: usize) -> bool {
     value.as_array().is_some_and(|values| {
@@ -74,7 +74,7 @@ fn shared_protocol_fixture_matches_rust_contract() {
         .as_array()
         .expect("branches is an array");
     assert_eq!(branches.len(), 3);
-    let mut ids = std::collections::HashSet::new();
+    let mut ids = HashSet::new();
     for branch in branches {
         let id = branch["id"].as_str().expect("branch id is a string");
         assert!(ids.insert(id), "branch ids are unique");

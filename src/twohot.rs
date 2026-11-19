@@ -96,7 +96,9 @@ impl Twohot {
     ///
     /// `bins` must be in `2..=2^24`. `range` must be positive and finite, and the
     /// resulting grid coordinates must be finite and strictly increasing. The
-    /// upper endpoint must have a finite inverse symlog.
+    /// upper endpoint must have a finite inverse symlog. [`symexp`] saturates above `88.0`, so
+    /// coordinates beyond it (a `range` between `88.0` and the largest accepted value, about
+    /// `88.72`) all decode to `symexp(88.0)`.
     ///
     /// # Errors
     ///
@@ -163,12 +165,13 @@ impl Twohot {
 
     /// Decode a probability vector (softmax of the critic logits, length `bins`)
     /// back to a raw scalar value: `symexp(Σ p_i · coord_i)`. `probs` must be finite, have length
-    /// `bins`, and sum to one. The length is checked with a debug assertion; in
-    /// release builds, mismatched slices are zipped with the coordinates, so any
-    /// unmatched elements are ignored. This method does not validate finiteness or
-    /// normalization.
+    /// `bins`, and sum to one. This method does not validate finiteness or normalization.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `probs` is not `bins` long.
     pub fn decode(&self, probs: &[f32]) -> f32 {
-        debug_assert_eq!(
+        assert_eq!(
             probs.len(),
             self.coords.len(),
             "probability vector length must match codec bin count"
@@ -237,5 +240,11 @@ mod tests {
             })
         );
         assert_eq!(short, [0.0; 4]);
+    }
+
+    #[test]
+    #[should_panic(expected = "probability vector length must match codec bin count")]
+    fn decode_rejects_a_probability_vector_of_the_wrong_length() {
+        let _ = Twohot::new(5, 2.0).decode(&[0.5, 0.5, 0.0, 0.0]);
     }
 }

@@ -3,9 +3,7 @@
 //! Each target compiles its own copy and uses only some helpers, so every helper allows
 //! `dead_code`.
 
-use std::sync::Mutex;
-use std::sync::MutexGuard;
-use std::sync::PoisonError;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use burn::tensor::Tensor;
 

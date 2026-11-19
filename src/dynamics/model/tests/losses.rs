@@ -1,16 +1,34 @@
-use super::*;
+use std::num::NonZeroUsize;
+
+#[cfg(feature = "training")]
+use burn::tensor::Gradients;
+use burn::tensor::{Device, Tensor, TensorData};
+
+use super::keyed_model;
+use crate::config::{Field, Init};
+use crate::data::BatchShape;
+use crate::dynamics::config::ConfigInput;
+#[cfg(feature = "training")]
+use crate::dynamics::losses::DynamicsLosses;
+use crate::dynamics::losses::Objective;
+#[cfg(feature = "training")]
+use crate::dynamics::model::Model;
+use crate::dynamics::noise::{Noise, NoiseKey, StreamId};
+use crate::dynamics::sequence_objective::SequenceInputs;
+use crate::internal::golden;
 
 /// The public sequence objective preserves the raw-tensor oracle's terms and every parameter
 /// gradient bit-for-bit for the same model, objective, window and keyed noise stream.
 #[cfg(feature = "training")]
 #[test]
 fn sequence_objective_matches_raw_sequence_terms_and_parameter_gradients() {
-    use crate::data::TransitionBatchInput;
-    use crate::dynamics::noise::UniformSource;
     use burn::module::{Module, ModuleVisitor, Param};
 
+    use crate::data::TransitionBatchInput;
+    use crate::dynamics::noise::UniformSource;
+
     struct GradBits<'a> {
-        gradients: &'a burn::tensor::Gradients,
+        gradients: &'a Gradients,
         values: Vec<Vec<u32>>,
     }
     impl ModuleVisitor for GradBits<'_> {
@@ -19,7 +37,7 @@ fn sequence_objective_matches_raw_sequence_terms_and_parameter_gradients() {
                 param
                     .val()
                     .grad(self.gradients)
-                    .map(bits)
+                    .map(golden::bits)
                     .unwrap_or_default(),
             );
         }
@@ -42,11 +60,11 @@ fn sequence_objective_matches_raw_sequence_terms_and_parameter_gradients() {
         continuation: Tensor<1>,
     ) -> (Vec<Vec<u32>>, Vec<Vec<u32>>) {
         let terms = [
-            bits(reconstruction.clone()),
-            bits(reward.clone()),
-            bits(kl.clone()),
-            bits(open_loop.clone()),
-            bits(continuation.clone()),
+            golden::bits(reconstruction.clone()),
+            golden::bits(reward.clone()),
+            golden::bits(kl.clone()),
+            golden::bits(open_loop.clone()),
+            golden::bits(continuation.clone()),
         ];
         let gradients = total(reconstruction, reward, kl, open_loop, continuation).backward();
         let mut visited = GradBits {
@@ -59,18 +77,15 @@ fn sequence_objective_matches_raw_sequence_terms_and_parameter_gradients() {
 
     let device = Device::flex().autodiff();
     let config = ConfigInput::resolve_layers(&[ConfigInput {
-        hidden: crate::config::Field::Set(6),
-        groups: crate::config::Field::Set(2),
-        classes: crate::config::Field::Set(3),
-        feature: crate::config::Field::Set(5),
+        hidden: Field::Set(6),
+        groups: Field::Set(2),
+        classes: Field::Set(3),
+        feature: Field::Set(5),
         ..Default::default()
     }])
     .unwrap();
     let model = config
-        .build_model_with_init(
-            &device,
-            Init::Keyed(crate::dynamics::noise::NoiseKey::new(81)),
-        )
+        .build_model_with_init(&device, Init::Keyed(NoiseKey::new(81)))
         .unwrap();
     let batch = config
         .validate_batch(TransitionBatchInput::new(
@@ -84,8 +99,8 @@ fn sequence_objective_matches_raw_sequence_terms_and_parameter_gradients() {
         .unwrap();
     let objective = Objective::default();
     let noise = Noise::Keyed {
-        key: crate::dynamics::noise::NoiseKey::new(82),
-        stream: crate::dynamics::noise::StreamId::new(4),
+        key: NoiseKey::new(82),
+        stream: StreamId::new(4),
     };
     let stable = model
         .sequence_objective_losses(&batch, &objective, 1, noise)
@@ -122,7 +137,7 @@ fn sequence_objective_matches_raw_sequence_terms_and_parameter_gradients() {
     let raw = crate::dynamics::sequence_objective::run_sequence(
         model.inner(),
         &config.legacy(&objective),
-        crate::dynamics::sequence_objective::SequenceInputs {
+        SequenceInputs {
             observations: &observations,
             actions: &actions,
             rewards: &rewards,
@@ -162,19 +177,16 @@ fn legacy_batch_oracle(device: &Device) -> String {
         }
     }
     let config = ConfigInput::resolve_layers(&[ConfigInput {
-        hidden: crate::config::Field::Set(6),
-        groups: crate::config::Field::Set(3),
-        classes: crate::config::Field::Set(4),
-        feature: crate::config::Field::Set(5),
-        unimix: crate::config::Field::Set(0.1),
+        hidden: Field::Set(6),
+        groups: Field::Set(3),
+        classes: Field::Set(4),
+        feature: Field::Set(5),
+        unimix: Field::Set(0.1),
         ..Default::default()
     }])
     .expect("oracle configuration is valid");
     let model = config
-        .build_model_with_init(
-            device,
-            Init::Keyed(crate::dynamics::noise::NoiseKey::new(311)),
-        )
+        .build_model_with_init(device, Init::Keyed(NoiseKey::new(311)))
         .expect("oracle model construction succeeds");
     let objective = Objective::default();
     let mut report = String::new();
@@ -200,8 +212,8 @@ fn legacy_batch_oracle(device: &Device) -> String {
             ))
             .expect("oracle batch is valid");
         let noise = Noise::Keyed {
-            key: crate::dynamics::noise::NoiseKey::new(29),
-            stream: crate::dynamics::noise::StreamId::new(steps as u64),
+            key: NoiseKey::new(29),
+            stream: StreamId::new(steps as u64),
         };
         let features = Tensor::<3>::from_data(
             TensorData::new(
@@ -231,20 +243,20 @@ fn legacy_batch_oracle(device: &Device) -> String {
         ] {
             report.push_str(&format!(
                 "T={steps} {name} recon={:08x} kl={:08x}",
-                bits(losses.reconstruction.clone())[0],
-                bits(losses.kl.clone())[0]
+                golden::bits(losses.reconstruction.clone())[0],
+                golden::bits(losses.kl.clone())[0]
             ));
             #[cfg(feature = "training")]
             if device.is_autodiff() {
                 use burn::module::{Module, ModuleVisitor, Param};
                 struct Digest<'a> {
-                    grads: &'a burn::tensor::Gradients,
+                    grads: &'a Gradients,
                     hash: u64,
                 }
                 impl ModuleVisitor for Digest<'_> {
                     fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
                         match param.val().grad(self.grads) {
-                            Some(grad) => fnv(&mut self.hash, bits(grad)),
+                            Some(grad) => fnv(&mut self.hash, golden::bits(grad)),
                             None => fnv(&mut self.hash, vec![u32::MAX]),
                         }
                     }
@@ -258,7 +270,7 @@ fn legacy_batch_oracle(device: &Device) -> String {
                 if name == "losses_with_features" {
                     fnv(
                         &mut digest.hash,
-                        bits(
+                        golden::bits(
                             features
                                 .grad(&grads)
                                 .expect("features require gradients on autodiff device"),
@@ -279,10 +291,10 @@ fn losses_and_attached_features_match_for_padded_multi_lane_batches() {
 
     let device = Device::flex();
     let config = ConfigInput::resolve_layers(&[ConfigInput {
-        hidden: crate::config::Field::Set(8),
-        groups: crate::config::Field::Set(2),
-        classes: crate::config::Field::Set(3),
-        feature: crate::config::Field::Set(8),
+        hidden: Field::Set(8),
+        groups: Field::Set(2),
+        classes: Field::Set(3),
+        feature: Field::Set(8),
         ..Default::default()
     }])
     .unwrap();
@@ -300,15 +312,18 @@ fn losses_and_attached_features_match_for_padded_multi_lane_batches() {
         .encode_sequence_values(&model.upload_observations(&batch, &device))
         .unwrap();
     let noise = Noise::Keyed {
-        key: crate::dynamics::noise::NoiseKey::new(431),
-        stream: crate::dynamics::noise::StreamId::new(17),
+        key: NoiseKey::new(431),
+        stream: StreamId::new(17),
     };
     let direct = model.losses(&batch, &Objective::default(), noise).unwrap();
     let attached = model
         .losses_with_features(&batch, features, &Objective::default(), noise)
         .unwrap();
-    assert_eq!(bits(direct.reconstruction), bits(attached.reconstruction));
-    assert_eq!(bits(direct.kl), bits(attached.kl));
+    assert_eq!(
+        golden::bits(direct.reconstruction),
+        golden::bits(attached.reconstruction)
+    );
+    assert_eq!(golden::bits(direct.kl), golden::bits(attached.kl));
 }
 
 #[test]
@@ -318,10 +333,10 @@ fn public_losses_match_compat_sequence_with_resolved_objective_bits() {
 
     let device = Device::flex();
     let config = ConfigInput::resolve_layers(&[ConfigInput {
-        hidden: crate::config::Field::Set(8),
-        groups: crate::config::Field::Set(2),
-        classes: crate::config::Field::Set(3),
-        feature: crate::config::Field::Set(8),
+        hidden: Field::Set(8),
+        groups: Field::Set(2),
+        classes: Field::Set(3),
+        feature: Field::Set(8),
         ..Default::default()
     }])
     .unwrap();
@@ -338,8 +353,8 @@ fn public_losses_match_compat_sequence_with_resolved_objective_bits() {
         .unwrap();
     let objective = Objective::default();
     let noise = Noise::Keyed {
-        key: crate::dynamics::noise::NoiseKey::new(27),
-        stream: crate::dynamics::noise::StreamId::new(8),
+        key: NoiseKey::new(27),
+        stream: StreamId::new(8),
     };
     let actual = model.losses(&batch, &objective, noise).unwrap();
     let n = batch.batch_size();
@@ -366,7 +381,7 @@ fn public_losses_match_compat_sequence_with_resolved_objective_bits() {
     let expected = crate::dynamics::sequence_objective::run_sequence(
         model.inner(),
         &legacy_config,
-        crate::dynamics::sequence_objective::SequenceInputs {
+        SequenceInputs {
             observations: &observations,
             actions: &actions,
             rewards: &rewards,
@@ -378,29 +393,33 @@ fn public_losses_match_compat_sequence_with_resolved_objective_bits() {
         &device,
     )
     .unwrap();
-    assert_eq!(bits(actual.reconstruction.clone()), bits(expected.recon));
-    assert_eq!(bits(actual.kl.clone()), bits(expected.kl));
+    assert_eq!(
+        golden::bits(actual.reconstruction.clone()),
+        golden::bits(expected.recon)
+    );
+    assert_eq!(golden::bits(actual.kl.clone()), golden::bits(expected.kl));
 
     let identity = model.shape.config_digest;
     let changed_objective = Objective::new(100.0, 0.8, 1.7).unwrap();
     let changed = model.losses(&batch, &changed_objective, noise).unwrap();
-    assert_ne!(bits(actual.kl), bits(changed.kl));
+    assert_ne!(golden::bits(actual.kl), golden::bits(changed.kl));
     assert_eq!(model.shape.config_digest, identity);
     assert_eq!(config.legacy(&changed_objective).kl_scale, 1.7);
 }
 
 #[test]
 fn keyed_losses_use_the_23_bit_transform_instead_of_rand_conversion() {
+    use rand::RngExt;
+
     use crate::data::TransitionBatchInput;
     use crate::dynamics::noise::UniformSource;
-    use rand::RngExt;
 
     let device = Device::flex();
     let config = ConfigInput::resolve_layers(&[ConfigInput {
-        hidden: crate::config::Field::Set(8),
-        groups: crate::config::Field::Set(8),
-        classes: crate::config::Field::Set(64),
-        feature: crate::config::Field::Set(8),
+        hidden: Field::Set(8),
+        groups: Field::Set(8),
+        classes: Field::Set(64),
+        feature: Field::Set(8),
         ..Default::default()
     }])
     .unwrap();
@@ -442,8 +461,8 @@ fn keyed_losses_use_the_23_bit_transform_instead_of_rand_conversion() {
     let mut noise = None;
     'search: for seed in 0..1_000_000 {
         let candidate = Noise::Keyed {
-            key: crate::dynamics::noise::NoiseKey::new(seed),
-            stream: crate::dynamics::noise::StreamId::new(8),
+            key: NoiseKey::new(seed),
+            stream: StreamId::new(8),
         };
         let mut keyed = crate::dynamics::noise::sequence_rng(candidate);
         let mut rand_converted = crate::dynamics::noise::sequence_rng(candidate);
@@ -488,7 +507,7 @@ fn keyed_losses_use_the_23_bit_transform_instead_of_rand_conversion() {
     let rand_converted = crate::dynamics::sequence_objective::run_sequence(
         model.inner(),
         &legacy_config,
-        crate::dynamics::sequence_objective::SequenceInputs {
+        SequenceInputs {
             observations: &observations,
             actions: &actions,
             rewards: &rewards,
@@ -502,8 +521,8 @@ fn keyed_losses_use_the_23_bit_transform_instead_of_rand_conversion() {
     .unwrap();
 
     assert!(
-        bits(actual.reconstruction) != bits(rand_converted.recon)
-            || bits(actual.kl) != bits(rand_converted.kl),
+        golden::bits(actual.reconstruction) != golden::bits(rand_converted.recon)
+            || golden::bits(actual.kl) != golden::bits(rand_converted.kl),
         "keyed losses must differ from Rand's conversion of the same keyed words"
     );
 }
@@ -514,10 +533,10 @@ fn changing_objective_does_not_invalidate_a_carry() {
 
     let device = Device::flex();
     let config = ConfigInput::resolve_layers(&[ConfigInput {
-        hidden: crate::config::Field::Set(8),
-        groups: crate::config::Field::Set(2),
-        classes: crate::config::Field::Set(3),
-        feature: crate::config::Field::Set(8),
+        hidden: Field::Set(8),
+        groups: Field::Set(2),
+        classes: Field::Set(3),
+        feature: Field::Set(8),
         ..Default::default()
     }])
     .unwrap();
@@ -534,8 +553,8 @@ fn changing_objective_does_not_invalidate_a_carry() {
         ))
         .unwrap();
     let noise = Noise::Keyed {
-        key: crate::dynamics::noise::NoiseKey::new(27),
-        stream: crate::dynamics::noise::StreamId::new(8),
+        key: NoiseKey::new(27),
+        stream: StreamId::new(8),
     };
 
     let _ = model.losses(&batch, &Objective::default(), noise).unwrap();
@@ -565,35 +584,38 @@ fn changing_objective_does_not_invalidate_a_carry() {
 #[cfg(feature = "training")]
 #[test]
 fn losses_equal_attached_flattened_features_in_value_and_gradient() {
-    use crate::data::{TransitionBatchInput, ValidatedBatch};
     use burn::module::{Module, ModuleVisitor, Param};
 
+    use crate::data::{TransitionBatchInput, ValidatedBatch};
+
     struct Grads<'a> {
-        grads: &'a burn::tensor::Gradients,
+        grads: &'a Gradients,
         bits: Vec<Vec<u32>>,
     }
     impl ModuleVisitor for Grads<'_> {
         fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
-            self.bits
-                .push(param.val().grad(self.grads).map(bits).unwrap_or_default());
+            self.bits.push(
+                param
+                    .val()
+                    .grad(self.grads)
+                    .map(golden::bits)
+                    .unwrap_or_default(),
+            );
         }
     }
 
     let device = Device::flex().autodiff();
     let config = ConfigInput::resolve_layers(&[ConfigInput {
-        hidden: crate::config::Field::Set(8),
-        groups: crate::config::Field::Set(2),
-        classes: crate::config::Field::Set(3),
-        feature: crate::config::Field::Set(8),
-        unimix: crate::config::Field::Set(0.1),
+        hidden: Field::Set(8),
+        groups: Field::Set(2),
+        classes: Field::Set(3),
+        feature: Field::Set(8),
+        unimix: Field::Set(0.1),
         ..Default::default()
     }])
     .unwrap();
     let model = config
-        .build_model_with_init(
-            &device,
-            Init::Keyed(crate::dynamics::noise::NoiseKey::new(73)),
-        )
+        .build_model_with_init(&device, Init::Keyed(NoiseKey::new(73)))
         .unwrap();
     let batch = ValidatedBatch::try_from(TransitionBatchInput::new(
         BatchShape::new(3, 4, 4, 2),
@@ -605,11 +627,14 @@ fn losses_equal_attached_flattened_features_in_value_and_gradient() {
     ))
     .unwrap();
     let noise = Noise::Keyed {
-        key: crate::dynamics::noise::NoiseKey::new(74),
-        stream: crate::dynamics::noise::StreamId::new(5),
+        key: NoiseKey::new(74),
+        stream: StreamId::new(5),
     };
     let run = |losses: DynamicsLosses| {
-        let values = (bits(losses.reconstruction.clone()), bits(losses.kl.clone()));
+        let values = (
+            golden::bits(losses.reconstruction.clone()),
+            golden::bits(losses.kl.clone()),
+        );
         let grads = (losses.reconstruction + losses.kl).backward();
         let mut visitor = Grads {
             grads: &grads,
@@ -637,22 +662,19 @@ fn legacy_masked_middle_step_still_feeds_the_recurrence() {
     use crate::data::TransitionBatchInput;
     let device = Device::flex();
     let config = ConfigInput::resolve_layers(&[ConfigInput {
-        hidden: crate::config::Field::Set(6),
-        groups: crate::config::Field::Set(2),
-        classes: crate::config::Field::Set(3),
-        feature: crate::config::Field::Set(5),
+        hidden: Field::Set(6),
+        groups: Field::Set(2),
+        classes: Field::Set(3),
+        feature: Field::Set(5),
         ..Default::default()
     }])
     .unwrap();
     let model = config
-        .build_model_with_init(
-            &device,
-            Init::Keyed(crate::dynamics::noise::NoiseKey::new(41)),
-        )
+        .build_model_with_init(&device, Init::Keyed(NoiseKey::new(41)))
         .unwrap();
     let noise = Noise::Keyed {
-        key: crate::dynamics::noise::NoiseKey::new(42),
-        stream: crate::dynamics::noise::StreamId::new(1),
+        key: NoiseKey::new(42),
+        stream: StreamId::new(1),
     };
     let losses = |delta: &[f32], mask: [f32; 3]| {
         let batch = config
@@ -680,7 +702,10 @@ fn legacy_masked_middle_step_still_feeds_the_recurrence() {
         let losses = model
             .losses_with_features(&batch, features, &Objective::default(), noise)
             .unwrap();
-        (bits(losses.reconstruction)[0], bits(losses.kl)[0])
+        (
+            golden::bits(losses.reconstruction)[0],
+            golden::bits(losses.kl)[0],
+        )
     };
     // Opposite moves of the masked middle step's features select different latents there,
     // which reach the last step only through the recurrence and change its terms.
@@ -696,7 +721,7 @@ fn legacy_masked_middle_step_still_feeds_the_recurrence() {
 fn legacy_batch_losses_match_the_recorded_oracle() {
     let report = legacy_batch_oracle(&Device::flex());
     println!("{report}");
-    crate::internal::golden::assert_report(
+    golden::assert_report(
         "legacy batch losses",
         &report,
         &[
@@ -732,7 +757,7 @@ fn legacy_batch_gradients_match_the_recorded_oracle() {
     // The T=2 `losses` digest was re-recorded for single-pass encoding: its one flattened encoder
     // pass reassociates the encoder weight gradient while the losses keep their bits; the
     // attached-features rows, encoded outside the loss, are unchanged.
-    crate::internal::golden::assert_report(
+    golden::assert_report(
         "legacy batch gradients",
         &report,
         &[

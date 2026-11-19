@@ -7,8 +7,10 @@ license = "Apache-2.0 OR MIT"
 description = "Reusable action-conditioned dynamics models in Rust"
 readme = "README.md"
 repository = "https://github.com/AndrejOrsula/world_model"
+keywords = ["world-model", "dynamics", "reinforcement-learning", "burn"]
+categories = ["science", "algorithms"]
 include = [
-    "Cargo.toml",
+    "/Cargo.toml",
     # Anchored: an unanchored pattern also matches nested files such as
     # `web/node_modules/playwright-core/NOTICE`, even when Git ignores them.
     "/README.md",
@@ -19,15 +21,16 @@ include = [
     # Nothing under `tests/`: integration tests, recorded oracles and their fixtures stay in the
 ]
 
+# `document-features` renders the `##` comments below into the crate documentation.
 [features]
-# Single-threaded CPU backend for the default inference path.
 default = ["flex"]
+## Single-threaded CPU backend for the default inference path (enabled by default).
 flex = ["burn/flex"]
-# Enables Burn autodiff and optimizers, including the standalone dynamics model fitter.
+## Enables Burn autodiff and optimizers, including the standalone dynamics model fitter.
 training = ["burn/autodiff", "burn/optim"]
-# Adds serialization for configuration and provenance types.
+## Adds serialization for configuration inputs and action schemas.
 serde = ["dep:serde"]
-# Adds versioned inference snapshots and resumable trainer checkpoint codecs.
+## Adds versioned inference snapshots and resumable trainer checkpoint codecs; implies `serde`.
 checkpoint = [
     "serde",
     "dep:serde_json",
@@ -38,11 +41,11 @@ checkpoint = [
     "dep:sha2",
     "burn/safetensors",
 ]
-# Enables SIMD Flex kernels; numerical comparisons use the declared tolerances.
+## Enables SIMD Flex kernels; numerical comparisons use the declared tolerances.
 simd = ["flex", "burn/simd"]
-# Enables parallel Flex kernels; numerical comparisons use the declared tolerances.
+## Enables parallel Flex kernels; numerical comparisons use the declared tolerances.
 rayon = ["flex", "burn/rayon"]
-# Enables the WGPU backend; callers choose the device at runtime.
+## Enables the WGPU backend; callers choose the device at runtime.
 wgpu = ["burn/wgpu"]
 
 [dependencies]

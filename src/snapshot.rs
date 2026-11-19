@@ -1,7 +1,8 @@
 //! Stable snapshot descriptors, payload containers, limits, and RNG cursor domains.
-
-#[cfg(feature = "checkpoint")]
-pub(crate) mod codec;
+#[cfg(all(feature = "training", feature = "checkpoint"))]
+use crate::internal::random::NoiseKey;
+#[cfg(all(feature = "training", feature = "checkpoint"))]
+use crate::internal::random::StreamId;
 
 /// Burn release this crate links, recorded as producer provenance in every snapshot.
 ///
@@ -16,14 +17,14 @@ pub const BURN_VERSION: &str = "0.22.1";
 ///
 /// An explicit list, never a range, compared by exact string equality: it always contains
 /// [`BURN_VERSION`], and each older release in it was admitted with the cross-version evidence that
-/// a committed inference fixture that reproduces the recorded single-threaded Flex outputs written
-/// by that release whose single-threaded Flex outputs are bit-identical under this build. Trainer
+/// the repository's supported-producer policy requires: a committed inference fixture written by
+/// that release whose single-threaded Flex outputs are bit-identical under this build. Trainer
 /// snapshots are not covered: their `burnpack` optimizer record has no cross-version guarantee, so
 /// `optimizer.burn_version` must equal [`BURN_VERSION`]. CI checks that the list names
 /// [`BURN_VERSION`] once and is unique and sorted ascending by version.
 ///
-/// `0.22.0` was admitted with the Burn 0.22.1 upgrade: `tests/fixtures/inference/burn-0.22.0/`
-/// loads under this build with outputs bit-identical to its recorded `x86_64-fma` and
+/// `0.22.0` was admitted with the Burn 0.22.1 upgrade: the repository's `burn-0.22.0` inference
+/// fixture loads under this build with outputs bit-identical to its recorded `x86_64-fma` and
 /// `aarch64-neon` goldens.
 pub const ACCEPTED_INFERENCE_PRODUCERS: &[&str] = &["0.22.0", BURN_VERSION];
 
@@ -176,7 +177,7 @@ impl SnapshotLimits {
 #[non_exhaustive]
 #[cfg(all(feature = "training", feature = "checkpoint"))]
 pub struct RngSnapshot {
-    pub(crate) key: crate::internal::random::NoiseKey,
+    pub(crate) key: NoiseKey,
     pub(crate) streams: Vec<StreamCursor>,
 }
 
@@ -188,7 +189,7 @@ pub struct RngSnapshot {
 /// use for its next draw when training resumes.
 pub struct StreamCursor {
     pub(crate) stream: TrainerStream,
-    pub(crate) id: crate::internal::random::StreamId,
+    pub(crate) id: StreamId,
     pub(crate) next_counter: u64,
 }
 

@@ -2,8 +2,6 @@
 #[cfg(feature = "flex")]
 mod common;
 
-#[cfg(feature = "flex")]
-use common::block_on;
 use world_model::data::{
     ActionSchema, BatchShape, ContinuationConvention, DataLimits, PackedTargetBlock,
     TransitionDataInput, TransitionMetadata, ValidatedTransitionBatch,
@@ -432,7 +430,7 @@ fn device_ingress_is_async_and_uses_the_same_host_validation() {
         None,
         TransitionMetadata::default(),
     );
-    let validated = block_on(ValidatedTransitionBatch::try_from_device(input)).unwrap();
+    let validated = common::block_on(ValidatedTransitionBatch::try_from_device(input)).unwrap();
     assert_eq!(validated.shape(), BatchShape::new(1, 2, 2, 1));
     assert_eq!(validated.valid(), &[true, true]);
 }
@@ -460,7 +458,7 @@ fn device_ingress_requires_a_convention_for_continuation_targets() {
         TransitionMetadata::default(),
     );
     assert!(matches!(
-        block_on(ValidatedTransitionBatch::try_from_device(input)),
+        common::block_on(ValidatedTransitionBatch::try_from_device(input)),
         Err(DataError::InvalidValue {
             field: "continuations.missing_convention",
             index: 0
@@ -515,7 +513,8 @@ fn device_packed_targets_match_host_round_trip_for_all_target_kinds() {
         Some(ContinuationConvention::BootstrapAtTruncation),
         TransitionMetadata::default(),
     );
-    let device_batch = block_on(ValidatedTransitionBatch::try_from_device(device_input)).unwrap();
+    let device_batch =
+        common::block_on(ValidatedTransitionBatch::try_from_device(device_input)).unwrap();
 
     assert_eq!(
         device_batch.successors().unwrap().indices(),
@@ -574,7 +573,7 @@ fn device_packed_target_shape_and_indices_are_checked_before_value_readback() {
         Tensor::from_data(TensorData::new(vec![f32::NAN], [1, 1]), &device),
     );
     assert_eq!(
-        block_on(ValidatedTransitionBatch::try_from_device(make_input(Some(
+        common::block_on(ValidatedTransitionBatch::try_from_device(make_input(Some(
             wrong_width
         ))))
         .err(),
@@ -591,7 +590,7 @@ fn device_packed_target_shape_and_indices_are_checked_before_value_readback() {
         Tensor::from_data(TensorData::new(vec![f32::NAN], [1, 1]), &device),
     );
     assert_eq!(
-        block_on(ValidatedTransitionBatch::try_from_device(make_input(Some(
+        common::block_on(ValidatedTransitionBatch::try_from_device(make_input(Some(
             wrong_shape
         ))))
         .err(),
@@ -613,7 +612,7 @@ fn device_packed_target_shape_and_indices_are_checked_before_value_readback() {
             ),
         );
         assert_eq!(
-            block_on(ValidatedTransitionBatch::try_from_device(make_input(Some(
+            common::block_on(ValidatedTransitionBatch::try_from_device(make_input(Some(
                 invalid_indices
             ))))
             .err(),
@@ -677,7 +676,7 @@ fn device_packed_target_values_report_exact_non_finite_and_valid_row_errors() {
         ),
     ] {
         assert_eq!(
-            block_on(ValidatedTransitionBatch::try_from_device(input)).err(),
+            common::block_on(ValidatedTransitionBatch::try_from_device(input)).err(),
             Some(error)
         );
     }
@@ -688,7 +687,7 @@ fn device_packed_target_values_report_exact_non_finite_and_valid_row_errors() {
         Tensor::from_data(TensorData::new(vec![0.0, 1.0], [1, 2]), &device),
     );
     assert_eq!(
-        block_on(ValidatedTransitionBatch::try_from_device(make_input(
+        common::block_on(ValidatedTransitionBatch::try_from_device(make_input(
             Some(padded),
             None,
             None
@@ -730,7 +729,7 @@ fn device_ingress_preserves_zero_width_actions_like_host_ingress() {
         None,
         TransitionMetadata::default(),
     );
-    let device_batch = block_on(ValidatedTransitionBatch::try_from_device(input)).unwrap();
+    let device_batch = common::block_on(ValidatedTransitionBatch::try_from_device(input)).unwrap();
     let host_batch = ValidatedTransitionBatch::try_from(TransitionDataInput::new(
         BatchShape::new(1, 2, 2, 0),
         observations.clone(),
@@ -756,7 +755,7 @@ fn device_ingress_preserves_zero_width_actions_like_host_ingress() {
         Tensor::from_data(TensorData::new(vec![1.0, 1.0], [1, 2, 1]), &device),
         Tensor::from_data(TensorData::new(vec![1.0, 1.0], [1, 2]), &device),
     );
-    let legacy_device = block_on(ValidatedBatch::try_from_device(legacy)).unwrap();
+    let legacy_device = common::block_on(ValidatedBatch::try_from_device(legacy)).unwrap();
     let legacy_host = ValidatedBatch::try_from(TransitionBatchInput::new(
         BatchShape::new(1, 2, 2, 0),
         observations,
@@ -795,7 +794,7 @@ fn configured_device_limit_rejects_before_async_readback() {
         DataLimits::default().with_max_bytes(4),
     );
     assert!(matches!(
-        block_on(future),
+        common::block_on(future),
         Err(DataError::Limit {
             what: "transition payload bytes"
         })
@@ -876,7 +875,7 @@ fn device_zero_dimensions_name_the_first_offending_dimension() {
             TransitionMetadata::default(),
         );
         assert_eq!(
-            block_on(ValidatedTransitionBatch::try_from_device(input)).err(),
+            common::block_on(ValidatedTransitionBatch::try_from_device(input)).err(),
             Some(DataError::Shape {
                 field,
                 expected: vec![1],

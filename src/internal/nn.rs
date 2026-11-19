@@ -1,11 +1,11 @@
-use crate::config::ObservationPart;
-use crate::error::{ConfigError, ModelError};
-use burn::module::Module;
-use burn::module::Param;
+use burn::module::{Module, Param};
 use burn::nn::conv::{Conv2d, Conv2dConfig};
 use burn::nn::{Linear, LinearConfig, PaddingConfig2d};
-use burn::tensor::activation;
-use burn::tensor::{Device, Tensor};
+use burn::tensor::{Device, Tensor, TensorData, activation};
+
+use crate::config::ObservationPart;
+use crate::error::{ConfigError, ModelError};
+use crate::internal::random::{NoiseKey, StreamId};
 
 /// Two-layer MLP head (`ReLU` hidden).
 #[derive(Module, Debug)]
@@ -50,8 +50,8 @@ impl Mlp {
         hidden: usize,
         d_out: usize,
         device: &Device,
-        key: crate::internal::random::NoiseKey,
-        stream: crate::internal::random::StreamId,
+        key: NoiseKey,
+        stream: StreamId,
         path: &str,
     ) -> Self {
         Self {
@@ -230,8 +230,8 @@ impl ConvEncoder {
         width: usize,
         latent: usize,
         device: &Device,
-        key: crate::internal::random::NoiseKey,
-        stream: crate::internal::random::StreamId,
+        key: NoiseKey,
+        stream: StreamId,
         path: &str,
     ) -> Self {
         let h = height.div_ceil(2).div_ceil(2);
@@ -310,11 +310,16 @@ impl LatentEncoder {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MixedComponentDescriptor {
     State {
+        /// First flat column; equals the previous component's end, or zero for the first.
         offset: usize,
+        /// Number of raw state columns.
         dim: usize,
     },
     Pixels {
+        /// First flat column; equals the previous component's end, or zero for the first.
         offset: usize,
+        /// Channel count, the outermost CHW axis; the image spans `channels * height * width`
+        /// columns.
         channels: usize,
         height: usize,
         width: usize,
@@ -517,16 +522,22 @@ fn component_end(
 /// State branch of a mixed encoder.
 #[derive(Module, Debug)]
 pub struct MixedStatePart {
+    /// Maps the `[batch, dim]` state slice to `[batch, latent]`.
     pub mlp: Mlp,
+    /// First column of the state slice; [`MixedEncoder::forward`] reads `offset..offset + dim`.
     pub offset: usize,
+    /// Width of the state slice; must equal the MLP's input width.
     pub dim: usize,
 }
 
 /// Pixel branch of a mixed encoder.
 #[derive(Module, Debug)]
 pub struct MixedPixelsPart {
+    /// Encodes the flattened CHW image slice to `[batch, latent]`.
     pub conv: ConvEncoder,
+    /// First column of the image slice; [`MixedEncoder::forward`] reads `offset..offset + len`.
     pub offset: usize,
+    /// Width of the image slice; must equal `channels * height * width` of `conv`.
     pub len: usize,
 }
 
@@ -541,7 +552,11 @@ pub enum MixedPart {
 /// Ordered component encoders fused back to one latent feature vector.
 #[derive(Module, Debug)]
 pub struct MixedEncoder {
+    /// Branches in packing order; their slices tile the flat observation contiguously from
+    /// column zero.
     pub parts: Vec<MixedPart>,
+    /// Maps the concatenated branch outputs, `[batch, parts.len() * latent]`, to
+    /// `[batch, latent]`.
     pub fuse: Linear,
 }
 
@@ -648,8 +663,8 @@ impl MixedEncoder {
         hidden: usize,
         latent: usize,
         device: &Device,
-        key: crate::internal::random::NoiseKey,
-        stream: crate::internal::random::StreamId,
+        key: NoiseKey,
+        stream: StreamId,
         path: &str,
         [state, pixels]: [&str; 2],
     ) -> Self {
@@ -779,8 +794,8 @@ impl GruCell {
         d_in: usize,
         d_hidden: usize,
         device: &Device,
-        key: crate::internal::random::NoiseKey,
-        stream: crate::internal::random::StreamId,
+        key: NoiseKey,
+        stream: StreamId,
     ) -> Self {
         let width = d_in + d_hidden;
         Self {
@@ -858,8 +873,8 @@ fn keyed_linear(
     d_in: usize,
     d_out: usize,
     device: &Device,
-    key: crate::internal::random::NoiseKey,
-    stream: crate::internal::random::StreamId,
+    key: NoiseKey,
+    stream: StreamId,
     path: &str,
 ) -> Linear {
     let bound = 1.0 / (d_in as f32).sqrt();
@@ -887,8 +902,8 @@ fn keyed_conv(
     channels_in: usize,
     channels_out: usize,
     device: &Device,
-    key: crate::internal::random::NoiseKey,
-    stream: crate::internal::random::StreamId,
+    key: NoiseKey,
+    stream: StreamId,
     path: &str,
 ) -> Conv2d {
     let fan_in = channels_in * 3 * 3;
@@ -923,8 +938,8 @@ fn keyed_tensor<const D: usize>(
     path: &str,
     bound: f32,
     device: &Device,
-    key: crate::internal::random::NoiseKey,
-    stream: crate::internal::random::StreamId,
+    key: NoiseKey,
+    stream: StreamId,
 ) -> Tensor<D> {
     let elements = dims.iter().product::<usize>();
     let path_id = crate::internal::random::parameter_path_id(path);
@@ -940,7 +955,7 @@ fn keyed_tensor<const D: usize>(
             )
         })
         .collect();
-    Tensor::from_data(burn::tensor::TensorData::new(values, dims), device)
+    Tensor::from_data(TensorData::new(values, dims), device)
 }
 
 /// Pins every refusal of [`MixedEncoder::check`] and [`MixedComponentDescriptor::check_parts`]:

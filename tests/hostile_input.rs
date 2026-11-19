@@ -4,29 +4,40 @@
 //! the weights, the model revision and the optimizer parameter IDs, so each mutation, and so
 //! each accepted and rejected count, depends only on the seed and the enabled features.
 
+#[cfg(all(feature = "flex", feature = "training", feature = "checkpoint"))]
+use std::collections::BTreeMap;
+#[cfg(all(feature = "checkpoint", feature = "flex"))]
+use std::ops::Range;
+use std::panic;
 use std::panic::AssertUnwindSafe;
-use std::panic::catch_unwind;
-
-use world_model::data::ActionSchema;
-use world_model::data::BatchShape;
-use world_model::data::ContinuationConvention;
-use world_model::data::DataLimits;
-use world_model::data::PackedTargetBlock;
-use world_model::data::TransitionBatchInput;
-use world_model::data::TransitionDataInput;
-use world_model::data::TransitionMetadata;
-use world_model::data::ValidatedBatch;
-use world_model::data::ValidatedTransitionBatch;
-use world_model::error::DataError;
 
 #[cfg(all(feature = "checkpoint", feature = "flex"))]
 use burn::tensor::Device;
+#[cfg(all(feature = "flex", feature = "training", feature = "checkpoint"))]
+use burn_pack::Bytes;
+#[cfg(all(feature = "flex", feature = "training", feature = "checkpoint"))]
+use burn_pack::Reader;
+#[cfg(all(feature = "flex", feature = "training", feature = "checkpoint"))]
+use burn_pack::Scalar;
+#[cfg(all(feature = "flex", feature = "training", feature = "checkpoint"))]
+use burn_pack::Tensor;
+#[cfg(all(feature = "flex", feature = "training", feature = "checkpoint"))]
+use burn_pack::Writer;
+#[cfg(all(feature = "checkpoint", feature = "flex"))]
+use safetensors::SafeTensors;
+#[cfg(all(feature = "checkpoint", feature = "flex"))]
+use serde_json::Map;
 #[cfg(all(feature = "checkpoint", feature = "flex"))]
 use serde_json::Value;
 #[cfg(all(feature = "checkpoint", feature = "flex"))]
 use serde_json::json;
 #[cfg(all(feature = "checkpoint", feature = "flex"))]
 use world_model::config::Field;
+use world_model::data::{
+    ActionSchema, BatchShape, ContinuationConvention, DataLimits, PackedTargetBlock,
+    TransitionBatchInput, TransitionDataInput, TransitionMetadata, ValidatedBatch,
+    ValidatedTransitionBatch,
+};
 #[cfg(all(feature = "checkpoint", feature = "flex"))]
 use world_model::dynamics::ConfigInput;
 #[cfg(all(feature = "flex", feature = "training", feature = "checkpoint"))]
@@ -45,6 +56,7 @@ use world_model::dynamics::Recipe;
 use world_model::dynamics::ResolvedConfig;
 #[cfg(all(feature = "flex", feature = "training", feature = "checkpoint"))]
 use world_model::dynamics::StreamId;
+use world_model::error::DataError;
 #[cfg(all(feature = "checkpoint", feature = "flex"))]
 use world_model::error::SnapshotError;
 #[cfg(all(feature = "checkpoint", feature = "flex"))]
@@ -113,7 +125,7 @@ impl Tally {
 
 /// Runs one case and fails the test, naming the case, if the case panics.
 fn run_case<T>(index: usize, kind: &str, case: impl FnOnce() -> T) -> T {
-    catch_unwind(AssertUnwindSafe(case)).unwrap_or_else(|payload| {
+    panic::catch_unwind(AssertUnwindSafe(case)).unwrap_or_else(|payload| {
         let message = payload
             .downcast_ref::<&str>()
             .map(|message| (*message).to_owned())
@@ -800,8 +812,7 @@ fn small_config(hidden: usize) -> ResolvedConfig {
 
 #[cfg(all(feature = "checkpoint", feature = "flex"))]
 fn digest(bytes: &[u8]) -> String {
-    use sha2::Digest;
-    use sha2::Sha256;
+    use sha2::{Digest, Sha256};
     Sha256::digest(bytes)
         .iter()
         .fold(String::new(), |mut text, byte| {
@@ -1303,7 +1314,7 @@ fn join_weights(header: &str, data: &[u8]) -> Vec<u8> {
 }
 
 #[cfg(all(feature = "checkpoint", feature = "flex"))]
-fn flip_bits(rng: &mut SplitMix64, bytes: &mut [u8], range: std::ops::Range<usize>) {
+fn flip_bits(rng: &mut SplitMix64, bytes: &mut [u8], range: Range<usize>) {
     for _ in 0..=rng.below(3) {
         let at = range.start + rng.below(range.len());
         bytes[at] ^= 1 << rng.below(8);
@@ -1463,8 +1474,7 @@ fn edit_header(edit: &str, weights: &[u8]) -> Vec<u8> {
 /// The manifest tensor inventory that matches a `SafeTensors` payload.
 #[cfg(all(feature = "checkpoint", feature = "flex"))]
 fn inventory(weights: &[u8]) -> Value {
-    let parsed =
-        safetensors::SafeTensors::deserialize(weights).expect("fixture weights deserialize");
+    let parsed = SafeTensors::deserialize(weights).expect("fixture weights deserialize");
     let mut specs = parsed
         .tensors()
         .into_iter()
@@ -1590,7 +1600,7 @@ fn inference_weights_with_offsets_near_usize_max_yield_a_typed_error() {
                 json!({"dtype": "U8", "shape": [size], "data_offsets": [index * size, (index + 1) * size]}),
             )
         })
-        .collect::<serde_json::Map<_, _>>();
+        .collect::<Map<_, _>>();
     let blob = join_weights(&Value::Object(header).to_string(), &[]);
     let mut tally = Tally::default();
     let stale = run_case(0, "offset_chain_overflow", || {
@@ -1622,7 +1632,7 @@ struct TrainerFixture {
 /// record's bytes, and every mutation of them, are the same on every run.
 #[cfg(all(feature = "flex", feature = "training", feature = "checkpoint"))]
 fn canonical_optimizer(bytes: &[u8]) -> Vec<u8> {
-    let reader = burn_pack::Reader::from_bytes(burn_pack::Bytes::from_bytes_vec(bytes.to_vec()))
+    let reader = Reader::from_bytes(Bytes::from_bytes_vec(bytes.to_vec()))
         .expect("fixture Burnpack bytes parse");
     let mut by_path = reader
         .metadata()
@@ -1634,7 +1644,7 @@ fn canonical_optimizer(bytes: &[u8]) -> Vec<u8> {
         .iter()
         .enumerate()
         .map(|(index, (_, id))| (id.clone(), (index + 1).to_string()))
-        .collect::<std::collections::BTreeMap<_, _>>();
+        .collect::<BTreeMap<_, _>>();
     let rename = |key: &str| match key.split_once('.') {
         Some((id, suffix)) if renumber.contains_key(id) => format!("{}.{suffix}", renumber[id]),
         _ => key.to_owned(),
@@ -1652,12 +1662,12 @@ fn canonical_optimizer(bytes: &[u8]) -> Vec<u8> {
                     .parse::<u64>()
                     .expect("canonical parameter ID parses")
             });
-            burn_pack::Tensor::new(rename(&name), dtype, shape, id, data)
+            Tensor::new(rename(&name), dtype, shape, id, data)
         })
         .collect::<Vec<_>>();
     // The writer lays tensors out in list order.
     tensors.sort_by(|a, b| a.name.cmp(&b.name));
-    let mut writer = burn_pack::Writer::new(tensors);
+    let mut writer = Writer::new(tensors);
     for (path, id) in &by_path {
         writer = writer.with_metadata(&renumber[id], path);
     }
@@ -2021,17 +2031,16 @@ fn trainer_optimizer_mutations_yield_a_value_or_typed_error() {
 
 /// `optimizer` with the scalar `key` replaced by `value`.
 #[cfg(all(feature = "flex", feature = "training", feature = "checkpoint"))]
-fn replace_scalar(optimizer: &[u8], key: &str, value: burn_pack::Scalar) -> Vec<u8> {
-    let reader =
-        burn_pack::Reader::from_bytes(burn_pack::Bytes::from_bytes_vec(optimizer.to_vec()))
-            .expect("optimizer Burnpack bytes parse");
+fn replace_scalar(optimizer: &[u8], key: &str, value: Scalar) -> Vec<u8> {
+    let reader = Reader::from_bytes(Bytes::from_bytes_vec(optimizer.to_vec()))
+        .expect("optimizer Burnpack bytes parse");
     let metadata = reader.metadata().clone();
     let mut scalars = reader.scalars().clone();
     assert!(
         scalars.insert(key.to_owned(), value).is_some(),
         "no scalar {key}"
     );
-    let mut writer = burn_pack::Writer::new(reader.into_tensors().expect("fixture tensors decode"));
+    let mut writer = Writer::new(reader.into_tensors().expect("fixture tensors decode"));
     for (id, path) in &metadata {
         writer = writer.with_metadata(id, path);
     }
@@ -2054,7 +2063,7 @@ fn trainer_optimizer_with_inconsistent_rank_scalar_yields_a_typed_error() {
     let original: Value =
         serde_json::from_str(fixture.trainer.manifest_json()).expect("fixture JSON is valid");
     let mut tally = Tally::default();
-    let own = burn_pack::Reader::from_bytes(burn_pack::Bytes::from_bytes_vec(
+    let own = Reader::from_bytes(Bytes::from_bytes_vec(
         fixture.trainer.optimizer_bytes().to_vec(),
     ))
     .expect("fixture optimizer bytes parse")

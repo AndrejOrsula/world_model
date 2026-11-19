@@ -1,10 +1,20 @@
 //! Shared strict snapshot wire DTOs and bounded payload validation.
 
-use crate::error::SnapshotError;
-use crate::snapshot::SnapshotLimits;
+#[cfg(all(test, feature = "checkpoint"))]
+use std::cell::Cell;
+
+use safetensors::{Dtype, SafeTensors};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
+
+#[cfg(feature = "checkpoint")]
+use crate::config::ObservationPart;
+#[cfg(feature = "checkpoint")]
+use crate::data::ActionSchema;
+use crate::error::SnapshotError;
+use crate::snapshot::SnapshotLimits;
 
 const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 const MAX_SAFE_TENSORS_HEADER: usize = 1024 * 1024;
@@ -30,13 +40,13 @@ pub(crate) enum ActionSchemaV1 {
 }
 
 #[cfg(feature = "checkpoint")]
-impl From<&crate::data::ActionSchema> for ActionSchemaV1 {
-    fn from(schema: &crate::data::ActionSchema) -> Self {
+impl From<&ActionSchema> for ActionSchemaV1 {
+    fn from(schema: &ActionSchema) -> Self {
         match schema {
-            crate::data::ActionSchema::DiscreteOneHot { cardinality } => Self::DiscreteOneHot {
+            ActionSchema::DiscreteOneHot { cardinality } => Self::DiscreteOneHot {
                 cardinality: *cardinality,
             },
-            crate::data::ActionSchema::Continuous {
+            ActionSchema::Continuous {
                 lower_bounds,
                 upper_bounds,
                 units,
@@ -52,7 +62,7 @@ impl From<&crate::data::ActionSchema> for ActionSchemaV1 {
 }
 
 #[cfg(feature = "checkpoint")]
-impl From<&ActionSchemaV1> for crate::data::ActionSchema {
+impl From<&ActionSchemaV1> for ActionSchema {
     fn from(schema: &ActionSchemaV1) -> Self {
         match schema {
             ActionSchemaV1::DiscreteOneHot { cardinality } => Self::DiscreteOneHot {
@@ -73,7 +83,7 @@ impl From<&ActionSchemaV1> for crate::data::ActionSchema {
     }
 }
 
-/// Wire form of [`ObservationPart`](crate::config::ObservationPart), version 1:
+/// Wire form of [`ObservationPart`], version 1:
 /// `{"state":{"dim":D}}` or `{"pixels":{"channels":C,"height":H,"width":W}}`.
 #[cfg(feature = "checkpoint")]
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
@@ -90,11 +100,11 @@ pub(crate) enum ObservationPartV1 {
 }
 
 #[cfg(feature = "checkpoint")]
-impl From<&crate::config::ObservationPart> for ObservationPartV1 {
-    fn from(part: &crate::config::ObservationPart) -> Self {
+impl From<&ObservationPart> for ObservationPartV1 {
+    fn from(part: &ObservationPart) -> Self {
         match *part {
-            crate::config::ObservationPart::State { dim } => Self::State { dim },
-            crate::config::ObservationPart::Pixels {
+            ObservationPart::State { dim } => Self::State { dim },
+            ObservationPart::Pixels {
                 channels,
                 height,
                 width,
@@ -108,7 +118,7 @@ impl From<&crate::config::ObservationPart> for ObservationPartV1 {
 }
 
 #[cfg(feature = "checkpoint")]
-impl From<&ObservationPartV1> for crate::config::ObservationPart {
+impl From<&ObservationPartV1> for ObservationPart {
     fn from(part: &ObservationPartV1) -> Self {
         match *part {
             ObservationPartV1::State { dim } => Self::State { dim },
@@ -274,7 +284,7 @@ pub(crate) fn validate_weights(
     let mut specs = Vec::with_capacity(tensors.len());
     for (name, tensor) in tensors {
         validate_tensor_shape(&name, tensor.shape())?;
-        if tensor.dtype() == safetensors::Dtype::F32
+        if tensor.dtype() == Dtype::F32
             && tensor
                 .data()
                 .as_chunks::<4>()
@@ -297,16 +307,16 @@ pub(crate) fn validate_weights(
 
 /// Parse a `SafeTensors` payload; every payload parse goes through here.
 #[cfg(feature = "checkpoint")]
-fn parse_safetensors(bytes: &[u8]) -> Result<safetensors::SafeTensors<'_>, SnapshotError> {
+fn parse_safetensors(bytes: &[u8]) -> Result<SafeTensors<'_>, SnapshotError> {
     #[cfg(test)]
     WEIGHT_PARSES.with(|parses| parses.set(parses.get() + 1));
-    safetensors::SafeTensors::deserialize(bytes).map_err(SnapshotError::SafeTensors)
+    SafeTensors::deserialize(bytes).map_err(SnapshotError::SafeTensors)
 }
 
 #[cfg(all(test, feature = "checkpoint"))]
 thread_local! {
     /// `SafeTensors` payload parses on this thread, so a test can count one save's.
-    pub(crate) static WEIGHT_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static WEIGHT_PARSES: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Rejects a tensor data offset past the payload before `safetensors` reads the header:
@@ -315,10 +325,10 @@ thread_local! {
 /// `safetensors`, which reports it.
 #[cfg(feature = "checkpoint")]
 fn validate_data_offsets(header: &[u8], payload_len: usize) -> Result<(), SnapshotError> {
-    let Ok(serde_json::Value::Object(entries)) = serde_json::from_slice(header) else {
+    let Ok(Value::Object(entries)) = serde_json::from_slice(header) else {
         return Ok(());
     };
-    let past_payload = |offset: &serde_json::Value| {
+    let past_payload = |offset: &Value| {
         offset
             .as_u64()
             .is_some_and(|offset| u64::try_from(payload_len).map_or(true, |len| offset > len))

@@ -1,10 +1,16 @@
-use super::carry::Posterior;
-use super::model::Model;
-use super::noise::Noise;
-use crate::error::ModelError;
-use burn::tensor::Tensor;
+//! Open-loop forecasts from a posterior under a given action sequence: mean-field latent
+//! probabilities ([`Forecast`]) or sampled particles ([`SampledForecast`]), bounded by
+//! [`ForecastLimits`].
+
 use std::mem::size_of;
 use std::num::NonZeroUsize;
+
+use burn::tensor::{Device, Tensor};
+
+use super::carry::Posterior;
+use super::model::Model;
+use super::noise::{Noise, NoisePurpose};
+use crate::error::ModelError;
 
 /// Caller-supplied admission limits for forecast outputs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -264,7 +270,7 @@ fn forecast_draws(
     particles: usize,
     horizon: usize,
     from_step: u64,
-    device: &burn::tensor::Device,
+    device: &Device,
 ) -> Result<Vec<Tensor<1>>, ModelError> {
     let draw = |count: usize, t: usize| {
         let step = u64::try_from(t)
@@ -279,7 +285,7 @@ fn forecast_draws(
             count,
             step,
             0,
-            super::noise::NoisePurpose::Forecast,
+            NoisePurpose::Forecast,
             device,
         ))
     };
@@ -368,22 +374,19 @@ const fn within(value: usize, limit: usize, what: &'static str) -> Result<(), Mo
 
 #[cfg(all(test, feature = "flex"))]
 mod tests {
-    use super::*;
-    use crate::dynamics::config::ConfigInput;
-    use crate::internal::golden::bits;
     use burn::tensor::{Device, TensorData};
 
+    use super::super::noise::{NoiseKey, NoisePurpose, StreamId};
+    use super::*;
+    use crate::config::Field;
+    use crate::dynamics::config::{ConfigInput, ResolvedConfig};
+    use crate::dynamics::model::Init;
+    use crate::internal::golden;
+
     /// A model with keyed initialization, which leaves Flex's global RNG alone.
-    fn keyed_model(
-        config: &crate::dynamics::config::ResolvedConfig,
-        device: &Device,
-        key: u64,
-    ) -> Model {
+    fn keyed_model(config: &ResolvedConfig, device: &Device, key: u64) -> Model {
         config
-            .build_model_with_init(
-                device,
-                crate::dynamics::model::Init::Keyed(super::super::noise::NoiseKey::new(key)),
-            )
+            .build_model_with_init(device, Init::Keyed(NoiseKey::new(key)))
             .expect("a resolved configuration should build a keyed model")
     }
 
@@ -398,8 +401,8 @@ mod tests {
                 &model.initial_carry(NonZeroUsize::new(1).unwrap()).unwrap(),
                 obs,
                 Noise::Keyed {
-                    key: super::super::noise::NoiseKey::new(0xfeed),
-                    stream: super::super::noise::StreamId::new(1),
+                    key: NoiseKey::new(0xfeed),
+                    stream: StreamId::new(1),
                 },
             )
             .unwrap();
@@ -449,12 +452,12 @@ mod tests {
             }
         }
         assert_eq!(
-            bits(actual.future_observations),
-            bits(Tensor::cat(obs_steps, 1))
+            golden::bits(actual.future_observations),
+            golden::bits(Tensor::cat(obs_steps, 1))
         );
         assert_eq!(
-            bits(actual.future_latents),
-            bits(Tensor::cat(latent_steps, 1))
+            golden::bits(actual.future_latents),
+            golden::bits(Tensor::cat(latent_steps, 1))
         );
     }
 
@@ -462,18 +465,18 @@ mod tests {
     fn all_public_latent_paths_apply_unimix_bit_exactly() {
         let device = Device::flex();
         let config = ConfigInput::resolve_layers(&[ConfigInput {
-            hidden: crate::config::Field::Set(8),
-            groups: crate::config::Field::Set(2),
-            classes: crate::config::Field::Set(3),
-            feature: crate::config::Field::Set(8),
-            unimix: crate::config::Field::Set(0.25),
+            hidden: Field::Set(8),
+            groups: Field::Set(2),
+            classes: Field::Set(3),
+            feature: Field::Set(8),
+            unimix: Field::Set(0.25),
             ..Default::default()
         }])
         .unwrap();
         let model = keyed_model(&config, &device, 0x25);
         let noise = Noise::Keyed {
-            key: super::super::noise::NoiseKey::new(77),
-            stream: super::super::noise::StreamId::new(3),
+            key: NoiseKey::new(77),
+            stream: StreamId::new(3),
         };
         let carry = model.initial_carry(NonZeroUsize::new(1).unwrap()).unwrap();
         let observation =
@@ -497,17 +500,10 @@ mod tests {
             1,
             2,
             3,
-            (0..2).map(|lane| {
-                key.uniform(
-                    stream,
-                    carry.step,
-                    lane,
-                    super::super::noise::NoisePurpose::Observe,
-                )
-            }),
+            (0..2).map(|lane| key.uniform(stream, carry.step, lane, NoisePurpose::Observe)),
         );
         let posterior = model.observe(&carry, observation, noise).unwrap();
-        assert_eq!(bits(posterior.z.clone()), expected_observe);
+        assert_eq!(golden::bits(posterior.z.clone()), expected_observe);
 
         let actions = Tensor::from_data(TensorData::new(vec![1.0, 0.0], [1, 1, 2]), &device);
         let first_action = actions
@@ -524,8 +520,8 @@ mod tests {
             .forecast_mean_field(&posterior, actions.clone())
             .unwrap();
         assert_eq!(
-            bits(mean.future_latents),
-            bits(expected_mean.reshape([1, 1, 6]))
+            golden::bits(mean.future_latents),
+            golden::bits(expected_mean.reshape([1, 1, 6]))
         );
         let prior_probs = crate::distributions::soft_latent_unimix(prior_logits, 0.25)
             .into_data()
@@ -536,19 +532,13 @@ mod tests {
             1,
             2,
             3,
-            (0..2).map(|lane| {
-                key.uniform(
-                    stream,
-                    posterior.step + 1,
-                    lane,
-                    super::super::noise::NoisePurpose::Forecast,
-                )
-            }),
+            (0..2)
+                .map(|lane| key.uniform(stream, posterior.step + 1, lane, NoisePurpose::Forecast)),
         );
         let sampled = model
             .forecast_sampled(&posterior, actions, NonZeroUsize::new(1).unwrap(), noise)
             .unwrap();
-        assert_eq!(bits(sampled.future_latents), expected_sample);
+        assert_eq!(golden::bits(sampled.future_latents), expected_sample);
     }
 
     #[test]
@@ -562,8 +552,8 @@ mod tests {
                 &carry,
                 Tensor::from_data(TensorData::new(vec![0.0; 4], [1, 4]), &device),
                 Noise::Keyed {
-                    key: super::super::noise::NoiseKey::new(0x0e),
-                    stream: super::super::noise::StreamId::new(1),
+                    key: NoiseKey::new(0x0e),
+                    stream: StreamId::new(1),
                 },
             )
             .unwrap();

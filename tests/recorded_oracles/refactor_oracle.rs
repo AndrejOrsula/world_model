@@ -8,18 +8,29 @@
 //! `flattened_encoding_matches_per_step_encoding_within_reassociation` pins the earlier digests
 //! and bounds the difference.
 
-use burn::module::{Module, ModuleMapper, ModuleVisitor, Param};
-use burn::tensor::{Device, Tensor, TensorData};
+use std::num::NonZeroUsize;
+use std::vec::IntoIter;
 
+use burn::module::{Module, ModuleMapper, ModuleVisitor, Param};
+#[cfg(feature = "training")]
+use burn::tensor::Gradients;
+use burn::tensor::{Device, Tensor, TensorData};
 use world_model::config::Field::Set;
 use world_model::data::{
     BatchShape, TransitionBatchInput, TransitionDataInput, TransitionMetadata,
     ValidatedTransitionBatch,
 };
-use world_model::dynamics::{ConfigInput, Init, Model, Noise, NoiseKey, ResolvedConfig, StreamId};
-use world_model::unstable::{Dynamics, DynamicsConfig};
+#[cfg(feature = "training")]
+use world_model::dynamics::Fitter;
+#[cfg(feature = "training")]
+use world_model::dynamics::Recipe;
+use world_model::dynamics::{
+    ConfigInput, Init, Model, Noise, NoiseKey, Objective, ResolvedConfig, StreamId,
+};
+use world_model::unstable::{Dynamics, DynamicsConfig, SequenceInputs};
 
-use crate::golden::bits;
+use crate::common::FlexRngGuard;
+use crate::golden;
 
 fn fnv(hash: &mut u64, words: impl IntoIterator<Item = u32>) {
     for word in words {
@@ -32,7 +43,7 @@ fn fnv(hash: &mut u64, words: impl IntoIterator<Item = u32>) {
 
 fn digest<const D: usize>(tensor: Tensor<D>) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325;
-    fnv(&mut hash, bits(tensor));
+    fnv(&mut hash, golden::bits(tensor));
     hash
 }
 
@@ -41,7 +52,7 @@ struct ValueDigest(u64);
 
 impl ModuleVisitor for ValueDigest {
     fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
-        fnv(&mut self.0, bits(param.val()));
+        fnv(&mut self.0, golden::bits(param.val()));
     }
 }
 
@@ -55,7 +66,7 @@ fn module_digest<M: Module>(module: &M) -> u64 {
 /// contributes `u32::MAX`.
 #[cfg(feature = "training")]
 struct GradDigest<'a> {
-    grads: &'a burn::tensor::Gradients,
+    grads: &'a Gradients,
     hash: u64,
 }
 
@@ -63,14 +74,14 @@ struct GradDigest<'a> {
 impl ModuleVisitor for GradDigest<'_> {
     fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
         match param.val().grad(self.grads) {
-            Some(grad) => fnv(&mut self.hash, bits(grad)),
+            Some(grad) => fnv(&mut self.hash, golden::bits(grad)),
             None => fnv(&mut self.hash, [u32::MAX]),
         }
     }
 }
 
 #[cfg(feature = "training")]
-fn gradient_digest<M: Module>(module: &M, grads: &burn::tensor::Gradients) -> u64 {
+fn gradient_digest<M: Module>(module: &M, grads: &Gradients) -> u64 {
     let mut visitor = GradDigest {
         grads,
         hash: 0xcbf2_9ce4_8422_2325,
@@ -141,7 +152,7 @@ fn unstable_dynamics(model: &Model, config: &DynamicsConfig, device: &Device) ->
         }
     }
     struct Replace<'a> {
-        values: std::vec::IntoIter<TensorData>,
+        values: IntoIter<TensorData>,
         device: &'a Device,
     }
     impl ModuleMapper for Replace<'_> {
@@ -224,7 +235,7 @@ fn keyed_model(config: &ResolvedConfig, device: &Device, key: u64) -> Model {
 /// The oracle report for `device`; with an autodiff device it also digests gradients.
 fn report(device: &Device) -> String {
     let mut out = String::new();
-    let objective = world_model::dynamics::Objective::default();
+    let objective = Objective::default();
     for (name, config, raw) in configs() {
         let model = keyed_model(&config, device, 501);
         out.push_str(&format!("{name} init={:016x}\n", module_digest(&model)));
@@ -252,8 +263,8 @@ fn report(device: &Device) -> String {
             for (kind, losses) in [("transitions", transitions), ("legacy", legacy)] {
                 out.push_str(&format!(
                     "{name} B={lanes} T={steps} {kind} recon={:08x} kl={:08x}",
-                    bits(losses.reconstruction.clone())[0],
-                    bits(losses.kl.clone())[0]
+                    golden::bits(losses.reconstruction.clone())[0],
+                    golden::bits(losses.kl.clone())[0]
                 ));
                 // Only a training build has autodiff devices.
                 #[cfg(feature = "training")]
@@ -290,7 +301,7 @@ fn report(device: &Device) -> String {
             let losses = world_model::unstable::run_sequence(
                 &dynamics,
                 &legacy_config,
-                world_model::unstable::SequenceInputs {
+                SequenceInputs {
                     observations: &observations,
                     actions: &actions,
                     rewards: &rewards,
@@ -312,7 +323,7 @@ fn report(device: &Device) -> String {
                 losses.open_loop,
                 losses.continue_loss,
             ]
-            .map(|term| format!("{:08x}", bits(term)[0]));
+            .map(|term| format!("{:08x}", golden::bits(term)[0]));
             out.push_str(&format!(
                 "{name} B={lanes} run_sequence {} draws={draw}\n",
                 terms.join(" ")
@@ -337,7 +348,7 @@ fn report(device: &Device) -> String {
         for (lanes, particles) in [(1, 1), (1, 3), (2, 1), (2, 3)] {
             let horizon = 3;
             let carry = model
-                .initial_carry(std::num::NonZeroUsize::new(lanes).unwrap())
+                .initial_carry(NonZeroUsize::new(lanes).unwrap())
                 .unwrap();
             let observation = Tensor::<2>::from_data(
                 TensorData::new(
@@ -353,7 +364,7 @@ fn report(device: &Device) -> String {
                 ),
                 device,
             );
-            let particles = std::num::NonZeroUsize::new(particles).unwrap();
+            let particles = NonZeroUsize::new(particles).unwrap();
             let keyed = Noise::Keyed {
                 key: NoiseKey::new(507),
                 stream: StreamId::new(lanes as u64),
@@ -389,10 +400,10 @@ fn report(device: &Device) -> String {
 )]
 fn inference_paths_match_the_recorded_oracle() {
     // The compatibility rows reseed Flex's global RNG and digest the draws that follow.
-    let _rng = crate::common::FlexRngGuard::lock();
+    let _rng = FlexRngGuard::lock();
     let report = report(&Device::flex());
     println!("{report}");
-    crate::golden::assert_report(
+    golden::assert_report(
         "refactor inference paths",
         &report,
         &[
@@ -502,9 +513,9 @@ fn gradients_and_fitter_steps_match_the_recorded_oracle() {
     let device = Device::flex().autodiff();
     let mut report = report(&device);
     for (name, config, _) in configs() {
-        let mut fitter = world_model::dynamics::Fitter::new_with_init(
+        let mut fitter = Fitter::new_with_init(
             config.clone(),
-            world_model::dynamics::Recipe::default(),
+            Recipe::default(),
             &device,
             Init::Keyed(NoiseKey::new(513)),
         )
@@ -525,16 +536,16 @@ fn gradients_and_fitter_steps_match_the_recorded_oracle() {
                 .unwrap();
             report.push_str(&format!(
                 "{name} fit step={step} recon={:08x} kl={:08x}\n",
-                bits(outcome.losses.reconstruction)[0],
-                bits(outcome.losses.kl)[0]
+                golden::bits(outcome.losses.reconstruction)[0],
+                golden::bits(outcome.losses.kl)[0]
             ));
         }
         let params = module_digest(fitter.model());
         report.push_str(&format!("{name} fit params={params:016x}\n"));
         // The same steps over batches uploaded once end at the same parameters.
-        let mut prepared_fitter = world_model::dynamics::Fitter::new_with_init(
+        let mut prepared_fitter = Fitter::new_with_init(
             config.clone(),
-            world_model::dynamics::Recipe::default(),
+            Recipe::default(),
             &device,
             Init::Keyed(NoiseKey::new(513)),
         )
@@ -558,7 +569,7 @@ fn gradients_and_fitter_steps_match_the_recorded_oracle() {
         assert_eq!(module_digest(prepared_fitter.model()), params);
     }
     println!("{report}");
-    crate::golden::assert_report(
+    golden::assert_report(
         "refactor gradients and fitter steps",
         &report,
         &[
@@ -633,7 +644,7 @@ fn gradients_and_fitter_steps_match_the_recorded_oracle() {
 /// Every float parameter's gradient values, in module visiting order.
 #[cfg(feature = "training")]
 struct GradValues<'a> {
-    grads: &'a burn::tensor::Gradients,
+    grads: &'a Gradients,
     values: Vec<Vec<f32>>,
 }
 
@@ -662,7 +673,7 @@ impl ModuleVisitor for GradValues<'_> {
 )]
 fn flattened_encoding_matches_per_step_encoding_within_reassociation() {
     let device = Device::flex().autodiff();
-    let objective = world_model::dynamics::Objective::default();
+    let objective = Objective::default();
     let mut worst = 0.0f32;
     let mut digests = String::new();
     for (name, config, _) in configs() {
@@ -715,7 +726,10 @@ fn flattened_encoding_matches_per_step_encoding_within_reassociation() {
                     .unwrap(),
             ]
             .map(|losses| {
-                let terms = (bits(losses.reconstruction.clone()), bits(losses.kl.clone()));
+                let terms = (
+                    golden::bits(losses.reconstruction.clone()),
+                    golden::bits(losses.kl.clone()),
+                );
                 let grads = (losses.reconstruction + losses.kl).backward();
                 let mut visitor = GradValues {
                     grads: &grads,
@@ -746,7 +760,7 @@ fn flattened_encoding_matches_per_step_encoding_within_reassociation() {
     println!("worst gradient difference relative to its tensor's largest entry: {worst:e}");
     // Per-step encoding reproduces the legacy-batch gradient digests `report` recorded before
     // single-pass encoding.
-    crate::golden::assert_report(
+    golden::assert_report(
         "per-step encoding gradients",
         &digests,
         &[

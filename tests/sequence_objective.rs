@@ -2,11 +2,13 @@
 
 use burn::tensor::Device;
 use world_model::config::Field;
-use world_model::data::{BatchShape, TransitionBatchInput};
-use world_model::dynamics::{ConfigInput, Init, Noise, NoiseKey, Objective, StreamId};
+use world_model::data::{BatchShape, TransitionBatchInput, ValidatedBatch};
+use world_model::dynamics::{
+    ConfigInput, Init, Noise, NoiseKey, Objective, ResolvedConfig, StreamId,
+};
 use world_model::error::ModelError;
 
-fn config() -> world_model::dynamics::ResolvedConfig {
+fn config() -> ResolvedConfig {
     let mut layer = ConfigInput::default();
     layer.hidden = Field::Set(6);
     layer.groups = Field::Set(2);
@@ -15,7 +17,7 @@ fn config() -> world_model::dynamics::ResolvedConfig {
     ConfigInput::resolve_layers(&[layer]).expect("test model config resolves")
 }
 
-fn batch(continues: Vec<f32>) -> world_model::data::ValidatedBatch {
+fn batch(continues: Vec<f32>) -> ValidatedBatch {
     let steps = continues.len();
     config()
         .validate_batch(TransitionBatchInput::new(

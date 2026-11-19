@@ -3,15 +3,23 @@
 mod common;
 
 use burn::tensor::{Device, Tensor};
+#[cfg(feature = "checkpoint")]
+use safetensors::SafeTensors;
+#[cfg(feature = "checkpoint")]
+use serde_json::Value;
 use world_model::config::Field;
 use world_model::data::{
     ActionSchema, BatchShape, PackedTargetBlock, TransitionBatchInput, TransitionDataInput,
     TransitionMetadata, ValidatedTransitionBatch,
 };
 use world_model::dynamics::{
-    ConfigInput, Fitter, Init, Noise, NoiseKey, Objective, Recipe, StreamId,
+    ConfigInput, Fitter, Init, Noise, NoiseKey, Objective, Recipe, ResolvedConfig, StreamId,
 };
+#[cfg(feature = "checkpoint")]
+use world_model::error::SnapshotError;
 use world_model::error::{FitError, ModelError};
+#[cfg(feature = "checkpoint")]
+use world_model::snapshot::TrainerCheckpoint;
 
 fn layers() -> ConfigInput {
     let mut layer = ConfigInput::default();
@@ -29,7 +37,7 @@ fn layers() -> ConfigInput {
     layer
 }
 
-fn config() -> world_model::dynamics::ResolvedConfig {
+fn config() -> ResolvedConfig {
     ConfigInput::resolve_layers(&[layers()]).expect("training config should resolve")
 }
 
@@ -93,11 +101,7 @@ fn noise(stream: u64) -> Noise {
 }
 
 /// A fitter with keyed initialization, which leaves Flex's global RNG alone.
-fn keyed_fitter(
-    config: world_model::dynamics::ResolvedConfig,
-    device: &Device,
-    key: u64,
-) -> Fitter {
+fn keyed_fitter(config: ResolvedConfig, device: &Device, key: u64) -> Fitter {
     Fitter::new_with_init(
         config,
         Recipe::default(),
@@ -107,7 +111,7 @@ fn keyed_fitter(
     .expect("a resolved configuration should build a keyed fitter")
 }
 
-fn action_free_config() -> world_model::dynamics::ResolvedConfig {
+fn action_free_config() -> ResolvedConfig {
     let mut layer = ConfigInput::default();
     layer.hidden = Field::Set(8);
     layer.groups = Field::Set(2);
@@ -208,8 +212,8 @@ fn action_free_losses_are_finite_and_fitter_updates_all_parameters() {
     #[cfg(feature = "checkpoint")]
     {
         let after = fitter.model().save_checkpoint().unwrap();
-        let before_tensors = safetensors::SafeTensors::deserialize(before.weights()).unwrap();
-        let after_tensors = safetensors::SafeTensors::deserialize(after.weights()).unwrap();
+        let before_tensors = SafeTensors::deserialize(before.weights()).unwrap();
+        let after_tensors = SafeTensors::deserialize(after.weights()).unwrap();
         let unchanged = before_tensors
             .names()
             .into_iter()
@@ -330,8 +334,8 @@ fn step_changes_active_weights_and_leaves_excluded_heads_unchanged() {
     let after = fitter.model().save_checkpoint().unwrap();
     assert_ne!(before.weights(), after.weights());
 
-    let before_tensors = safetensors::SafeTensors::deserialize(before.weights()).unwrap();
-    let after_tensors = safetensors::SafeTensors::deserialize(after.weights()).unwrap();
+    let before_tensors = SafeTensors::deserialize(before.weights()).unwrap();
+    let after_tensors = SafeTensors::deserialize(after.weights()).unwrap();
     let mut saw_reward = false;
     let mut saw_continue = false;
     for name in before_tensors.names() {
@@ -493,11 +497,10 @@ fn trainer_checkpoint_restores_optimizer_recipe_and_keyed_next_step() {
     )
     .unwrap();
     let (inference, trainer) = split.save_trainer(Some(&rng)).unwrap();
-    let mut inconsistent: serde_json::Value =
-        serde_json::from_str(trainer.manifest_json()).unwrap();
+    let mut inconsistent: Value = serde_json::from_str(trainer.manifest_json()).unwrap();
     inconsistent["progress"]["fit_steps"] = serde_json::json!(0);
     assert!(
-        world_model::snapshot::TrainerCheckpoint::from_parts(
+        TrainerCheckpoint::from_parts(
             serde_json::to_string(&inconsistent).unwrap(),
             trainer.optimizer_bytes().to_vec(),
             SnapshotLimits::default(),
@@ -514,7 +517,7 @@ fn trainer_checkpoint_restores_optimizer_recipe_and_keyed_next_step() {
             trainer.clone(),
             SnapshotLimits::default(),
         ),
-        Err(world_model::error::SnapshotError::RecipeMismatch)
+        Err(SnapshotError::RecipeMismatch)
     ));
     let (mut resumed, restored_rng) = Fitter::restore(
         config,
@@ -664,14 +667,13 @@ fn one_row_trainer_checkpoint_resumes_before_gru_has_optimizer_state() {
     drop(split.step(&singleton, noise(0)).unwrap());
 
     let (inference, trainer) = split.save_trainer(None).unwrap();
-    let mut missing_slot_manifest: serde_json::Value =
-        serde_json::from_str(trainer.manifest_json()).unwrap();
+    let mut missing_slot_manifest: Value = serde_json::from_str(trainer.manifest_json()).unwrap();
     let parameter_paths = missing_slot_manifest["optimizer"]["parameter_paths"]
         .as_array_mut()
         .unwrap();
     assert!(parameter_paths.len() > 1);
     parameter_paths.remove(0);
-    let missing_slot = world_model::snapshot::TrainerCheckpoint::from_parts(
+    let missing_slot = TrainerCheckpoint::from_parts(
         serde_json::to_string(&missing_slot_manifest).unwrap(),
         trainer.optimizer_bytes().to_vec(),
         SnapshotLimits::default(),

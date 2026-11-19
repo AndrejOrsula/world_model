@@ -1,6 +1,5 @@
-use world_model::metrics::{
-    SquaredError, SquaredErrorError, mean_squared_error, root_mean_squared_error,
-};
+use world_model::metrics;
+use world_model::metrics::{SquaredError, SquaredErrorError};
 
 #[test]
 fn computes_hand_calculated_mse_and_rmse() {
@@ -11,9 +10,12 @@ fn computes_hand_calculated_mse_and_rmse() {
     assert_eq!(errors.count(), 2);
     assert_eq!(errors.mse().unwrap(), 2.5);
     assert_eq!(errors.rmse().unwrap(), 2.5_f64.sqrt());
-    assert_eq!(mean_squared_error(&[2.0, 1.0], &[1.0, 3.0]).unwrap(), 2.5);
     assert_eq!(
-        root_mean_squared_error(&[2.0, 1.0], &[1.0, 3.0]).unwrap(),
+        metrics::mean_squared_error(&[2.0, 1.0], &[1.0, 3.0]).unwrap(),
+        2.5
+    );
+    assert_eq!(
+        metrics::root_mean_squared_error(&[2.0, 1.0], &[1.0, 3.0]).unwrap(),
         2.5_f64.sqrt()
     );
 }
@@ -43,9 +45,12 @@ fn refuses_empty_and_mismatched_slices() {
     let empty = SquaredError::new();
     assert_eq!(empty.mse(), Err(SquaredErrorError::Empty));
     assert_eq!(empty.rmse(), Err(SquaredErrorError::Empty));
-    assert_eq!(mean_squared_error(&[], &[]), Err(SquaredErrorError::Empty));
     assert_eq!(
-        mean_squared_error(&[1.0], &[]),
+        metrics::mean_squared_error(&[], &[]),
+        Err(SquaredErrorError::Empty)
+    );
+    assert_eq!(
+        metrics::mean_squared_error(&[1.0], &[]),
         Err(SquaredErrorError::LengthMismatch {
             predicted: 1,
             target: 0,
@@ -93,7 +98,7 @@ fn rejects_nonfinite_inputs_and_overflow_without_mutation() {
     assert_eq!(large.merge(before), Err(SquaredErrorError::Overflow));
     assert_eq!(large, before);
     assert_eq!(
-        mean_squared_error(&[0.0], &[f64::MAX]),
+        metrics::mean_squared_error(&[0.0], &[f64::MAX]),
         Err(SquaredErrorError::Overflow)
     );
 }

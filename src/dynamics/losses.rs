@@ -1,5 +1,9 @@
-use crate::error::ObjectiveError;
+//! Dynamics model objective coefficients ([`Objective`]) and the loss terms that loss computations
+//! return.
+
 use burn::tensor::Tensor;
+
+use crate::error::ObjectiveError;
 
 /// KL shaping coefficients for one dynamics model training objective.
 ///

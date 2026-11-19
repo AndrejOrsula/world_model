@@ -3,14 +3,20 @@
 use std::num::NonZeroUsize;
 
 use burn::tensor::{Device, Tensor, TensorData};
+#[cfg(feature = "browser-webgpu")]
+use js_sys::Promise;
+#[cfg(feature = "browser-webgpu")]
+use wasm_bindgen_futures::JsFuture;
 use wasm_bindgen_test::{wasm_bindgen_test, wasm_bindgen_test_configure};
 use world_model::config::Field;
 use world_model::data::{
     ActionSchema, BatchShape, DeviceTransitionBatchInput, TransitionDataInput, TransitionMetadata,
     ValidatedBatch, ValidatedTransitionBatch,
 };
+#[cfg(feature = "browser-flex")]
+use world_model::dynamics::Model;
 use world_model::dynamics::{
-    ConfigInput as DynamicsConfigInput, Init as DynamicsInit, Noise, NoiseKey, StreamId,
+    ConfigInput as DynamicsConfigInput, Init as DynamicsInit, Noise, NoiseKey, Objective, StreamId,
 };
 
 #[cfg(any(
@@ -117,7 +123,8 @@ async fn qualify_attached_gradients(device: &Device) -> (usize, usize) {
 /// summed losses to the observations. Returns the finite loss-term count and the observation
 /// gradient's element count.
 async fn qualify_sequence_objective(device: &Device) -> (usize, usize) {
-    use world_model::unstable::{Dynamics, DynamicsConfig, SequenceInputs, run_sequence_async};
+    use world_model::unstable;
+    use world_model::unstable::{Dynamics, DynamicsConfig, SequenceInputs};
 
     let device = device.clone().autodiff();
     let mut config = DynamicsConfig::default();
@@ -146,7 +153,7 @@ async fn qualify_sequence_objective(device: &Device) -> (usize, usize) {
     let continues = tensor(vec![1.0, 1.0, 0.0], [batch, steps, 1], &device);
     let mask = tensor(vec![1.0, 1.0, 1.0], [batch, steps], &device);
     let mut draw = 0u16;
-    let losses = run_sequence_async(
+    let losses = unstable::run_sequence_async(
         &model,
         &config,
         SequenceInputs {
@@ -310,7 +317,7 @@ async fn qualify_models(device: Device, backend: &str, adapter: Option<String>) 
     let action_free_losses = action_free
         .losses_transitions(
             &action_free_batch,
-            &world_model::dynamics::Objective::default(),
+            &Objective::default(),
             Noise::Keyed {
                 key: NoiseKey::new(0xacf1),
                 stream: StreamId::new(3),
@@ -331,9 +338,8 @@ async fn qualify_models(device: Device, backend: &str, adapter: Option<String>) 
         let checkpoint = dynamics
             .save_checkpoint()
             .expect("save dynamics model checkpoint");
-        let restored =
-            world_model::dynamics::Model::load_checkpoint(&dynamics_config, &device, checkpoint)
-                .expect("restore dynamics model checkpoint");
+        let restored = Model::load_checkpoint(&dynamics_config, &device, checkpoint)
+            .expect("restore dynamics model checkpoint");
         let restored_posterior = restored
             .observe(
                 &restored
@@ -446,7 +452,7 @@ async fn browser_flex_qualifies_actual_models_and_ingress() {
     inline_js = "export function delay(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }"
 )]
 extern "C" {
-    fn delay(ms: u32) -> js_sys::Promise;
+    fn delay(ms: u32) -> Promise;
 }
 
 /// Bound on adapter requests. Headless Chrome may return null while its GPU process
@@ -468,7 +474,7 @@ async fn browser_webgpu_qualifies_actual_models_and_ingress() {
                     "WebGPU adapter attempt {attempt} failed: {error:?}"
                 );
                 attempt += 1;
-                wasm_bindgen_futures::JsFuture::from(delay(ADAPTER_RETRY_MS))
+                JsFuture::from(delay(ADAPTER_RETRY_MS))
                     .await
                     .expect("timer promise resolves");
             }

@@ -83,7 +83,7 @@ fn run(
 
 fn generate(args: &Args, emit: &mut dyn FnMut(&str)) -> Result<(), Box<dyn std::error::Error>> {
     fs::create_dir_all(&args.output)?;
-    let mut lab = Lab::with_seed(args.seed)?;
+    let mut lab = Lab::try_new(args.seed)?;
     train(&mut lab, args.steps, emit)?;
     publish(&lab, args.seed, &args.output, emit)
 }
@@ -292,7 +292,7 @@ fn restore_lab(
     inference: &Checkpoint,
     trainer: &TrainerCheckpoint,
 ) -> Result<Lab, Box<dyn std::error::Error>> {
-    let mut restored = Lab::with_seed(seed)?;
+    let mut restored = Lab::try_new(seed)?;
     restored.load_starter(
         inference.manifest_json().to_owned(),
         inference.weights().to_vec(),
@@ -508,7 +508,7 @@ mod metric_tests {
     fn held_out_set_matches_the_committed_starter_evaluation() {
         // Persistence error and the expected-response count depend only on the simulator, so
         // an untrained lab must reproduce the committed starter's held-out set exactly.
-        let lab = Lab::with_seed(DEFAULT_SEED).expect("untrained lab");
+        let lab = Lab::try_new(DEFAULT_SEED).expect("untrained lab");
         let metrics = evaluate(&lab, 5_207_652_400_416_586_914).expect("held-out evaluation");
         assert_eq!(metrics.held_out_episodes, HELD_OUT_EPISODES);
         assert_eq!(metrics.action_response_expected_cases_h4, 96);
@@ -576,6 +576,10 @@ mod metric_tests {
 
 #[cfg(test)]
 mod generator_tests {
+    use std::num::ParseIntError;
+
+    use serde_json::{Map, Value};
+
     use super::*;
 
     const ARTIFACT_NAMES: [&str; 4] = [
@@ -684,7 +688,7 @@ mod generator_tests {
         )
     }
 
-    fn json(text: &[u8]) -> serde_json::Value {
+    fn json(text: &[u8]) -> Value {
         serde_json::from_slice(text).expect("valid JSON")
     }
 
@@ -700,7 +704,7 @@ mod generator_tests {
     }
 
     fn starter_lab(seed: u64) -> Lab {
-        let mut lab = Lab::with_seed(seed).expect("lab");
+        let mut lab = Lab::try_new(seed).expect("lab");
         lab.load_starter(
             starter_text("manifest.json"),
             starter_file("weights.bin"),
@@ -859,7 +863,7 @@ mod generator_tests {
         ] {
             let error = rejection(values);
             assert_eq!(error.to_string(), message, "{values:?}");
-            assert!(error.is::<std::num::ParseIntError>(), "{values:?}");
+            assert!(error.is::<ParseIntError>(), "{values:?}");
         }
     }
 
@@ -989,7 +993,7 @@ mod generator_tests {
 
     #[test]
     fn train_runs_every_update_and_emits_first_and_last_progress() {
-        let mut lab = Lab::with_seed(7).expect("lab");
+        let mut lab = Lab::try_new(7).expect("lab");
         let mut lines = Vec::new();
         train(&mut lab, 3, &mut |line| lines.push(json(line.as_bytes()))).expect("training");
         assert_eq!(lab.fitter().fit_steps(), 3);
@@ -1003,13 +1007,13 @@ mod generator_tests {
                     .is_some_and(f64::is_finite)
             );
             assert!(line["kl_loss"].as_f64().is_some_and(f64::is_finite));
-            assert_eq!(line.as_object().map(serde_json::Map::len), Some(4));
+            assert_eq!(line.as_object().map(Map::len), Some(4));
         }
     }
 
     #[test]
     fn replay_and_roundtrip_hold_before_and_after_training() {
-        let mut lab = Lab::with_seed(7).expect("lab");
+        let mut lab = Lab::try_new(7).expect("lab");
         for steps in 0..2 {
             train(&mut lab, steps, &mut |_| {}).expect("training");
             let (inference, trainer) =
@@ -1035,7 +1039,7 @@ mod generator_tests {
 
     #[test]
     fn forecast_mismatch_reports_the_given_message() {
-        let lab = Lab::with_seed(7).expect("lab");
+        let lab = Lab::try_new(7).expect("lab");
         let request = replay_request();
         let expected = world_model_web::block_on(lab.forecast(request.clone())).expect("forecast");
         assert!(require_forecast(&lab, &request, &expected, "changed").is_ok());
@@ -1057,7 +1061,7 @@ mod generator_tests {
 
     #[test]
     fn artifacts_and_provenance_describe_the_given_checkpoints() {
-        let lab = Lab::with_seed(7).expect("lab");
+        let lab = Lab::try_new(7).expect("lab");
         let (inference, trainer) = lab.fitter().save_trainer(None).expect("trainer saves");
         let scratch = Scratch::new("artifacts");
         let provenance = write_artifacts(
@@ -1088,11 +1092,11 @@ mod generator_tests {
             trainer.optimizer_bytes(),
         ];
         assert_eq!(provenance.artifacts.len(), ARTIFACT_NAMES.len());
-        for ((name, bytes), digest) in ARTIFACT_NAMES
+        let artifacts = ARTIFACT_NAMES
             .iter()
             .zip(expected)
-            .zip(&provenance.artifacts)
-        {
+            .zip(&provenance.artifacts);
+        for ((name, bytes), digest) in artifacts {
             let written = fs::read(scratch.0.join(name)).expect("artifact is readable");
             assert_eq!(first_difference(&written, bytes), None, "{name}");
             assert_eq!(digest.path, *name);
@@ -1125,7 +1129,7 @@ mod generator_tests {
 
     #[test]
     fn artifacts_fail_without_their_directory() {
-        let lab = Lab::with_seed(7).expect("lab");
+        let lab = Lab::try_new(7).expect("lab");
         let (inference, trainer) = lab.fitter().save_trainer(None).expect("trainer saves");
         let scratch = Scratch::new("missing");
         let missing = scratch.0.join("missing");

@@ -11,13 +11,16 @@
 //! `README.md` gives the command.
 
 use std::num::NonZeroUsize;
+use std::path::Path;
 
 use burn::tensor::{Device, Tensor, TensorData};
+use serde_json::Value;
 use sha2::Sha256;
-
 use world_model::config::Field::Set;
 use world_model::dynamics::{ConfigInput, Init, Model, Noise, NoiseKey, ResolvedConfig, StreamId};
 use world_model::snapshot::{BURN_VERSION, Checkpoint};
+
+use crate::common::FlexRngGuard;
 
 /// The fixture's directory under `tests/fixtures/inference/`, named after the Burn release that
 /// wrote it.
@@ -187,7 +190,7 @@ fn burn_0_22_0_inference_fixture_loads_with_the_recorded_outputs() {
         WEIGHTS_SHA256,
         "the committed fixture weights changed"
     );
-    let manifest: serde_json::Value = serde_json::from_str(MANIFEST).unwrap();
+    let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
     assert_eq!(
         format!(
             "burn-{}",
@@ -202,7 +205,7 @@ fn burn_0_22_0_inference_fixture_loads_with_the_recorded_outputs() {
     let model = {
         // The load builds its model with compatibility initializers before applying the fixture
         // weights, so it draws from Flex's global RNG; every draw after it is keyed.
-        let _rng = crate::common::FlexRngGuard::lock();
+        let _rng = FlexRngGuard::lock();
         Model::load_checkpoint(&fixture_config(), &device, checkpoint).unwrap()
     };
     let report = report(&model, &device);
@@ -350,7 +353,7 @@ fn write_inference_fixture() {
         .build_model_with_init(&device, Init::Keyed(NoiseKey::new(INIT_KEY)))
         .unwrap();
     let checkpoint = model.save_checkpoint().unwrap();
-    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/inference")
         .join(format!("burn-{BURN_VERSION}"));
     std::fs::create_dir_all(&directory).unwrap();

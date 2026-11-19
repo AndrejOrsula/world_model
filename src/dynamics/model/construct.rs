@@ -1,13 +1,21 @@
+use burn::tensor::DType;
+
 use super::{
     Device, Dynamics, DynamicsConfig, Init, Model, ModelShape, ResolvedConfig, WeightRevision,
-    next_revision,
 };
+use crate::dynamics::noise::StreamId;
+#[cfg(feature = "checkpoint")]
+use crate::dynamics::snapshot::ProducerInput;
+use crate::error::ConfigError;
+#[cfg(feature = "checkpoint")]
+use crate::error::SnapshotError;
+#[cfg(feature = "checkpoint")]
+use crate::snapshot::Checkpoint;
+#[cfg(feature = "checkpoint")]
+use crate::snapshot::SnapshotLimits;
 
 impl Model {
-    pub(crate) fn build(
-        config: &ResolvedConfig,
-        device: &Device,
-    ) -> Result<Self, crate::error::ConfigError> {
+    pub(crate) fn build(config: &ResolvedConfig, device: &Device) -> Result<Self, ConfigError> {
         check_f32_device(device)?;
         let raw = config.model_config();
         let legacy = Dynamics::new(&raw, device)?;
@@ -39,7 +47,7 @@ impl Model {
     pub(super) fn from_inner(inner: Dynamics, shape: ModelShape) -> Self {
         Self {
             inner,
-            revision: next_revision(),
+            revision: super::next_revision(),
             shape,
         }
     }
@@ -53,19 +61,25 @@ impl Model {
     /// Mark externally changed weights with a fresh revision, invalidating existing carries and
     /// posteriors for this model.
     pub fn mark_updated(&mut self) {
-        self.revision = next_revision();
+        self.revision = super::next_revision();
     }
+    /// Serialize the weights with a manifest recording the resolved configuration and the current
+    /// revision, which [`Self::load_checkpoint_trusted`] restores.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SnapshotError::Store`] if weight serialization fails, [`SnapshotError::Limit`] if
+    /// the payload exceeds [`SnapshotLimits::default`], [`SnapshotError::Weights`] if a weight is
+    /// non-finite, or another [`SnapshotError`] if the manifest fails its own validation.
     #[cfg(feature = "checkpoint")]
-    pub fn save_checkpoint(
-        &self,
-    ) -> Result<crate::snapshot::Checkpoint, crate::error::SnapshotError> {
-        let weights = crate::internal::record::save_weights(&self.inner)
-            .map_err(crate::error::SnapshotError::Store)?;
+    pub fn save_checkpoint(&self) -> Result<Checkpoint, SnapshotError> {
+        let weights =
+            crate::internal::record::save_weights(&self.inner).map_err(SnapshotError::Store)?;
         crate::dynamics::snapshot::inference_checkpoint(
             self.revision.0,
             &self.shape.resolved,
             weights,
-            crate::dynamics::snapshot::ProducerInput {
+            ProducerInput {
                 package_version: env!("CARGO_PKG_VERSION").into(),
                 burn_version: crate::snapshot::BURN_VERSION.into(),
                 features: [
@@ -83,19 +97,22 @@ impl Model {
         )
     }
 
+    /// Load a checkpoint with [`SnapshotLimits::default`] and assign a fresh revision, so the
+    /// loaded model accepts no existing carry or posterior; see [`Self::load_checkpoint_trusted`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SnapshotError::ConfigMismatch`] when `config` differs from the manifest's
+    /// configuration, [`SnapshotError::Weights`] when weight names or shapes do not match the
+    /// model, [`SnapshotError::Config`] when `device` is not configured for `f32`, or another
+    /// [`SnapshotError`] when the manifest or payload fails validation.
     #[cfg(feature = "checkpoint")]
     pub fn load_checkpoint(
         config: &ResolvedConfig,
         device: &Device,
-        checkpoint: crate::snapshot::Checkpoint,
-    ) -> Result<Self, crate::error::SnapshotError> {
-        Self::load_checkpoint_impl(
-            config,
-            device,
-            checkpoint,
-            crate::snapshot::SnapshotLimits::default(),
-            false,
-        )
+        checkpoint: Checkpoint,
+    ) -> Result<Self, SnapshotError> {
+        Self::load_checkpoint_impl(config, device, checkpoint, SnapshotLimits::default(), false)
     }
 
     /// Load a checkpoint with explicit resource limits and assign a fresh revision.
@@ -103,9 +120,9 @@ impl Model {
     pub fn load_checkpoint_with_limits(
         config: &ResolvedConfig,
         device: &Device,
-        checkpoint: crate::snapshot::Checkpoint,
-        limits: crate::snapshot::SnapshotLimits,
-    ) -> Result<Self, crate::error::SnapshotError> {
+        checkpoint: Checkpoint,
+        limits: SnapshotLimits,
+    ) -> Result<Self, SnapshotError> {
         Self::load_checkpoint_impl(config, device, checkpoint, limits, false)
     }
 
@@ -119,25 +136,19 @@ impl Model {
     pub fn load_checkpoint_trusted(
         config: &ResolvedConfig,
         device: &Device,
-        checkpoint: crate::snapshot::Checkpoint,
-    ) -> Result<Self, crate::error::SnapshotError> {
-        Self::load_checkpoint_impl(
-            config,
-            device,
-            checkpoint,
-            crate::snapshot::SnapshotLimits::default(),
-            true,
-        )
+        checkpoint: Checkpoint,
+    ) -> Result<Self, SnapshotError> {
+        Self::load_checkpoint_impl(config, device, checkpoint, SnapshotLimits::default(), true)
     }
 
     #[cfg(feature = "checkpoint")]
     pub(super) fn load_checkpoint_impl(
         config: &ResolvedConfig,
         device: &Device,
-        checkpoint: crate::snapshot::Checkpoint,
-        limits: crate::snapshot::SnapshotLimits,
+        checkpoint: Checkpoint,
+        limits: SnapshotLimits,
         restore_revision: bool,
-    ) -> Result<Self, crate::error::SnapshotError> {
+    ) -> Result<Self, SnapshotError> {
         let dto = crate::dynamics::snapshot::parse_inference_manifest(
             checkpoint.manifest_json(),
             checkpoint.weights(),
@@ -151,18 +162,17 @@ impl Model {
             || dto.observation.dim != config.obs_dim()
             || dto.action.dim != config.action_dim()
         {
-            return Err(crate::error::SnapshotError::ConfigMismatch);
+            return Err(SnapshotError::ConfigMismatch);
         }
-        let revision = u128::from_str_radix(&dto.model_revision, 16).map_err(|_| {
-            crate::error::SnapshotError::Manifest {
+        let revision =
+            u128::from_str_radix(&dto.model_revision, 16).map_err(|_| SnapshotError::Manifest {
                 reason: "invalid model revision".into(),
-            }
-        })?;
+            })?;
         let applied =
             crate::internal::record::load_weights(&mut model.inner, checkpoint.into_weights())
-                .map_err(crate::error::SnapshotError::Store)?;
+                .map_err(SnapshotError::Store)?;
         if !applied {
-            return Err(crate::error::SnapshotError::Weights {
+            return Err(SnapshotError::Weights {
                 reason: "weight names or shapes do not match the model",
             });
         }
@@ -178,9 +188,9 @@ impl ResolvedConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError::Invalid`](crate::error::ConfigError::Invalid) when `device` is not
+    /// Returns [`ConfigError::Invalid`] when `device` is not
     /// configured for `f32` floats, the only precision dynamics model v1 supports.
-    pub fn build_model(&self, device: &Device) -> Result<Model, crate::error::ConfigError> {
+    pub fn build_model(&self, device: &Device) -> Result<Model, ConfigError> {
         Model::build(self, device)
     }
 
@@ -189,30 +199,21 @@ impl ResolvedConfig {
     /// # Errors
     ///
     /// As [`Self::build_model`].
-    pub fn build_model_with_init(
-        &self,
-        device: &Device,
-        init: Init,
-    ) -> Result<Model, crate::error::ConfigError> {
+    pub fn build_model_with_init(&self, device: &Device, init: Init) -> Result<Model, ConfigError> {
         let Init::Keyed(key) = init else {
             return self.build_model(device);
         };
         check_f32_device(device)?;
         let raw = self.model_config();
-        let inner = Dynamics::new_keyed(
-            &raw,
-            device,
-            key,
-            crate::dynamics::noise::StreamId::new(0x494e_4954),
-        )?;
+        let inner = Dynamics::new_keyed(&raw, device, key, StreamId::new(0x494e_4954))?;
         Ok(Model::from_resolved(inner, self, &raw))
     }
 }
 
-fn check_f32_device(device: &Device) -> Result<(), crate::error::ConfigError> {
-    let dtype: burn::tensor::DType = device.settings().float_dtype.into();
-    if dtype != burn::tensor::DType::F32 {
-        return Err(crate::error::ConfigError::Invalid {
+fn check_f32_device(device: &Device) -> Result<(), ConfigError> {
+    let dtype: DType = device.settings().float_dtype.into();
+    if dtype != DType::F32 {
+        return Err(ConfigError::Invalid {
             field: "device float dtype",
             reason: "must be f32",
         });

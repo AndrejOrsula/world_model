@@ -2,18 +2,17 @@
 
 mod common;
 
+use std::num::NonZeroUsize;
+
 use burn::tensor::{Device, Tensor, TensorData};
+use serde_json::Value;
 use world_model::config::{Field, ObservationPart};
-use world_model::dynamics::ConfigInput;
-use world_model::dynamics::Init;
-use world_model::dynamics::Model;
-use world_model::dynamics::Noise;
-use world_model::dynamics::NoiseKey;
-use world_model::dynamics::ResolvedConfig;
-use world_model::dynamics::StreamId;
-use world_model::error::SnapshotError;
-use world_model::snapshot::Checkpoint;
-use world_model::snapshot::SnapshotLimits;
+use world_model::data::{ActionSchema, BatchShape, TransitionBatchInput};
+use world_model::dynamics::{
+    ConfigInput, Init, Model, Noise, NoiseKey, Objective, ResolvedConfig, StreamId,
+};
+use world_model::error::{ModelError, SnapshotError};
+use world_model::snapshot::{Checkpoint, SnapshotLimits};
 
 /// A model with keyed initialization, which leaves Flex's global RNG alone. Loading a checkpoint
 /// still draws from it (the load builds a compatibility-initialized model first), but no
@@ -65,14 +64,12 @@ fn action_free_checkpoint_roundtrips_exactly_and_forecasts_zero_width_actions() 
         key: NoiseKey::new(0xacf1),
         stream: StreamId::new(4),
     };
-    let carry = model
-        .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
-        .unwrap();
+    let carry = model.initial_carry(NonZeroUsize::new(1).unwrap()).unwrap();
     let posterior = model.observe(&carry, observation.clone(), noise).unwrap();
     let restored_posterior = restored
         .observe(
             &restored
-                .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+                .initial_carry(NonZeroUsize::new(1).unwrap())
                 .unwrap(),
             observation,
             noise,
@@ -97,7 +94,7 @@ fn action_free_checkpoint_roundtrips_exactly_and_forecasts_zero_width_actions() 
         .forecast_sampled(
             &posterior,
             actions.clone(),
-            std::num::NonZeroUsize::new(2).unwrap(),
+            NonZeroUsize::new(2).unwrap(),
             noise,
         )
         .unwrap();
@@ -105,7 +102,7 @@ fn action_free_checkpoint_roundtrips_exactly_and_forecasts_zero_width_actions() 
         .forecast_sampled(
             &restored_posterior,
             actions,
-            std::num::NonZeroUsize::new(2).unwrap(),
+            NonZeroUsize::new(2).unwrap(),
             noise,
         )
         .unwrap();
@@ -130,9 +127,7 @@ fn safetensors_checkpoint_roundtrips_weights_revision_and_forecast() {
     let config = ConfigInput::resolve_layers(&[layer]).unwrap();
     let model = keyed_model(&config, &device);
     let checkpoint = model.save_checkpoint().unwrap();
-    let saved_carry = model
-        .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
-        .unwrap();
+    let saved_carry = model.initial_carry(NonZeroUsize::new(1).unwrap()).unwrap();
     let restored = Model::load_checkpoint(&config, &device, checkpoint.clone()).unwrap();
     assert_ne!(model.revision(), restored.revision());
     assert!(matches!(
@@ -144,7 +139,7 @@ fn safetensors_checkpoint_roundtrips_weights_revision_and_forecast() {
                 stream: StreamId::new(5)
             },
         ),
-        Err(world_model::error::ModelError::StaleCarry)
+        Err(ModelError::StaleCarry)
     ));
     let trusted = Model::load_checkpoint_trusted(&config, &device, checkpoint).unwrap();
     assert_eq!(model.revision(), trusted.revision());
@@ -161,9 +156,7 @@ fn safetensors_checkpoint_roundtrips_weights_revision_and_forecast() {
             .is_ok()
     );
     let obs = Tensor::from_data(TensorData::new(vec![0.1, 0.2, 0.3, 0.4], [1, 4]), &device);
-    let carry = model
-        .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
-        .unwrap();
+    let carry = model.initial_carry(NonZeroUsize::new(1).unwrap()).unwrap();
     let noise = Noise::Keyed {
         key: NoiseKey::new(21),
         stream: StreamId::new(5),
@@ -172,7 +165,7 @@ fn safetensors_checkpoint_roundtrips_weights_revision_and_forecast() {
     let restored_posterior = restored
         .observe(
             &restored
-                .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+                .initial_carry(NonZeroUsize::new(1).unwrap())
                 .unwrap(),
             obs,
             noise,
@@ -222,7 +215,7 @@ fn mixed_encoder_checkpoint_roundtrips_and_records_its_parts() {
 
     let model = keyed_model(&config, &device);
     let checkpoint = model.save_checkpoint().unwrap();
-    let manifest: serde_json::Value = serde_json::from_str(checkpoint.manifest_json()).unwrap();
+    let manifest: Value = serde_json::from_str(checkpoint.manifest_json()).unwrap();
     assert_eq!(
         manifest["architecture"]["resolved_config"]["mixed"],
         serde_json::json!([
@@ -257,9 +250,7 @@ fn mixed_encoder_checkpoint_roundtrips_and_records_its_parts() {
         &device,
     );
     let forecast = |model: &Model| {
-        let carry = model
-            .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
-            .unwrap();
+        let carry = model.initial_carry(NonZeroUsize::new(1).unwrap()).unwrap();
         let posterior = model.observe(&carry, observation.clone(), noise).unwrap();
         let mean = model
             .forecast_mean_field(&posterior, actions.clone())
@@ -365,7 +356,7 @@ fn manifest_and_safetensors_are_strictly_validated() {
         })
     ));
 
-    let manifest: serde_json::Value = serde_json::from_str(checkpoint.manifest_json()).unwrap();
+    let manifest: Value = serde_json::from_str(checkpoint.manifest_json()).unwrap();
     assert_eq!(manifest["format"], "world_model.inference");
     assert_eq!(manifest["format_version"], 1);
     assert!(manifest["model_revision"].is_string());
@@ -423,7 +414,7 @@ fn manifest_and_safetensors_are_strictly_validated() {
         revision_error,
         SnapshotError::JsonPath { path, .. } if path.contains("model_revision")
     ));
-    let mut changed_action_schema: serde_json::Value =
+    let mut changed_action_schema: Value =
         serde_json::from_str(checkpoint.manifest_json()).unwrap();
     changed_action_schema["architecture"]["resolved_config"]["action_schema"]["units"][0] =
         "meters".into();
@@ -440,8 +431,7 @@ fn manifest_and_safetensors_are_strictly_validated() {
         Err(SnapshotError::ConfigMismatch)
     ));
 
-    let mut duplicate_feature: serde_json::Value =
-        serde_json::from_str(checkpoint.manifest_json()).unwrap();
+    let mut duplicate_feature: Value = serde_json::from_str(checkpoint.manifest_json()).unwrap();
     duplicate_feature["producer"]["features"]
         .as_array_mut()
         .unwrap()
@@ -514,7 +504,7 @@ fn checkpoint_ingress_rejects_dimensions_at_json_integer_boundary() {
     let device = Device::flex();
     let config = ConfigInput::resolve_layers(&[]).unwrap();
     let checkpoint = keyed_model(&config, &device).save_checkpoint().unwrap();
-    let manifest: serde_json::Value = serde_json::from_str(checkpoint.manifest_json()).unwrap();
+    let manifest: Value = serde_json::from_str(checkpoint.manifest_json()).unwrap();
 
     for path in ["observation", "action"] {
         let mut altered = manifest.clone();
@@ -556,7 +546,7 @@ fn model_revision_is_hex_and_roundtrips_above_json_exact_integer_range() {
     let device = Device::flex();
     let config = ConfigInput::resolve_layers(&[]).unwrap();
     let mut checkpoint = keyed_model(&config, &device).save_checkpoint().unwrap();
-    let mut manifest: serde_json::Value = serde_json::from_str(checkpoint.manifest_json()).unwrap();
+    let mut manifest: Value = serde_json::from_str(checkpoint.manifest_json()).unwrap();
     let revision = format!("{:032x}", (1u128 << 100) + 17);
     manifest["model_revision"] = revision.clone().into();
     checkpoint = Checkpoint::from_parts(
@@ -566,8 +556,7 @@ fn model_revision_is_hex_and_roundtrips_above_json_exact_integer_range() {
     .unwrap();
     let restored = Model::load_checkpoint_trusted(&config, &device, checkpoint).unwrap();
     let roundtrip = restored.save_checkpoint().unwrap();
-    let roundtrip_manifest: serde_json::Value =
-        serde_json::from_str(roundtrip.manifest_json()).unwrap();
+    let roundtrip_manifest: Value = serde_json::from_str(roundtrip.manifest_json()).unwrap();
     assert_eq!(roundtrip_manifest["model_revision"], revision);
 }
 
@@ -604,7 +593,7 @@ fn checkpoint_rejects_configuration_mismatch() {
     ));
     let action_dim = config.action_dim();
     let mut layer = ConfigInput::default();
-    layer.action_schema = Field::Set(world_model::data::ActionSchema::Continuous {
+    layer.action_schema = Field::Set(ActionSchema::Continuous {
         lower_bounds: vec![-1.0; action_dim],
         upper_bounds: vec![1.0; action_dim],
         units: vec!["meters".into(); action_dim],
@@ -616,13 +605,13 @@ fn checkpoint_rejects_configuration_mismatch() {
         Err(SnapshotError::ConfigMismatch)
     ));
     // Objective coefficients are carried separately and cannot alter model identity.
-    let different_objective = world_model::dynamics::Objective::new(0.5, 0.5, 1.5).unwrap();
+    let different_objective = Objective::new(0.5, 0.5, 1.5).unwrap();
     assert_eq!(different_objective.free_bits(), 0.5);
     assert_eq!(different_objective.kl_scale(), 1.5);
     let restored = Model::load_checkpoint(&config, &device, checkpoint).unwrap();
     let batch = config
-        .validate_batch(world_model::data::TransitionBatchInput::new(
-            world_model::data::BatchShape::new(1, 1, 4, 2),
+        .validate_batch(TransitionBatchInput::new(
+            BatchShape::new(1, 1, 4, 2),
             vec![0.1, 0.2, 0.3, 0.4],
             vec![1.0, 0.0],
             vec![0.0],
@@ -646,15 +635,9 @@ fn checkpoint_rejects_configuration_mismatch() {
 #[cfg(feature = "training")]
 #[test]
 fn trainer_ingress_rejects_bad_progress_optimizer_payload_and_rng_cursors() {
-    use world_model::dynamics::Fitter;
-    use world_model::dynamics::NoiseKey;
-    use world_model::dynamics::Recipe;
-    use world_model::dynamics::StreamId;
+    use world_model::dynamics::{Fitter, NoiseKey, Recipe, StreamId};
     use world_model::error::SnapshotError;
-    use world_model::snapshot::RngSnapshot;
-    use world_model::snapshot::StreamCursor;
-    use world_model::snapshot::TrainerCheckpoint;
-    use world_model::snapshot::TrainerStream;
+    use world_model::snapshot::{RngSnapshot, StreamCursor, TrainerCheckpoint, TrainerStream};
 
     let device = Device::flex().autodiff();
     let config = ConfigInput::resolve_layers(&[]).unwrap();
@@ -687,8 +670,7 @@ fn trainer_ingress_rejects_bad_progress_optimizer_payload_and_rng_cursors() {
         Err(SnapshotError::DuplicateRngStream { .. })
     ));
 
-    let mut duplicate_rng: serde_json::Value =
-        serde_json::from_str(zero_step.manifest_json()).unwrap();
+    let mut duplicate_rng: Value = serde_json::from_str(zero_step.manifest_json()).unwrap();
     let cursor = duplicate_rng["rng"]["streams"][0].clone();
     duplicate_rng["rng"]["streams"]
         .as_array_mut()
@@ -703,8 +685,7 @@ fn trainer_ingress_rejects_bad_progress_optimizer_payload_and_rng_cursors() {
         Err(SnapshotError::Manifest { .. })
     ));
 
-    let mut progress_after_empty: serde_json::Value =
-        serde_json::from_str(zero_step.manifest_json()).unwrap();
+    let mut progress_after_empty: Value = serde_json::from_str(zero_step.manifest_json()).unwrap();
     progress_after_empty["progress"]["fit_steps"] = 1.into();
     assert!(matches!(
         TrainerCheckpoint::from_parts(
@@ -720,8 +701,7 @@ fn trainer_ingress_rejects_bad_progress_optimizer_payload_and_rng_cursors() {
         serde_json::json!(["inner.decoder", "inner.encoder"]),
         serde_json::json!([""]),
     ] {
-        let mut invalid_paths: serde_json::Value =
-            serde_json::from_str(zero_step.manifest_json()).unwrap();
+        let mut invalid_paths: Value = serde_json::from_str(zero_step.manifest_json()).unwrap();
         invalid_paths["optimizer"]["parameter_paths"] = paths;
         assert!(matches!(
             TrainerCheckpoint::from_parts(
@@ -734,8 +714,7 @@ fn trainer_ingress_rejects_bad_progress_optimizer_payload_and_rng_cursors() {
     }
 
     let malformed_optimizer = vec![0x52, 0x53, 0x53, 0x4d];
-    let mut malformed_manifest: serde_json::Value =
-        serde_json::from_str(zero_step.manifest_json()).unwrap();
+    let mut malformed_manifest: Value = serde_json::from_str(zero_step.manifest_json()).unwrap();
     malformed_manifest["optimizer"]["len"] = malformed_optimizer.len().into();
     malformed_manifest["optimizer"]["sha256"] = digest(&malformed_optimizer).into();
     malformed_manifest["optimizer"]["parameter_paths"] = serde_json::json!(["inner.encoder"]);
@@ -776,7 +755,7 @@ fn manifest_tensor_inventory_must_match_payload_exactly() {
     let device = Device::flex();
     let config = ConfigInput::resolve_layers(&[]).unwrap();
     let checkpoint = keyed_model(&config, &device).save_checkpoint().unwrap();
-    let manifest: serde_json::Value = serde_json::from_str(checkpoint.manifest_json()).unwrap();
+    let manifest: Value = serde_json::from_str(checkpoint.manifest_json()).unwrap();
 
     for mutate in ["remove", "duplicate", "shape", "dtype"] {
         let mut altered = manifest.clone();

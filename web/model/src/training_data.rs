@@ -14,8 +14,9 @@ use world_model::data::{
 };
 use world_model::dynamics::{ConfigInput, ResolvedConfig};
 
+use crate::simulator;
 use crate::simulator::{
-    ACTION_LIMIT, AXES, Axis, AxisState, PAYLOAD_MAX, PAYLOAD_MIN, VELOCITY_LIMIT, step,
+    ACTION_LIMIT, AXES, Axis, AxisState, PAYLOAD_MAX, PAYLOAD_MIN, VELOCITY_LIMIT,
 };
 
 pub const EPISODES: usize = 24;
@@ -114,7 +115,7 @@ pub fn generate_batch(seed: u64) -> Result<ValidatedTransitionBatch, Box<dyn std
             let exploration = rng.random_range(-EXPLORATION..=EXPLORATION);
             let action = jog.unwrap_or_else(|| servo_command(state, target, exploration));
             actions.push(action);
-            state = step(&axis, payload, state, action);
+            state = simulator::step(&axis, payload, state, action);
             if state.velocity.abs() > VELOCITY_LIMIT {
                 return Err(format!(
                     "gantry generator exceeded the velocity bound at episode {episode}, step {time}"
@@ -202,7 +203,7 @@ mod tests {
                 let position = |row: &[f32]| row[0] / DISPLACEMENT_SCALE + row[4] * axis.travel;
                 assert!(position(current).abs() <= axis.travel + 1e-6);
                 assert!(current[1].abs() <= VELOCITY_LIMIT);
-                let expected = step(
+                let expected = simulator::step(
                     &axis,
                     payload,
                     AxisState {

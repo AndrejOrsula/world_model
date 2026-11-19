@@ -1,19 +1,25 @@
 //! Bounded forecast and training API shared by native tools and the browser worker.
 
+#[cfg(target_arch = "wasm32")]
+use std::fmt::Display;
+use std::fmt::{Debug, Formatter};
 use std::num::NonZeroUsize;
 
 use burn::tensor::{Device, Tensor, TensorData};
 use serde::{Deserialize, Serialize};
-use world_model::dynamics::{Fitter, Init, Noise, NoiseKey, Objective, Recipe, StreamId};
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen::JsValue;
+use world_model::dynamics::{
+    Fitter, Init, Noise, NoiseKey, Objective, Recipe, ResolvedConfig, StreamId,
+};
+use world_model::snapshot::{Checkpoint, SnapshotLimits, TrainerCheckpoint};
 
-use crate::PROTOCOL_SCHEMA;
 use crate::simulator::{
     ACTION_LIMIT, AXES, AxisState, COULOMB_FRICTION, DAMPING, DT, MOTOR_FORCE, PAYLOAD_MAX,
-    PAYLOAD_MIN, STICTION, VELOCITY_LIMIT, step as simulator_step,
+    PAYLOAD_MIN, STICTION, VELOCITY_LIMIT,
 };
-use crate::training_data::{
-    DISPLACEMENT_SCALE, OBS_DIM, autodiff_device, axis_observation, generate_batch, training_config,
-};
+use crate::training_data::{DISPLACEMENT_SCALE, OBS_DIM};
+use crate::{PROTOCOL_SCHEMA, simulator, training_data};
 
 pub const MAX_REQUEST_BYTES: usize = 16 * 1024;
 pub const MAX_TRAIN_UPDATES: u64 = 2_000;
@@ -125,12 +131,12 @@ pub fn protocol_schema() -> u32 {
 pub struct Lab {
     seed: u64,
     fitter: Fitter,
-    config: world_model::dynamics::ResolvedConfig,
+    config: ResolvedConfig,
     device: Device,
 }
 
-impl std::fmt::Debug for Lab {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Debug for Lab {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("Lab")
             .field("seed", &self.seed)
@@ -148,14 +154,14 @@ fn recipe() -> Result<Recipe, Box<dyn std::error::Error>> {
 }
 
 impl Lab {
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn new(seed: u32) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::with_seed(u64::from(seed))
-    }
-
-    pub fn with_seed(seed: u64) -> Result<Self, Box<dyn std::error::Error>> {
-        let config = training_config()?;
-        let device = autodiff_device();
+    /// Creates an untrained lab whose model initialization is keyed by `seed`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the training configuration, recipe or fitter cannot be built.
+    pub fn try_new(seed: u64) -> Result<Self, Box<dyn std::error::Error>> {
+        let config = training_data::training_config()?;
+        let device = training_data::autodiff_device();
         let fitter = Fitter::new_with_init(
             config.clone(),
             recipe()?,
@@ -228,19 +234,11 @@ impl Lab {
         trainer_manifest: String,
         optimizer: Vec<u8>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let limits = world_model::snapshot::SnapshotLimits::default()
+        let limits = SnapshotLimits::default()
             .with_max_weights_bytes(STARTER_WEIGHTS_LIMIT_BYTES)
             .with_max_optimizer_bytes(STARTER_OPTIMIZER_LIMIT_BYTES);
-        let inference = world_model::snapshot::Checkpoint::from_parts_with_limits(
-            model_manifest,
-            weights,
-            limits,
-        )?;
-        let trainer = world_model::snapshot::TrainerCheckpoint::from_parts(
-            trainer_manifest,
-            optimizer,
-            limits,
-        )?;
+        let inference = Checkpoint::from_parts_with_limits(model_manifest, weights, limits)?;
+        let trainer = TrainerCheckpoint::from_parts(trainer_manifest, optimizer, limits)?;
         let (fitter, _rng) = Fitter::restore(
             self.config.clone(),
             recipe()?,
@@ -270,7 +268,7 @@ impl Lab {
             .iter()
             .zip(AXES)
             .flat_map(|(state, axis)| {
-                axis_observation(&axis, request.payload, state.position, *state)
+                training_data::axis_observation(&axis, request.payload, state.position, *state)
             })
             .collect();
         let model = self.fitter.model();
@@ -326,7 +324,9 @@ impl Lab {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn train_step_sync(&mut self) -> Result<TrainReport, Box<dyn std::error::Error>> {
         let next_update = self.next_update()?;
-        let batch = generate_batch(self.seed ^ next_update.wrapping_mul(0x9e37_79b9_7f4a_7c15))?;
+        let batch = training_data::generate_batch(
+            self.seed ^ next_update.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+        )?;
         let outcome = self.fitter.step_checked(
             &batch,
             Noise::Keyed {
@@ -345,7 +345,9 @@ impl Lab {
 
     pub async fn train_step_async(&mut self) -> Result<TrainReport, Box<dyn std::error::Error>> {
         let next_update = self.next_update()?;
-        let batch = generate_batch(self.seed ^ next_update.wrapping_mul(0x9e37_79b9_7f4a_7c15))?;
+        let batch = training_data::generate_batch(
+            self.seed ^ next_update.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+        )?;
         let outcome = self
             .fitter
             .step_checked_async(
@@ -470,18 +472,18 @@ fn brake_actions(start: [f32; 4], payload: f32, horizon: usize) -> Vec<[f32; 2]>
             let mut commands = [0.0; 2];
             for ((state, axis), command) in states.iter_mut().zip(&AXES).zip(&mut commands) {
                 let reverse = -state.velocity.signum();
-                let braked = simulator_step(axis, payload, *state, reverse);
+                let braked = simulator::step(axis, payload, *state, reverse);
                 if braked.velocity * state.velocity > 0.0 {
                     *command = reverse;
                 }
-                *state = simulator_step(axis, payload, *state, *command);
+                *state = simulator::step(axis, payload, *state, *command);
             }
             commands
         })
         .collect()
 }
 
-fn actions_to_tensor(actions: &[[f32; 2]], device: &burn::tensor::Device) -> Tensor<3> {
+fn actions_to_tensor(actions: &[[f32; 2]], device: &Device) -> Tensor<3> {
     let horizon = actions.len();
     let mut values = Vec::with_capacity(horizon * 2);
     for axis in 0..2 {
@@ -505,8 +507,8 @@ fn simulate_truth(start: [f32; 4], payload: f32, actions: &[[f32; 2]]) -> Vec<[f
     let mut rows = Vec::with_capacity(actions.len() + 1);
     rows.push(start);
     for [ax, ay] in actions {
-        x = simulator_step(&AXES[0], payload, x, *ax);
-        y = simulator_step(&AXES[1], payload, y, *ay);
+        x = simulator::step(&AXES[0], payload, x, *ax);
+        y = simulator::step(&AXES[1], payload, y, *ay);
         rows.push([x.position, y.position, x.velocity, y.velocity]);
     }
     rows
@@ -539,33 +541,30 @@ fn score_branch(predicted: &[[f32; 4]], truth: &[[f32; 4]]) -> (Vec<f32>, f32, f
 }
 
 #[cfg(target_arch = "wasm32")]
-fn js_error(error: impl std::fmt::Display) -> wasm_bindgen::JsValue {
-    wasm_bindgen::JsValue::from_str(&error.to_string())
+fn js_error(error: impl Display) -> JsValue {
+    JsValue::from_str(&error.to_string())
 }
 
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen]
 impl Lab {
     #[wasm_bindgen::prelude::wasm_bindgen(constructor)]
-    pub fn new(seed: u32) -> Result<Lab, wasm_bindgen::JsValue> {
-        Lab::with_seed(u64::from(seed)).map_err(js_error)
+    pub fn new(seed: u32) -> Result<Lab, JsValue> {
+        Lab::try_new(u64::from(seed)).map_err(js_error)
     }
 
     #[wasm_bindgen::prelude::wasm_bindgen(js_name = describe)]
-    pub fn wasm_describe(&self) -> Result<String, wasm_bindgen::JsValue> {
+    pub fn wasm_describe(&self) -> Result<String, JsValue> {
         self.describe_json().map_err(js_error)
     }
 
     #[wasm_bindgen::prelude::wasm_bindgen(js_name = forecast)]
-    pub async fn wasm_forecast(
-        &self,
-        request_json: String,
-    ) -> Result<String, wasm_bindgen::JsValue> {
+    pub async fn wasm_forecast(&self, request_json: String) -> Result<String, JsValue> {
         self.forecast_json(&request_json).await.map_err(js_error)
     }
 
     #[wasm_bindgen::prelude::wasm_bindgen(js_name = train_step)]
-    pub async fn wasm_train_step(&mut self) -> Result<String, wasm_bindgen::JsValue> {
+    pub async fn wasm_train_step(&mut self) -> Result<String, JsValue> {
         let report = self.train_step_async().await.map_err(js_error)?;
         serde_json::to_string(&report).map_err(js_error)
     }
@@ -577,7 +576,7 @@ impl Lab {
         weights: Vec<u8>,
         trainer_manifest: String,
         optimizer: Vec<u8>,
-    ) -> Result<(), wasm_bindgen::JsValue> {
+    ) -> Result<(), JsValue> {
         self.load_starter(model_manifest, weights, trainer_manifest, optimizer)
             .map_err(js_error)
     }
@@ -638,7 +637,7 @@ mod tests {
         let last = truth[30];
         assert_eq!(last, [AXES[0].travel, -AXES[1].travel, 0.0, 0.0]);
         let first = truth[1];
-        let x = simulator_step(
+        let x = simulator::step(
             &AXES[0],
             1.0,
             AxisState {
@@ -647,7 +646,7 @@ mod tests {
             },
             1.0,
         );
-        let y = simulator_step(
+        let y = simulator::step(
             &AXES[1],
             1.0,
             AxisState {
@@ -673,7 +672,7 @@ mod tests {
 
     #[test]
     fn forecast_replays_and_holds_each_branch_action() {
-        let lab = Lab::with_seed(57).expect("seeded dynamics model");
+        let lab = Lab::try_new(57).expect("seeded dynamics model");
         let first = crate::block_on(lab.forecast(request())).expect("forecast");
         let replay = crate::block_on(lab.forecast(request())).expect("replay");
         assert_eq!(first, replay);
@@ -684,7 +683,7 @@ mod tests {
 
     #[test]
     fn brake_servo_stops_each_moving_axis_and_holds_a_resting_one() {
-        let lab = Lab::with_seed(57).expect("seeded dynamics model");
+        let lab = Lab::try_new(57).expect("seeded dynamics model");
         let mut moving = request();
         moving.start = [0.0, 0.0, 0.9, -1.2];
         moving.horizon = 24;
@@ -723,8 +722,8 @@ mod tests {
 
     #[test]
     fn async_training_step_matches_the_sync_step() {
-        let mut sync_lab = Lab::with_seed(57).expect("seeded dynamics model");
-        let mut async_lab = Lab::with_seed(57).expect("seeded dynamics model");
+        let mut sync_lab = Lab::try_new(57).expect("seeded dynamics model");
+        let mut async_lab = Lab::try_new(57).expect("seeded dynamics model");
         let sync = sync_lab.train_step_sync().expect("sync step");
         let async_report = crate::block_on(async_lab.train_step_async()).expect("async step");
         assert!(async_report.trained);
@@ -735,7 +734,7 @@ mod tests {
 
     #[test]
     fn forecast_json_accepts_a_request_at_the_byte_limit_and_refuses_one_past_it() {
-        let lab = Lab::with_seed(57).expect("seeded dynamics model");
+        let lab = Lab::try_new(57).expect("seeded dynamics model");
         let json = serde_json::to_string(&request()).expect("request JSON");
         let at_limit = format!("{json:<MAX_REQUEST_BYTES$}");
         assert_eq!(at_limit.len(), MAX_REQUEST_BYTES);

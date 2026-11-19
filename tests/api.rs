@@ -2,14 +2,24 @@
 
 mod common;
 
-use burn::tensor::{Device, Tensor, TensorData};
+use std::num::NonZeroUsize;
+
+use burn::tensor::{DType, Device, Distribution, Tensor, TensorData};
+use common::FlexRngGuard;
 use world_model::config::{Field, ObservationPart, ResolutionEntry};
 use world_model::data::{
-    BatchShape, DeviceTransitionBatchInput, TransitionBatchInput, TransitionDataInput,
-    TransitionMetadata, ValidatedBatch, ValidatedTransitionBatch,
+    ActionSchema, BatchShape, DeviceTransitionBatchInput, TransitionBatchInput,
+    TransitionDataInput, TransitionMetadata, ValidatedBatch, ValidatedTransitionBatch,
 };
-use world_model::dynamics::{ConfigInput, Noise, NoiseKey, StreamId};
-use world_model::error::{ConfigError, DataError};
+#[cfg(feature = "training")]
+use world_model::dynamics::Recipe;
+use world_model::dynamics::{
+    ConfigInput, ConfigOrigin, FieldOperation, ForecastLimits, Init, Noise, NoiseKey, Objective,
+    SampledForecast, StreamId,
+};
+#[cfg(feature = "training")]
+use world_model::error::FitError;
+use world_model::error::{ConfigError, DataError, ModelError};
 
 #[test]
 fn sparse_configuration_resolves_layers_and_checks_dimensions() {
@@ -27,15 +37,15 @@ fn sparse_configuration_resolves_layers_and_checks_dimensions() {
     assert_eq!(config.obs_dim(), 3);
     assert_eq!(
         config.resolution_report().origin("hidden"),
-        Some(world_model::dynamics::ConfigOrigin::Layer(1))
+        Some(ConfigOrigin::Layer(1))
     );
     assert_eq!(
         config.resolution_report().operation("hidden"),
-        Some(world_model::dynamics::FieldOperation::ResetDefault)
+        Some(FieldOperation::ResetDefault)
     );
     assert_eq!(
         config.resolution_report().operation("obs_dim"),
-        Some(world_model::dynamics::FieldOperation::Set)
+        Some(FieldOperation::Set)
     );
     assert_eq!(
         config.resolution_report().defaults_version(),
@@ -44,11 +54,11 @@ fn sparse_configuration_resolves_layers_and_checks_dimensions() {
     let defaults = ConfigInput::resolve_layers(&[]).unwrap();
     assert_eq!(
         defaults.resolution_report().operation("hidden"),
-        Some(world_model::dynamics::FieldOperation::Default)
+        Some(FieldOperation::Default)
     );
     assert_eq!(
         defaults.resolution_report().origin("hidden"),
-        Some(world_model::dynamics::ConfigOrigin::Default)
+        Some(ConfigOrigin::Default)
     );
 
     let mut bad = ConfigInput::default();
@@ -65,18 +75,13 @@ fn sparse_configuration_resolves_layers_and_checks_dimensions() {
 #[test]
 fn model_forecast_carries_revision_and_stales_after_update() {
     // The unrelated backend draws below advance Flex's global RNG on purpose.
-    let _rng = common::FlexRngGuard::lock();
+    let _rng = FlexRngGuard::lock();
     let device = Device::flex();
     let config = ConfigInput::resolve_layers(&[]).unwrap();
     let mut model = config
-        .build_model_with_init(
-            &device,
-            world_model::dynamics::Init::Keyed(NoiseKey::new(67)),
-        )
+        .build_model_with_init(&device, Init::Keyed(NoiseKey::new(67)))
         .unwrap();
-    let carry = model
-        .initial_carry(std::num::NonZeroUsize::new(2).unwrap())
-        .unwrap();
+    let carry = model.initial_carry(NonZeroUsize::new(2).unwrap()).unwrap();
     let obs = Tensor::from_data(
         TensorData::new(vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8], [2, 4]),
         &device,
@@ -110,7 +115,7 @@ fn model_forecast_carries_revision_and_stales_after_update() {
         .forecast_sampled(
             &posterior,
             actions.clone(),
-            std::num::NonZeroUsize::new(2).unwrap(),
+            NonZeroUsize::new(2).unwrap(),
             Noise::Keyed {
                 key: NoiseKey::new(7),
                 stream: StreamId::new(11),
@@ -123,7 +128,7 @@ fn model_forecast_carries_revision_and_stales_after_update() {
         .forecast_sampled(
             &posterior,
             actions.clone(),
-            std::num::NonZeroUsize::new(2).unwrap(),
+            NonZeroUsize::new(2).unwrap(),
             Noise::Keyed {
                 key: NoiseKey::new(99),
                 stream: StreamId::new(3),
@@ -132,14 +137,14 @@ fn model_forecast_carries_revision_and_stales_after_update() {
         .unwrap();
     let _unrelated_backend_draws = Tensor::<1>::random(
         [257],
-        burn::tensor::Distribution::Uniform(0.0, 1.0),
-        (&device, burn::tensor::DType::F32),
+        Distribution::Uniform(0.0, 1.0),
+        (&device, DType::F32),
     );
     let repeated = model
         .forecast_sampled(
             &posterior,
             actions.clone(),
-            std::num::NonZeroUsize::new(2).unwrap(),
+            NonZeroUsize::new(2).unwrap(),
             Noise::Keyed {
                 key: NoiseKey::new(7),
                 stream: StreamId::new(11),
@@ -157,7 +162,7 @@ fn model_forecast_carries_revision_and_stales_after_update() {
     model.mark_updated();
     assert!(matches!(
         model.forecast_mean_field(&posterior, actions),
-        Err(world_model::error::ModelError::StaleCarry)
+        Err(ModelError::StaleCarry)
     ));
 }
 
@@ -165,7 +170,7 @@ fn model_forecast_carries_revision_and_stales_after_update() {
 fn mean_field_observe_is_deterministic_rng_free_and_history_conditioned() {
     const RNG_SEED: u64 = 0x91a7;
     // Two `Noise::Compat` observations from the same reseed of Flex's global RNG are compared.
-    let _rng = common::FlexRngGuard::lock();
+    let _rng = FlexRngGuard::lock();
     let device = Device::flex();
     let mut layer = ConfigInput::default();
     layer.hidden = Field::Set(8);
@@ -174,14 +179,9 @@ fn mean_field_observe_is_deterministic_rng_free_and_history_conditioned() {
     layer.feature = Field::Set(8);
     let config = ConfigInput::resolve_layers(&[layer]).unwrap();
     let model = config
-        .build_model_with_init(
-            &device,
-            world_model::dynamics::Init::Keyed(NoiseKey::new(131)),
-        )
+        .build_model_with_init(&device, Init::Keyed(NoiseKey::new(131)))
         .unwrap();
-    let carry = model
-        .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
-        .unwrap();
+    let carry = model.initial_carry(NonZeroUsize::new(1).unwrap()).unwrap();
     let observation =
         Tensor::from_data(TensorData::new(vec![0.1, -0.3, 0.2, 0.4], [1, 4]), &device);
     let features = model.encode(observation.clone()).unwrap();
@@ -394,18 +394,18 @@ fn fitter_rejects_a_batch_without_valid_rows_before_updating() {
     .unwrap();
     let mut fitter = Fitter::new_with_init(
         config,
-        world_model::dynamics::Recipe::default(),
+        Recipe::default(),
         &device,
-        world_model::dynamics::Init::Keyed(NoiseKey::new(5)),
+        Init::Keyed(NoiseKey::new(5)),
     )
     .unwrap();
     let revision = fitter.model().revision();
-    let no_valid_rows = |result: Result<_, world_model::error::FitError>| {
+    let no_valid_rows = |result: Result<_, FitError>| {
         matches!(
             result,
-            Err(world_model::error::FitError::Model(
-                world_model::error::ModelError::InvalidInput("batch has no valid observation rows")
-            ))
+            Err(FitError::Model(ModelError::InvalidInput(
+                "batch has no valid observation rows"
+            )))
         )
     };
     assert!(no_valid_rows(fitter.step(&empty, Noise::Compat)));
@@ -435,21 +435,16 @@ fn fitter_update_invalidates_existing_carries() {
         TransitionMetadata::default(),
     );
     let batch = ValidatedTransitionBatch::try_from(input).unwrap();
-    let recipe = world_model::dynamics::Recipe::default();
-    let mut fitter = Fitter::new_with_init(
-        config,
-        recipe,
-        &device,
-        world_model::dynamics::Init::Keyed(NoiseKey::new(5)),
-    )
-    .unwrap();
+    let recipe = Recipe::default();
+    let mut fitter =
+        Fitter::new_with_init(config, recipe, &device, Init::Keyed(NoiseKey::new(5))).unwrap();
     let noise = Noise::Keyed {
         key: NoiseKey::new(5),
         stream: StreamId::new(0),
     };
     let carry = fitter
         .model()
-        .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+        .initial_carry(NonZeroUsize::new(1).unwrap())
         .unwrap();
     let observation = Tensor::from_data(TensorData::new(vec![0.1, 0.2, 0.3, 0.4], [1, 4]), &device);
     assert!(
@@ -474,13 +469,10 @@ fn fitter_update_invalidates_existing_carries() {
         .model()
         .observe(&carry, observation, noise)
         .unwrap_err();
-    assert!(matches!(
-        posterior,
-        world_model::error::ModelError::StaleCarry
-    ));
+    assert!(matches!(posterior, ModelError::StaleCarry));
     let fresh = fitter
         .model()
-        .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+        .initial_carry(NonZeroUsize::new(1).unwrap())
         .unwrap();
     let posterior = fitter
         .model()
@@ -577,7 +569,7 @@ fn mixed_encoder_config_is_validated_before_allocation() {
     assert_eq!(cleared.mixed(), None);
     assert_eq!(
         cleared.resolution_report().origin("mixed"),
-        Some(world_model::dynamics::ConfigOrigin::Layer(1))
+        Some(ConfigOrigin::Layer(1))
     );
 }
 
@@ -609,22 +601,17 @@ fn mixed_encoder_models_build_with_both_initializers_and_train() {
         key: NoiseKey::new(93),
         stream: StreamId::new(1),
     };
-    for init in [
-        world_model::dynamics::Init::Compat,
-        world_model::dynamics::Init::Keyed(NoiseKey::new(94)),
-    ] {
+    for init in [Init::Compat, Init::Keyed(NoiseKey::new(94))] {
         let model = config.build_model_with_init(&device, init).unwrap();
         let losses = model
-            .losses_transitions(&batch, &world_model::dynamics::Objective::default(), noise)
+            .losses_transitions(&batch, &Objective::default(), noise)
             .unwrap();
         for loss in [losses.reconstruction, losses.kl] {
             let loss = common::bits(loss);
             assert_eq!(loss.len(), 1);
             assert!(f32::from_bits(loss[0]).is_finite());
         }
-        let carry = model
-            .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
-            .unwrap();
+        let carry = model.initial_carry(NonZeroUsize::new(1).unwrap()).unwrap();
         let posterior = model
             .observe(
                 &carry,
@@ -644,10 +631,7 @@ fn strict_dynamics_losses_use_validated_transition_rows() {
     let device = Device::flex();
     let config = ConfigInput::resolve_layers(&[]).unwrap();
     let model = config
-        .build_model_with_init(
-            &device,
-            world_model::dynamics::Init::Keyed(NoiseKey::new(91)),
-        )
+        .build_model_with_init(&device, Init::Keyed(NoiseKey::new(91)))
         .unwrap();
     let batch = ValidatedTransitionBatch::try_from(TransitionDataInput::new(
         BatchShape::new(1, 2, config.obs_dim(), config.action_dim()),
@@ -665,7 +649,7 @@ fn strict_dynamics_losses_use_validated_transition_rows() {
     let losses = model
         .losses_transitions(
             &batch,
-            &world_model::dynamics::Objective::default(),
+            &Objective::default(),
             Noise::Keyed {
                 key: NoiseKey::new(92),
                 stream: StreamId::new(1),
@@ -688,16 +672,12 @@ fn strict_dynamics_losses_use_validated_transition_rows() {
         TransitionMetadata::default(),
     ))
     .unwrap();
-    let no_valid_rows = Some(world_model::error::ModelError::InvalidInput(
+    let no_valid_rows = Some(ModelError::InvalidInput(
         "transition batch contains no valid rows",
     ));
     assert_eq!(
         model
-            .losses_transitions(
-                &empty,
-                &world_model::dynamics::Objective::default(),
-                Noise::Compat
-            )
+            .losses_transitions(&empty, &Objective::default(), Noise::Compat)
             .err(),
         no_valid_rows
     );
@@ -706,7 +686,7 @@ fn strict_dynamics_losses_use_validated_transition_rows() {
             .losses_transitions_with_features(
                 &empty,
                 Tensor::zeros([1, 2, config.feature_dim()], &device),
-                &world_model::dynamics::Objective::default(),
+                &Objective::default(),
                 Noise::Compat
             )
             .err(),
@@ -719,17 +699,12 @@ fn initial_carry_rejects_an_unaddressable_state() {
     let device = Device::flex();
     let model = ConfigInput::resolve_layers(&[])
         .unwrap()
-        .build_model_with_init(
-            &device,
-            world_model::dynamics::Init::Keyed(NoiseKey::new(3)),
-        )
+        .build_model_with_init(&device, Init::Keyed(NoiseKey::new(3)))
         .unwrap();
-    let batch = std::num::NonZeroUsize::new(usize::MAX).unwrap();
+    let batch = NonZeroUsize::new(usize::MAX).unwrap();
     assert_eq!(
         model.initial_carry(batch).err(),
-        Some(world_model::error::ModelError::InvalidInput(
-            "carry state size overflow"
-        ))
+        Some(ModelError::InvalidInput("carry state size overflow"))
     );
 }
 
@@ -743,10 +718,7 @@ fn strict_dynamics_masks_extreme_padding_and_honors_reset_boundaries() {
     layer.feature = Field::Set(8);
     let config = ConfigInput::resolve_layers(&[layer]).unwrap();
     let model = config
-        .build_model_with_init(
-            &device,
-            world_model::dynamics::Init::Keyed(NoiseKey::new(113)),
-        )
+        .build_model_with_init(&device, Init::Keyed(NoiseKey::new(113)))
         .unwrap();
     let noise = Noise::Keyed {
         key: NoiseKey::new(114),
@@ -790,18 +762,10 @@ fn strict_dynamics_masks_extreme_padding_and_honors_reset_boundaries() {
         TransitionMetadata::default(),
     );
     let zero_losses = model
-        .losses_transitions(
-            &zeros_padded,
-            &world_model::dynamics::Objective::default(),
-            noise,
-        )
+        .losses_transitions(&zeros_padded, &Objective::default(), noise)
         .unwrap();
     let extreme_losses = model
-        .losses_transitions(
-            &extreme_padded,
-            &world_model::dynamics::Objective::default(),
-            noise,
-        )
+        .losses_transitions(&extreme_padded, &Objective::default(), noise)
         .unwrap();
     assert_eq!(
         tensor_values(zero_losses.reconstruction),
@@ -835,7 +799,7 @@ fn strict_dynamics_masks_extreme_padding_and_honors_reset_boundaries() {
         .losses_transitions_with_features(
             &zeros_padded,
             features_zero,
-            &world_model::dynamics::Objective::default(),
+            &Objective::default(),
             noise,
         )
         .unwrap();
@@ -843,7 +807,7 @@ fn strict_dynamics_masks_extreme_padding_and_honors_reset_boundaries() {
         .losses_transitions_with_features(
             &zeros_padded,
             features_extreme,
-            &world_model::dynamics::Objective::default(),
+            &Objective::default(),
             noise,
         )
         .unwrap();
@@ -886,7 +850,7 @@ fn strict_dynamics_masks_extreme_padding_and_honors_reset_boundaries() {
     };
     let independent_a = independent(obs_a, false);
     let independent_b = independent(obs_b, true);
-    let objective = world_model::dynamics::Objective::default();
+    let objective = Objective::default();
     let combined_losses = model
         .losses_transitions(&combined, &objective, noise)
         .unwrap();
@@ -917,10 +881,7 @@ fn transition_feature_losses_ignore_nonfinite_padding_and_preserve_valid_gradien
     layer.feature = Field::Set(8);
     let config = ConfigInput::resolve_layers(&[layer]).unwrap();
     let model = config
-        .build_model_with_init(
-            &device,
-            world_model::dynamics::Init::Keyed(NoiseKey::new(115)),
-        )
+        .build_model_with_init(&device, Init::Keyed(NoiseKey::new(115)))
         .unwrap();
     let batch = ValidatedTransitionBatch::try_from(TransitionDataInput::new(
         BatchShape::new(1, 2, config.obs_dim(), config.action_dim()),
@@ -949,12 +910,7 @@ fn transition_feature_losses_ignore_nonfinite_padding_and_preserve_valid_gradien
             &device,
         );
         model
-            .losses_transitions_with_features(
-                &batch,
-                features,
-                &world_model::dynamics::Objective::default(),
-                noise,
-            )
+            .losses_transitions_with_features(&batch, features, &Objective::default(), noise)
             .unwrap()
     };
     let zero_losses = losses(vec![0.0; config.feature_dim()]);
@@ -978,10 +934,7 @@ fn transition_feature_losses_ignore_nonfinite_padding_and_preserve_valid_gradien
     {
         let autodiff_device = Device::flex().autodiff();
         let autodiff_model = config
-            .build_model_with_init(
-                &autodiff_device,
-                world_model::dynamics::Init::Keyed(NoiseKey::new(115)),
-            )
+            .build_model_with_init(&autodiff_device, Init::Keyed(NoiseKey::new(115)))
             .unwrap();
         let feature_gradients = |padding: Vec<f32>| {
             let features = Tensor::from_data(
@@ -996,7 +949,7 @@ fn transition_feature_losses_ignore_nonfinite_padding_and_preserve_valid_gradien
                 .losses_transitions_with_features(
                     &batch,
                     features.clone(),
-                    &world_model::dynamics::Objective::default(),
+                    &Objective::default(),
                     noise,
                 )
                 .unwrap();
@@ -1033,20 +986,15 @@ fn forecast_limits_reject_horizon_before_rollout() {
     let device = Device::flex();
     let config = ConfigInput::resolve_layers(&[]).unwrap();
     let model = config
-        .build_model_with_init(
-            &device,
-            world_model::dynamics::Init::Keyed(NoiseKey::new(101)),
-        )
+        .build_model_with_init(&device, Init::Keyed(NoiseKey::new(101)))
         .unwrap();
     assert!(matches!(
-        model.initial_carry_with_limit(std::num::NonZeroUsize::new(1).unwrap(), 1),
-        Err(world_model::error::ModelError::Limit {
+        model.initial_carry_with_limit(NonZeroUsize::new(1).unwrap(), 1),
+        Err(ModelError::Limit {
             what: "carry state bytes"
         })
     ));
-    let carry = model
-        .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
-        .unwrap();
+    let carry = model.initial_carry(NonZeroUsize::new(1).unwrap()).unwrap();
     let observation = Tensor::zeros([1, config.obs_dim()], &device);
     let noise = Noise::Keyed {
         key: NoiseKey::new(101),
@@ -1054,10 +1002,10 @@ fn forecast_limits_reject_horizon_before_rollout() {
     };
     let posterior = model.observe(&carry, observation, noise).unwrap();
     let actions = Tensor::zeros([1, 2, config.action_dim()], &device);
-    let limits = world_model::dynamics::ForecastLimits::new(1, 1, 1024).unwrap();
+    let limits = ForecastLimits::new(1, 1, 1024).unwrap();
     assert!(matches!(
         model.forecast_mean_field_with_limits(&posterior, actions, limits),
-        Err(world_model::error::ModelError::Limit {
+        Err(ModelError::Limit {
             what: "forecast steps"
         })
     ));
@@ -1073,10 +1021,7 @@ const LIMIT_HORIZON: usize = 4;
 /// closure runs it under `ForecastLimits::new(max_steps, LIMIT_PARTICLES, max_output_bytes)`.
 fn limited_sampled_forecast() -> (
     usize,
-    impl Fn(
-        usize,
-        usize,
-    ) -> Result<world_model::dynamics::SampledForecast, world_model::error::ModelError>,
+    impl Fn(usize, usize) -> Result<SampledForecast, ModelError>,
 ) {
     let device = Device::flex();
     let mut layer = ConfigInput::default();
@@ -1087,17 +1032,14 @@ fn limited_sampled_forecast() -> (
     let config =
         ConfigInput::resolve_layers(&[layer]).expect("the limit configuration should resolve");
     let model = config
-        .build_model_with_init(
-            &device,
-            world_model::dynamics::Init::Keyed(NoiseKey::new(151)),
-        )
+        .build_model_with_init(&device, Init::Keyed(NoiseKey::new(151)))
         .expect("the limit configuration should build a keyed model");
     let noise = Noise::Keyed {
         key: NoiseKey::new(152),
         stream: StreamId::new(1),
     };
     let carry = model
-        .initial_carry(std::num::NonZeroUsize::new(LIMIT_LANES).expect("lanes are nonzero"))
+        .initial_carry(NonZeroUsize::new(LIMIT_LANES).expect("lanes are nonzero"))
         .expect("the initial carry should build");
     let observation = Tensor::from_data(
         TensorData::new(
@@ -1133,14 +1075,10 @@ fn limited_sampled_forecast() -> (
         model.forecast_sampled_with_limits(
             &posterior,
             actions.clone(),
-            std::num::NonZeroUsize::new(LIMIT_PARTICLES).expect("particles are nonzero"),
+            NonZeroUsize::new(LIMIT_PARTICLES).expect("particles are nonzero"),
             noise,
-            world_model::dynamics::ForecastLimits::new(
-                max_steps,
-                LIMIT_PARTICLES,
-                max_output_bytes,
-            )
-            .expect("nonzero forecast limits should be valid"),
+            ForecastLimits::new(max_steps, LIMIT_PARTICLES, max_output_bytes)
+                .expect("nonzero forecast limits should be valid"),
         )
     };
     (output_bytes, forecast)
@@ -1164,7 +1102,7 @@ fn sampled_forecast_admits_exactly_its_step_limit() {
     );
     assert!(matches!(
         forecast(LIMIT_HORIZON - 1, output_bytes),
-        Err(world_model::error::ModelError::Limit {
+        Err(ModelError::Limit {
             what: "forecast steps"
         })
     ));
@@ -1189,7 +1127,7 @@ fn sampled_forecast_admits_exactly_its_output_byte_limit() {
     );
     assert!(matches!(
         forecast(LIMIT_HORIZON, output_bytes - 1),
-        Err(world_model::error::ModelError::Limit {
+        Err(ModelError::Limit {
             what: "forecast output bytes"
         })
     ));
@@ -1202,11 +1140,9 @@ fn module_device_moves_are_derived_from_parameters_and_check_autodiff() {
     let auto = Device::flex().autodiff();
     let config = ConfigInput::resolve_layers(&[]).unwrap();
     let model = config
-        .build_model_with_init(&auto, world_model::dynamics::Init::Keyed(NoiseKey::new(11)))
+        .build_model_with_init(&auto, Init::Keyed(NoiseKey::new(11)))
         .unwrap();
-    let auto_carry = model
-        .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
-        .unwrap();
+    let auto_carry = model.initial_carry(NonZeroUsize::new(1).unwrap()).unwrap();
     assert!(auto_carry.is_autodiff());
     let inference = model.clone().to_device(&Device::flex());
     let observation = Tensor::from_data(TensorData::new(vec![0.1, 0.2, 0.3, 0.4], [1, 4]), &auto);
@@ -1224,7 +1160,7 @@ fn module_device_moves_are_derived_from_parameters_and_check_autodiff() {
     );
     assert_eq!(
         inference
-            .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+            .initial_carry(NonZeroUsize::new(1).unwrap())
             .unwrap()
             .revision(),
         model.revision()
@@ -1340,7 +1276,7 @@ fn device_validity_readback_counts_four_bytes_per_row() {
             Tensor::from_data(TensorData::new(vec![0.0; 4], [1, 2, 2]), &device),
             Tensor::from_data(TensorData::new(vec![1.0; 2], [1, 2, 1]), &device),
             Tensor::from_data(TensorData::new(vec![1.0; 2], [1, 2]), &device),
-            Some(world_model::data::ActionSchema::DiscreteOneHot { cardinality: 1 }),
+            Some(ActionSchema::DiscreteOneHot { cardinality: 1 }),
             None,
             None,
             None,

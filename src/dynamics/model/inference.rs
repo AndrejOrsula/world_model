@@ -1,7 +1,11 @@
+use burn::tensor::DType;
+
+use super::forecast::{Forecast, SampledForecast};
 use super::{
     Carry, ForecastLimits, Model, ModelError, Noise, NonZeroUsize, Posterior, Tensor,
     TransitionOutputs,
 };
+use crate::dynamics::noise::NoisePurpose;
 
 impl Model {
     /// Allocate an initial carry for `batch` lanes.
@@ -43,10 +47,7 @@ impl Model {
         }
         let device = self.device();
         Ok(Carry::new(
-            Tensor::zeros(
-                [batch, self.shape.hidden],
-                (&device, burn::tensor::DType::F32),
-            ),
+            Tensor::zeros([batch, self.shape.hidden], (&device, DType::F32)),
             self.binding(&device),
             0,
         ))
@@ -139,7 +140,7 @@ impl Model {
             batch * self.shape.groups,
             carry.step,
             0,
-            crate::dynamics::noise::NoisePurpose::Observe,
+            NoisePurpose::Observe,
             &device,
         );
         let z = crate::distributions::sample_categorical(probs, draws)
@@ -235,7 +236,7 @@ impl Model {
         &self,
         posterior: &Posterior,
         actions: Tensor<3>,
-    ) -> Result<super::forecast::Forecast, ModelError> {
+    ) -> Result<Forecast, ModelError> {
         self.forecast_mean_field_with_limits(posterior, actions, ForecastLimits::addressable())
     }
 
@@ -255,7 +256,7 @@ impl Model {
         posterior: &Posterior,
         actions: Tensor<3>,
         limits: ForecastLimits,
-    ) -> Result<super::forecast::Forecast, ModelError> {
+    ) -> Result<Forecast, ModelError> {
         self.check_posterior(posterior)?;
         crate::dynamics::forecast::forecast_mean_field(self, posterior, actions, limits)
     }
@@ -268,7 +269,7 @@ impl Model {
         actions: Tensor<3>,
         particles: NonZeroUsize,
         noise: Noise,
-    ) -> Result<super::forecast::SampledForecast, ModelError> {
+    ) -> Result<SampledForecast, ModelError> {
         self.forecast_sampled_with_limits(
             posterior,
             actions,
@@ -297,7 +298,7 @@ impl Model {
         particles: NonZeroUsize,
         noise: Noise,
         limits: ForecastLimits,
-    ) -> Result<super::forecast::SampledForecast, ModelError> {
+    ) -> Result<SampledForecast, ModelError> {
         self.check_posterior(posterior)?;
         crate::dynamics::forecast::forecast_sampled(
             self, posterior, actions, particles, noise, limits,

@@ -7,4 +7,6 @@ pub(crate) mod test_rng;
 pub(crate) mod validate;
 
 #[cfg(feature = "checkpoint")]
+pub(crate) mod codec;
+#[cfg(feature = "checkpoint")]
 pub(crate) mod record;

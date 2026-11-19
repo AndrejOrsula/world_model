@@ -119,10 +119,10 @@ pub(crate) fn open_unit_interval(word: u32) -> f32 {
 }
 
 const LOSS_TAG: u32 = 0x4c4f_5353;
-const M0: u32 = 0xD251_1F53;
-const M1: u32 = 0xCD9E_8D57;
-const W0: u32 = 0x9E37_79B9;
-const W1: u32 = 0xBB67_AE85;
+const M0: u32 = 0xd251_1f53;
+const M1: u32 = 0xcd9e_8d57;
+const W0: u32 = 0x9e37_79b9;
+const W1: u32 = 0xbb67_ae85;
 
 fn philox4x32(mut counter: [u32; 4], mut key: [u32; 2]) -> [u32; 4] {
     for round in 0..10 {

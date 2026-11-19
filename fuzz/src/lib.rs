@@ -5,8 +5,8 @@
 //! integrity checks instead of stopping at a digest mismatch. Any panic is a finding; typed errors
 //! are the expected outcome for a damaged snapshot.
 
-use burn::tensor::Device;
-use serde_json::Value;
+use burn::tensor::{Device, Tensor};
+use serde_json::{Number, Value};
 use sha2::{Digest, Sha256};
 use world_model::config::Field;
 use world_model::data::{
@@ -107,8 +107,7 @@ pub fn apply_json_edits(manifest: &mut Value, input: &[u8]) {
             1 => Value::Bool(payload[0] & 1 == 1),
             2 => Value::from(i64::from_le_bytes(payload)),
             3 => Value::from(u64::from_le_bytes(payload)),
-            4 => serde_json::Number::from_f64(f64::from_le_bytes(payload))
-                .map_or(Value::Null, Value::Number),
+            4 => Number::from_f64(f64::from_le_bytes(payload)).map_or(Value::Null, Value::Number),
             5 => Value::String(String::from_utf8_lossy(&payload).into_owned()),
             6 => {
                 remove(manifest, path);
@@ -137,13 +136,22 @@ fn parse(manifest: &str) -> Value {
 
 /// A valid inference snapshot of a small keyed model on Flex.
 pub struct InferenceFixture {
+    /// Configuration the model was built from, which `Model::load_checkpoint` needs.
     pub config: ResolvedConfig,
+    /// Non-autodiff Flex device the model was built and reloaded on.
     pub device: Device,
+    /// Parsed snapshot manifest; its `weights_sha256` member is the [`digest`] of `weights`.
     pub manifest: Value,
+    /// SafeTensors weight bytes; a target that edits them reseals `weights_sha256` in `manifest`.
     pub weights: Vec<u8>,
 }
 
 /// Build the inference fixture and prove that its unedited, re-serialized parts load.
+///
+/// # Panics
+///
+/// Panics if the configuration does not resolve, the model fails to build or save, the
+/// manifest is not JSON, or the re-serialized manifest and weights fail to parse or load.
 pub fn inference_fixture() -> InferenceFixture {
     let config = small_config();
     let device = Device::flex();
@@ -167,11 +175,19 @@ pub fn inference_fixture() -> InferenceFixture {
 
 /// A valid one-step trainer snapshot and its inference snapshot on autodiff Flex.
 pub struct TrainerFixture {
+    /// Configuration the fitter was built from, which `Fitter::restore` needs.
     pub config: ResolvedConfig,
+    /// Default recipe the fitter trained with, which `Fitter::restore` needs.
     pub recipe: Recipe,
+    /// Autodiff Flex device; call [`sweep_autodiff_orphans`] on it after each restore.
     pub device: Device,
+    /// Inference snapshot saved with the trainer snapshot, passed to `Fitter::restore` with it.
     pub inference: Checkpoint,
+    /// Parsed trainer manifest; its `optimizer.len` and `optimizer.sha256` members record the
+    /// length and [`digest`] of `optimizer`.
     pub manifest: Value,
+    /// Burnpack optimizer-state bytes; a target that edits them reseals `optimizer.len` and
+    /// `optimizer.sha256` in `manifest`.
     pub optimizer: Vec<u8>,
 }
 
@@ -183,7 +199,7 @@ pub struct TrainerFixture {
 /// backward pass anywhere. One tiny backward pass per run keeps the fuzzer's memory flat.
 pub fn sweep_autodiff_orphans(device: &Device) {
     drop(
-        burn::tensor::Tensor::<1>::zeros([1], device)
+        Tensor::<1>::zeros([1], device)
             .require_grad()
             .sum()
             .backward(),
@@ -191,6 +207,12 @@ pub fn sweep_autodiff_orphans(device: &Device) {
 }
 
 /// Build the trainer fixture and prove that its unedited, re-serialized parts restore.
+///
+/// # Panics
+///
+/// Panics if the configuration does not resolve, the fitter fails to initialize, the batch
+/// fails validation, the training step, RNG snapshot or save fails, the manifest is not JSON,
+/// or the re-serialized trainer parts fail to parse or restore.
 pub fn trainer_fixture() -> TrainerFixture {
     let config = small_config();
     let recipe = Recipe::default();

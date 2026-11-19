@@ -1,3 +1,6 @@
+//! Layered configuration fields, their resolution provenance, and options shared by model
+//! families.
+
 use crate::error::ConfigError;
 use crate::internal::random::NoiseKey;
 
@@ -39,11 +42,17 @@ pub enum Field<T> {
 #[non_exhaustive]
 pub enum ObservationPart {
     /// `dim` raw state values.
-    State { dim: usize },
+    State {
+        /// Number of state columns; resolution requires it to be positive.
+        dim: usize,
+    },
     /// One flattened image in CHW order.
     Pixels {
+        /// Channel count, the outermost CHW axis; resolution requires it to be positive.
         channels: usize,
+        /// Image rows, the middle CHW axis; resolution requires it to be positive.
         height: usize,
+        /// Image columns, the innermost CHW axis; resolution requires it to be positive.
         width: usize,
     },
 }
@@ -157,7 +166,7 @@ impl ResolutionReport {
     }
 
     /// The provenance of `field`, or `None` when the family declares no such field. A report
-    /// holds one entry per declared field (at most eleven), in declaration order, so a scan is
+    /// holds one entry per declared field (at most twelve), in declaration order, so a scan is
     /// cheaper than any index.
     pub fn entry(&self, field: &str) -> Option<&ResolutionEntry> {
         self.entries.iter().find(|entry| entry.field == field)

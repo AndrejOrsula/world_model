@@ -1,15 +1,20 @@
 //! Generic Burn record inspection and identity conversion helpers.
 
 #[cfg(feature = "training")]
-use crate::error::SnapshotError;
+use std::collections::BTreeMap;
+
 #[cfg(feature = "training")]
 use burn::tensor::Bytes;
 #[cfg(feature = "training")]
-use std::collections::BTreeMap;
+use burn_pack::{Reader, Tensor, Writer};
+use burn_store::{ModuleSnapshot, SafetensorsStoreError};
+
+#[cfg(feature = "training")]
+use crate::error::SnapshotError;
 
 #[cfg(all(feature = "checkpoint", feature = "training"))]
 pub(crate) fn inspect_optimizer_record(bytes: Bytes) -> Result<(bool, usize), SnapshotError> {
-    let reader = burn_pack::Reader::from_bytes(bytes).map_err(SnapshotError::BurnPack)?;
+    let reader = Reader::from_bytes(bytes).map_err(SnapshotError::BurnPack)?;
     let has_metadata = !reader.metadata().is_empty();
     let has_scalars = !reader.scalars().is_empty();
     let tensors = reader.into_tensors().map_err(SnapshotError::BurnPack)?;
@@ -39,7 +44,7 @@ pub(crate) fn remap_optimizer_param_ids(
             reason: "restored model has duplicate trainable parameter IDs".into(),
         });
     }
-    let reader = burn_pack::Reader::from_bytes(bytes).map_err(SnapshotError::BurnPack)?;
+    let reader = Reader::from_bytes(bytes).map_err(SnapshotError::BurnPack)?;
     let metadata = reader.metadata().clone();
     let scalars = reader.scalars().clone();
     let mut remap = BTreeMap::new();
@@ -119,7 +124,7 @@ pub(crate) fn remap_optimizer_param_ids(
                 .ok_or_else(|| SnapshotError::Optimizer {
                     reason: "optimizer tensor name does not match its parameter ID".into(),
                 })?;
-        tensors.push(burn_pack::Tensor::new(
+        tensors.push(Tensor::new(
             format!("{new_id}.{suffix}"),
             dtype,
             shape,
@@ -127,7 +132,7 @@ pub(crate) fn remap_optimizer_param_ids(
             data,
         ));
     }
-    let mut writer = burn_pack::Writer::new(tensors);
+    let mut writer = Writer::new(tensors);
     for (old_id, path) in metadata {
         let old_id = old_id
             .parse::<u64>()
@@ -166,9 +171,9 @@ pub(crate) fn remap_optimizer_param_ids(
 }
 
 #[cfg(feature = "checkpoint")]
-pub(crate) fn save_weights<M>(module: &M) -> Result<Vec<u8>, burn_store::SafetensorsStoreError>
+pub(crate) fn save_weights<M>(module: &M) -> Result<Vec<u8>, SafetensorsStoreError>
 where
-    M: burn_store::ModuleSnapshot,
+    M: ModuleSnapshot,
 {
     use burn_store::SafetensorsStore;
 
@@ -178,12 +183,9 @@ where
 }
 
 #[cfg(feature = "checkpoint")]
-pub(crate) fn load_weights<M>(
-    module: &mut M,
-    bytes: Vec<u8>,
-) -> Result<bool, burn_store::SafetensorsStoreError>
+pub(crate) fn load_weights<M>(module: &mut M, bytes: Vec<u8>) -> Result<bool, SafetensorsStoreError>
 where
-    M: burn_store::ModuleSnapshot,
+    M: ModuleSnapshot,
 {
     use burn_store::SafetensorsStore;
 

@@ -1,13 +1,36 @@
+//! Dynamics model training: a versioned [`Recipe`] and a [`Fitter`] that owns the model and its
+//! Adam optimizer, with trainer checkpoint save and restore under the `checkpoint` feature.
+
+use std::fmt::{Debug, Formatter};
+use std::future::Future;
+
+use burn::backend::ExecutionError;
+#[cfg(feature = "checkpoint")]
+use burn::optim::OptimizerRecord;
+use burn::optim::{AdamConfig, GradientsParams, ModuleOptimizer};
+#[cfg(feature = "checkpoint")]
+use burn::tensor::Bytes;
+use burn::tensor::{Device, Tensor, TensorData};
+#[cfg(feature = "checkpoint")]
+use burn_pack::Reader;
+
 use crate::data::ValidatedTransitionBatch;
 use crate::dynamics::carry::WeightRevision;
 use crate::dynamics::config::ResolvedConfig;
 use crate::dynamics::losses::{DynamicsLosses, Objective};
 use crate::dynamics::model::{Init, Model, PreparedTransitions};
 use crate::dynamics::noise::Noise;
-use crate::error::{FitError, RecipeError};
-use burn::optim::{AdamConfig, GradientsParams};
-use burn::tensor::{Device, Tensor, TensorData};
-use std::future::Future;
+#[cfg(feature = "checkpoint")]
+use crate::error::SnapshotError;
+use crate::error::{DataError, FitError, ModelError, RecipeError};
+#[cfg(feature = "checkpoint")]
+use crate::snapshot::Checkpoint;
+#[cfg(feature = "checkpoint")]
+use crate::snapshot::RngSnapshot;
+#[cfg(feature = "checkpoint")]
+use crate::snapshot::SnapshotLimits;
+#[cfg(feature = "checkpoint")]
+use crate::snapshot::TrainerCheckpoint;
 
 const RECIPE_NAME: &str = "dynamics_controlled_reconstruction_kl_v1";
 const RECIPE_VERSION: u32 = 1;
@@ -151,12 +174,12 @@ impl Default for Recipe {
 pub struct Fitter {
     model: Model,
     recipe: Recipe,
-    optimizer: burn::optim::ModuleOptimizer,
+    optimizer: ModuleOptimizer,
     fit_steps: u64,
 }
 
-impl std::fmt::Debug for Fitter {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Debug for Fitter {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         formatter.debug_struct("Fitter").finish_non_exhaustive()
     }
 }
@@ -165,12 +188,16 @@ impl std::fmt::Debug for Fitter {
 #[must_use]
 #[non_exhaustive]
 pub struct FitOutcome {
+    /// Terms computed from the weights before this step's update, before the recipe's
+    /// reconstruction weight and KL scale are applied.
     pub losses: DynamicsLosses,
+    /// The fresh revision of the updated model; carries and posteriors from before the step no
+    /// longer match it.
     pub revision: WeightRevision,
 }
 
-impl std::fmt::Debug for FitOutcome {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Debug for FitOutcome {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         formatter.debug_struct("FitOutcome").finish_non_exhaustive()
     }
 }
@@ -178,7 +205,9 @@ impl std::fmt::Debug for FitOutcome {
 /// Host-readable scalar losses from one completed fit step.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FitLossReport {
+    /// Finite value of [`FitOutcome::losses`]' reconstruction term, before recipe weighting.
     pub reconstruction: f32,
+    /// Finite value of [`FitOutcome::losses`]' KL term, before the KL scale.
     pub kl: f32,
 }
 
@@ -205,12 +234,12 @@ impl FitOutcome {
 
 async fn read_loss_data<F>(field: &'static str, readback: F) -> Result<f32, FitError>
 where
-    F: Future<Output = Result<TensorData, burn::backend::ExecutionError>>,
+    F: Future<Output = Result<TensorData, ExecutionError>>,
 {
     let data = readback.await.map_err(FitError::Readback)?;
     let value = scalar(field, &data)?;
     if !value.is_finite() {
-        return Err(crate::error::DataError::NonFinite { field, index: 0 }.into());
+        return Err(DataError::NonFinite { field, index: 0 }.into());
     }
     Ok(value)
 }
@@ -224,9 +253,9 @@ fn validate_total(data: TensorData) -> Result<(), FitError> {
 
 /// The single `f32` of shape-`[1]` readback data. Burn's `TensorData` keeps its byte length
 /// equal to shape times element size, so shape `[1]` holds exactly one value.
-fn scalar(field: &'static str, data: &TensorData) -> Result<f32, crate::error::DataError> {
+fn scalar(field: &'static str, data: &TensorData) -> Result<f32, DataError> {
     if data.shape().as_slice() != [1] {
-        return Err(crate::error::DataError::Shape {
+        return Err(DataError::Shape {
             field,
             expected: vec![1],
             actual: data.shape().to_vec(),
@@ -234,17 +263,17 @@ fn scalar(field: &'static str, data: &TensorData) -> Result<f32, crate::error::D
     }
     let values = data
         .as_slice::<f32>()
-        .map_err(|_| crate::error::DataError::TensorReadback { field })?;
+        .map_err(|_| DataError::TensorReadback { field })?;
     Ok(values[0])
 }
 
 /// Opaque optimizer state returned when a fitter is dismantled.
 pub struct FitState {
-    _optimizer: burn::optim::ModuleOptimizer,
+    _optimizer: ModuleOptimizer,
 }
 
-impl std::fmt::Debug for FitState {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Debug for FitState {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         formatter.debug_struct("FitState").finish_non_exhaustive()
     }
 }
@@ -278,15 +307,10 @@ impl Fitter {
         init: Init,
     ) -> Result<Self, FitError> {
         if !device.is_autodiff() {
-            return Err(crate::error::ModelError::InvalidInput(
-                "training requires an autodiff device",
-            )
-            .into());
+            return Err(ModelError::InvalidInput("training requires an autodiff device").into());
         }
         if recipe.reconstruction_weight == 0.0 && recipe.objective.kl_scale() == 0.0 {
-            return Err(
-                crate::error::ModelError::InvalidInput("recipe has no enabled loss terms").into(),
-            );
+            return Err(ModelError::InvalidInput("recipe has no enabled loss terms").into());
         }
         let model = config.build_model_with_init(device, init)?;
         Ok(Self {
@@ -388,7 +412,7 @@ impl Fitter {
         read: impl FnOnce(Tensor<1>) -> F,
     ) -> Result<FitOutcome, FitError>
     where
-        F: Future<Output = Result<TensorData, burn::backend::ExecutionError>>,
+        F: Future<Output = Result<TensorData, ExecutionError>>,
     {
         let (losses, total, next_fit_steps) = self.step_loss(batch, noise)?;
         let data = read(total.clone()).await.map_err(FitError::Readback)?;
@@ -434,10 +458,7 @@ impl Fitter {
     ) -> Result<PreparedTransitions, FitError> {
         self.check_step_counter()?;
         if batch.valid_rows() == 0 {
-            return Err(crate::error::ModelError::InvalidInput(
-                "batch has no valid observation rows",
-            )
-            .into());
+            return Err(ModelError::InvalidInput("batch has no valid observation rows").into());
         }
         Ok(self.model.prepare_transitions(batch)?)
     }
@@ -460,22 +481,16 @@ impl Fitter {
     #[cfg(feature = "checkpoint")]
     pub fn save_trainer(
         &self,
-        rng: Option<&crate::snapshot::RngSnapshot>,
-    ) -> Result<
-        (
-            crate::snapshot::Checkpoint,
-            crate::snapshot::TrainerCheckpoint,
-        ),
-        crate::error::SnapshotError,
-    > {
+        rng: Option<&RngSnapshot>,
+    ) -> Result<(Checkpoint, TrainerCheckpoint), SnapshotError> {
         let inference = self.model.save_checkpoint()?;
         let optimizer_bytes = self
             .optimizer
             .to_record()
             .into_bytes()
-            .map_err(crate::error::SnapshotError::BurnRecord)?;
-        let reader = burn_pack::Reader::from_bytes(optimizer_bytes.clone())
-            .map_err(crate::error::SnapshotError::BurnPack)?;
+            .map_err(SnapshotError::BurnRecord)?;
+        let reader =
+            Reader::from_bytes(optimizer_bytes.clone()).map_err(SnapshotError::BurnPack)?;
         let mut parameter_paths = reader.metadata().values().cloned().collect::<Vec<_>>();
         parameter_paths.sort();
         let optimizer = optimizer_bytes.to_vec();
@@ -488,11 +503,8 @@ impl Fitter {
             self.fit_steps,
             rng,
         )?;
-        let trainer = crate::snapshot::TrainerCheckpoint::from_parts(
-            manifest,
-            optimizer,
-            crate::snapshot::SnapshotLimits::default(),
-        )?;
+        let trainer =
+            TrainerCheckpoint::from_parts(manifest, optimizer, SnapshotLimits::default())?;
         Ok((inference, trainer))
     }
 
@@ -502,10 +514,10 @@ impl Fitter {
         config: ResolvedConfig,
         recipe: Recipe,
         device: &Device,
-        inference: crate::snapshot::Checkpoint,
-        trainer: crate::snapshot::TrainerCheckpoint,
-        limits: crate::snapshot::SnapshotLimits,
-    ) -> Result<(Self, Option<crate::snapshot::RngSnapshot>), crate::error::SnapshotError> {
+        inference: Checkpoint,
+        trainer: TrainerCheckpoint,
+        limits: SnapshotLimits,
+    ) -> Result<(Self, Option<RngSnapshot>), SnapshotError> {
         let (trainer_manifest, optimizer_bytes) = trainer.into_parts();
         let (fit_steps, rng, declared_paths) = crate::dynamics::snapshot::validate_trainer_pair(
             &inference,
@@ -539,16 +551,16 @@ fn restore_optimizer(
     model: &Model,
     recipe: &Recipe,
     declared_paths: &[String],
-) -> Result<burn::optim::ModuleOptimizer, crate::error::SnapshotError> {
-    let optimizer_bytes = burn::tensor::Bytes::from_bytes_vec(optimizer_bytes);
+) -> Result<ModuleOptimizer, SnapshotError> {
+    let optimizer_bytes = Bytes::from_bytes_vec(optimizer_bytes);
     let (record_is_empty, record_tensors) =
         crate::internal::record::inspect_optimizer_record(optimizer_bytes.clone())?;
     match (record_is_empty, fit_steps) {
         (true, 0) => Ok(AdamConfig::new().init()),
-        (true, _) => Err(crate::error::SnapshotError::MissingOptimizerState {
+        (true, _) => Err(SnapshotError::MissingOptimizerState {
             path: first_parameter_path(model, recipe).unwrap_or_else(|| "<unknown>".into()),
         }),
-        (false, 0) => Err(crate::error::SnapshotError::OptimizerProgressMismatch {
+        (false, 0) => Err(SnapshotError::OptimizerProgressMismatch {
             fit_steps,
             state_tensors: record_tensors,
         }),
@@ -560,26 +572,24 @@ fn restore_optimizer(
 /// exactly two Adam moment tensors for each parameter the rebinding expects.
 #[cfg(feature = "checkpoint")]
 fn load_optimizer_record(
-    optimizer_bytes: burn::tensor::Bytes,
+    optimizer_bytes: Bytes,
     model: &Model,
     recipe: &Recipe,
     declared_paths: &[String],
-) -> Result<burn::optim::ModuleOptimizer, crate::error::SnapshotError> {
+) -> Result<ModuleOptimizer, SnapshotError> {
     let (optimizer_bytes, expected_parameters) =
         remap_optimizer_param_ids(optimizer_bytes, model, recipe, declared_paths)?;
-    let expected_tensors =
-        expected_parameters
-            .checked_mul(2)
-            .ok_or(crate::error::SnapshotError::Limit {
-                what: "optimizer state count",
-            })?;
-    let record = burn::optim::OptimizerRecord::from_bytes(optimizer_bytes)
-        .map_err(crate::error::SnapshotError::BurnRecord)?;
+    let expected_tensors = expected_parameters
+        .checked_mul(2)
+        .ok_or(SnapshotError::Limit {
+            what: "optimizer state count",
+        })?;
+    let record = OptimizerRecord::from_bytes(optimizer_bytes).map_err(SnapshotError::BurnRecord)?;
     let record_tensors = record.len();
     let optimizer = AdamConfig::new().init().load_record(record);
     let state_tensors = optimizer.to_record().len();
     if record_tensors != expected_tensors || state_tensors != record_tensors {
-        return Err(crate::error::SnapshotError::Optimizer {
+        return Err(SnapshotError::Optimizer {
             reason: format!(
                 "optimizer state contains {state_tensors} tensors; expected {expected_tensors} for all trainable parameters"
             ),
@@ -617,13 +627,14 @@ fn first_parameter_path(model: &Model, recipe: &Recipe) -> Option<String> {
 /// the shared record helper performs the family-neutral Burnpack ID and tensor conversion.
 #[cfg(feature = "checkpoint")]
 fn remap_optimizer_param_ids(
-    bytes: burn::tensor::Bytes,
+    bytes: Bytes,
     model: &Model,
     recipe: &Recipe,
     declared_paths: &[String],
-) -> Result<(burn::tensor::Bytes, usize), crate::error::SnapshotError> {
-    use burn::module::{Module, ModuleVisitor, Param};
+) -> Result<(Bytes, usize), SnapshotError> {
     use std::collections::BTreeMap;
+
+    use burn::module::{Module, ModuleVisitor, Param};
 
     struct ParamPaths {
         path: Vec<String>,
@@ -655,13 +666,15 @@ fn remap_optimizer_param_ids(
     model.visit(&mut param_paths);
     let mut selected_ids = BTreeMap::new();
     for path in declared_paths {
-        let id = param_paths.ids.get(path).copied().ok_or_else(|| {
-            crate::error::SnapshotError::Optimizer {
+        let id = param_paths
+            .ids
+            .get(path)
+            .copied()
+            .ok_or_else(|| SnapshotError::Optimizer {
                 reason: format!("declared optimizer parameter path {path:?} is not recipe-active"),
-            }
-        })?;
+            })?;
         if selected_ids.insert(path.clone(), id).is_some() {
-            return Err(crate::error::SnapshotError::Optimizer {
+            return Err(SnapshotError::Optimizer {
                 reason: format!("duplicate declared optimizer parameter path {path:?}"),
             });
         }
@@ -688,47 +701,54 @@ fn active_optimizer_path(path: &str, recipe: &Recipe) -> bool {
 
 #[cfg(all(test, feature = "checkpoint", feature = "flex"))]
 mod optimizer_record_tests {
+    use burn::tensor::Bytes;
+    use burn_pack::Writer;
+
     use super::*;
     use crate::config::Field;
     use crate::data::{ActionSchema, BatchShape, TransitionDataInput, TransitionMetadata};
+    use crate::dynamics::config::ConfigInput;
     use crate::dynamics::noise::{NoiseKey, StreamId};
+    use crate::error::SnapshotError;
+    use crate::internal::test_rng::FlexRngGuard;
+    use crate::snapshot::SnapshotLimits;
 
     #[test]
     fn optimizer_restore_rejects_bad_ids_and_inactive_head_paths() {
         let device = Device::flex();
-        let config = crate::dynamics::config::ConfigInput::resolve_layers(&[]).unwrap();
+        let config = ConfigInput::resolve_layers(&[]).unwrap();
         let model = config
             .build_model_with_init(&device, Init::Keyed(NoiseKey::new(0x0a)))
             .unwrap();
         let active_path = first_parameter_path(&model, &Recipe::default()).unwrap();
 
-        let bad_id = burn_pack::Writer::new(Vec::new())
+        let bad_id = Writer::new(Vec::new())
             .with_metadata("not-an-id", "inner.encoder")
             .into_bytes()
             .unwrap();
         assert!(matches!(
             remap_optimizer_param_ids(
-                burn::tensor::Bytes::from_bytes_vec(bad_id.to_vec()),
+                Bytes::from_bytes_vec(bad_id.to_vec()),
                 &model,
                 &Recipe::default(),
                 std::slice::from_ref(&active_path),
             ),
-            Err(crate::error::SnapshotError::Optimizer { reason })
+            Err(SnapshotError::Optimizer { reason })
                 if reason == "invalid optimizer parameter ID"
         ));
 
-        let inactive_path = burn_pack::Writer::new(Vec::new())
+        let inactive_path = Writer::new(Vec::new())
             .with_metadata("1", "inner.reward.fake")
             .into_bytes()
             .unwrap();
         assert!(matches!(
             remap_optimizer_param_ids(
-                burn::tensor::Bytes::from_bytes_vec(inactive_path.to_vec()),
+                Bytes::from_bytes_vec(inactive_path.to_vec()),
                 &model,
                 &Recipe::default(),
                 std::slice::from_ref(&active_path),
             ),
-            Err(crate::error::SnapshotError::Optimizer { reason })
+            Err(SnapshotError::Optimizer { reason })
                 if reason.contains("absent from restored model")
         ));
     }
@@ -737,24 +757,22 @@ mod optimizer_record_tests {
     fn restoring_optimizer_moments_diverges_from_fresh_optimizer_control() {
         // `Fitter::restore` builds its model with compatibility initializers before loading the
         // weights, so it draws from Flex's global RNG.
-        let _rng = crate::internal::test_rng::FlexRngGuard::lock();
+        let _rng = FlexRngGuard::lock();
         let device = Device::flex().autodiff();
-        let config = crate::dynamics::config::ConfigInput::resolve_layers(&[
-            crate::dynamics::config::ConfigInput {
-                hidden: Field::Set(8),
-                groups: Field::Set(2),
-                classes: Field::Set(3),
-                feature: Field::Set(8),
-                n_actions: Field::Set(1),
-                action_schema: Field::Set(ActionSchema::Continuous {
-                    lower_bounds: vec![-1.0],
-                    upper_bounds: vec![1.0],
-                    units: vec!["control".into()],
-                    preprocessing: "identity".into(),
-                }),
-                ..Default::default()
-            },
-        ])
+        let config = ConfigInput::resolve_layers(&[ConfigInput {
+            hidden: Field::Set(8),
+            groups: Field::Set(2),
+            classes: Field::Set(3),
+            feature: Field::Set(8),
+            n_actions: Field::Set(1),
+            action_schema: Field::Set(ActionSchema::Continuous {
+                lower_bounds: vec![-1.0],
+                upper_bounds: vec![1.0],
+                units: vec!["control".into()],
+                preprocessing: "identity".into(),
+            }),
+            ..Default::default()
+        }])
         .unwrap();
         let recipe = Recipe::default();
         let mut trained = Fitter::new_with_init(
@@ -797,7 +815,7 @@ mod optimizer_record_tests {
             &device,
             inference,
             trainer,
-            crate::snapshot::SnapshotLimits::default(),
+            SnapshotLimits::default(),
         )
         .unwrap();
         let mut fresh = Fitter {
@@ -833,14 +851,18 @@ mod optimizer_record_tests {
 
 #[cfg(all(test, feature = "checkpoint", feature = "flex"))]
 mod checked_readback_tests {
+    use std::cell::Cell;
+    use std::future;
+    use std::panic::AssertUnwindSafe;
+    use std::task::{Context, Poll, Waker};
+
+    use burn::backend::ExecutionError;
+
     use super::*;
     use crate::config::Field;
     use crate::data::{BatchShape, TransitionDataInput, TransitionMetadata};
     use crate::dynamics::{ConfigInput, NoiseKey, StreamId};
-    use burn::backend::ExecutionError;
-    use std::cell::Cell;
-    use std::future::{poll_fn, ready};
-    use std::task::{Context, Poll, Waker};
+    use crate::error::DataError;
 
     fn setup() -> (Fitter, PreparedTransitions) {
         let device = Device::flex().autodiff();
@@ -907,7 +929,10 @@ mod checked_readback_tests {
     fn loss_report_readback_preserves_burn_execution_error() {
         let mut context = Context::from_waker(Waker::noop());
         let error = ExecutionError::generic("loss readback failed");
-        let mut future = Box::pin(read_loss_data("reconstruction loss", ready(Err(error))));
+        let mut future = Box::pin(read_loss_data(
+            "reconstruction loss",
+            future::ready(Err(error)),
+        ));
         let Poll::Ready(Err(error)) = future.as_mut().poll(&mut context) else {
             panic!("failed loss readback must return an error");
         };
@@ -920,7 +945,7 @@ mod checked_readback_tests {
     fn loss_readback_reports_its_field_shape_and_non_finite_index() {
         let read = |data: TensorData| {
             let mut context = Context::from_waker(Waker::noop());
-            let mut future = Box::pin(read_loss_data("KL loss", ready(Ok(data))));
+            let mut future = Box::pin(read_loss_data("KL loss", future::ready(Ok(data))));
             let Poll::Ready(result) = future.as_mut().poll(&mut context) else {
                 panic!("a ready readback finishes in one poll");
             };
@@ -928,7 +953,7 @@ mod checked_readback_tests {
         };
         assert!(matches!(
             read(TensorData::new(vec![1.0_f32, 2.0], [2])),
-            Err(FitError::Data(crate::error::DataError::Shape {
+            Err(FitError::Data(DataError::Shape {
                 field: "KL loss",
                 expected,
                 actual,
@@ -936,7 +961,7 @@ mod checked_readback_tests {
         ));
         assert!(matches!(
             read(TensorData::new(vec![f32::NAN], [1])),
-            Err(FitError::Data(crate::error::DataError::NonFinite {
+            Err(FitError::Data(DataError::NonFinite {
                 field: "KL loss",
                 index: 0,
             }))
@@ -957,7 +982,7 @@ mod checked_readback_tests {
             ExecutionError::device_poisoned("device lost"),
         ] {
             let mut future = Box::pin(
-                fitter.step_prepared_with_readback(&batch, noise(), |_| ready(Err(error))),
+                fitter.step_prepared_with_readback(&batch, noise(), |_| future::ready(Err(error))),
             );
             let Poll::Ready(Err(error)) = future.as_mut().poll(&mut context) else {
                 panic!("failed readback must return an error");
@@ -973,8 +998,9 @@ mod checked_readback_tests {
             TensorData::new(vec![1.0_f32, 2.0], [2]),
             TensorData::new(vec![1_i32], [1]),
         ] {
-            let mut future =
-                Box::pin(fitter.step_prepared_with_readback(&batch, noise(), |_| ready(Ok(data))));
+            let mut future = Box::pin(
+                fitter.step_prepared_with_readback(&batch, noise(), |_| future::ready(Ok(data))),
+            );
             assert!(matches!(
                 future.as_mut().poll(&mut context),
                 Poll::Ready(Err(FitError::Data(_)))
@@ -991,7 +1017,7 @@ mod checked_readback_tests {
         let polls = Cell::new(0);
         let mut context = Context::from_waker(Waker::noop());
         let mut future = Box::pin(fitter.step_prepared_with_readback(&batch, noise(), |_| {
-            poll_fn(|_| {
+            future::poll_fn(|_| {
                 polls.set(polls.get() + 1);
                 Poll::Pending
             })
@@ -1011,7 +1037,7 @@ mod checked_readback_tests {
         let mut future = Box::pin(
             fitter.step_prepared_with_readback(&batch, noise(), |total| {
                 let readiness = &ready_to_read;
-                poll_fn(move |_| {
+                future::poll_fn(move |_| {
                     if readiness.get() {
                         Poll::Ready(total.clone().try_into_data())
                     } else {
@@ -1040,7 +1066,7 @@ mod checked_readback_tests {
     fn readback_panic_propagates_before_optimizer_mutation() {
         let (mut fitter, batch) = setup();
         let before = state(&fitter);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
             let mut context = Context::from_waker(Waker::noop());
             let mut future = Box::pin(fitter.step_prepared_with_readback(
                 &batch,

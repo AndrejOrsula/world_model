@@ -5,6 +5,7 @@
 
 use std::error::Error;
 use std::fmt;
+use std::fmt::{Display, Formatter};
 
 /// Failure while accumulating or reporting paired squared errors.
 ///
@@ -24,8 +25,8 @@ pub enum SquaredErrorError {
     LengthMismatch { predicted: usize, target: usize },
 }
 
-impl fmt::Display for SquaredErrorError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for SquaredErrorError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::NonFiniteInput => f.write_str("prediction and target must be finite"),
             Self::Overflow => f.write_str("squared-error accumulation overflowed"),

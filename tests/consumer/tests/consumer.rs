@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::num::NonZeroUsize;
 
 use burn::module::{Module, ModuleVisitor, Param};
 use burn::nn::{Linear, LinearConfig};
@@ -9,7 +10,7 @@ use world_model::data::{
     ActionSchema, BatchShape, TransitionDataInput, TransitionMetadata, ValidatedTransitionBatch,
 };
 use world_model::dynamics::{
-    ConfigInput as DynamicsConfigInput, Fitter, Noise, NoiseKey, Recipe, StreamId,
+    ConfigInput as DynamicsConfigInput, Fitter, Model, Noise, NoiseKey, Objective, Recipe, StreamId,
 };
 use world_model::error::{DataError, ModelError};
 
@@ -56,14 +57,27 @@ impl CustomEncoder {
 #[derive(Module, Debug)]
 struct DynamicsComposition {
     encoder: CustomEncoder,
-    model: world_model::dynamics::Model,
+    model: Model,
 }
 
-struct ParamIds(BTreeSet<u64>, bool);
+/// Collects every float parameter's Burn id and whether all of them were distinct.
+struct ParamIds {
+    seen: BTreeSet<u64>,
+    all_unique: bool,
+}
+
+impl ParamIds {
+    fn new() -> Self {
+        Self {
+            seen: BTreeSet::new(),
+            all_unique: true,
+        }
+    }
+}
 
 impl ModuleVisitor for ParamIds {
     fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
-        self.1 &= self.0.insert(param.id.val());
+        self.all_unique &= self.seen.insert(param.id.val());
     }
 }
 
@@ -84,10 +98,13 @@ fn external_dynamics_custom_encoder_and_model_share_one_update() {
             .build_model_with_init(&device, Init::Keyed(NoiseKey::new(73)))
             .unwrap(),
     };
-    let mut ids = ParamIds(BTreeSet::new(), true);
+    let mut ids = ParamIds::new();
     composition.visit(&mut ids);
-    assert!(ids.1, "composed module has duplicate Burn ParamIds");
-    assert!(!ids.0.is_empty());
+    assert!(
+        ids.all_unique,
+        "composed module has duplicate Burn ParamIds"
+    );
+    assert!(!ids.seen.is_empty());
 
     let observations = tensor(batch.observations().to_vec(), [1, 2, 4], &device);
     let features = composition.encoder.forward(observations);
@@ -96,7 +113,7 @@ fn external_dynamics_custom_encoder_and_model_share_one_update() {
         .losses_transitions_with_features(
             &batch,
             features,
-            &world_model::dynamics::Objective::default(),
+            &Objective::default(),
             Noise::Keyed {
                 key: NoiseKey::new(71),
                 stream: StreamId::new(9),
@@ -156,7 +173,7 @@ fn external_dynamics_fitter_uses_validated_batch_and_rejects_stale_state() {
     let batch = transition_batch();
     let carry = fitter
         .model()
-        .initial_carry(std::num::NonZeroUsize::new(1).unwrap())
+        .initial_carry(NonZeroUsize::new(1).unwrap())
         .unwrap();
     let outcome = fitter
         .step(

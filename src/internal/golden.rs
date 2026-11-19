@@ -4,10 +4,12 @@
 //! an `x86_64` host that has it, NEON on `aarch64`, scalar code otherwise; the C library picks its
 //! `sin`/`exp` variants the same way. Each kernel rounds differently, so reports compare only
 //! within a floating-point class. A different class needs its own reviewed golden.
+#[cfg(feature = "flex")]
+use burn::Tensor;
 
 /// Each element's `f32` bit pattern, for exact comparisons and digests.
 #[cfg(feature = "flex")]
-pub(crate) fn bits<const D: usize>(tensor: burn::Tensor<D>) -> Vec<u32> {
+pub(crate) fn bits<const D: usize>(tensor: Tensor<D>) -> Vec<u32> {
     tensor
         .into_data()
         .try_to_vec::<f32>()

@@ -22,9 +22,12 @@
 //! prefix's first row. Resident collectors reset recurrent state with a multiplicative mask
 //! (`h.mul(keep)`), which represents zero and no other initial state.
 
+use std::collections::HashSet;
+
 use burn::module::Module;
 use burn::tensor::{Device, Tensor};
 
+use super::noise::{Noise, NoiseKey, NoisePurpose, StreamId};
 use crate::config::ObservationPart;
 use crate::distributions;
 use crate::error::{ConfigError, ModelError};
@@ -33,23 +36,37 @@ use crate::internal::nn::{
 };
 use crate::twohot::{Twohot, TwohotError};
 
+/// Unvalidated hyperparameters of the [`Dynamics`] network and its loss passes.
+///
+/// [`Dynamics::new`] checks the widths it builds from; the loss coefficients are not validated
+/// here. The stable API derives this from a resolved configuration and an `Objective`.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct DynamicsConfig {
+    /// Width of the GRU state `h` and of the hidden layer of every MLP but the encoder.
     pub hidden: usize,
+    /// Number of categorical variables in the latent `z`; latent logits are shaped
+    /// `[batch, groups, classes]`.
     pub groups: usize,
+    /// Classes per latent categorical.
     pub classes: usize,
+    /// Encoder output width, concatenated with `h` as the posterior input.
     pub feature: usize,
     /// Free-bits floor applied to the KL SUMMED over groups (a single budget for
     /// the whole latent — not per group).
     pub free_bits: f64,
+    /// Weight of the dynamics KL term (posterior detached, training the prior); the
+    /// representation term gets `1 - kl_balance`. Expected in `[0, 1]`.
     pub kl_balance: f64,
+    /// Weight of the KL term in a combined loss. The dynamics model loss passes return the
+    /// unweighted KL, so the caller applies it.
     pub kl_scale: f64,
     /// Observation / action dimensionality. These are ENV-derived runtime shapes
     /// (set from the env spec by the trainer, not hand-tuned); the defaults match
     /// `CartPole` (4 / 2), so `DynamicsConfig::default()` followed by field assignment stays
     /// convenient.
     pub obs_dim: usize,
+    /// Action width; `0` builds an action-free model whose action tensors have no columns.
     pub n_actions: usize,
     /// `Some((C, H, W))` uses a Conv2d encoder over a flat stacked-image observation
     /// (`obs_dim == C*H*W`); `None` (the default) uses the MLP vector encoder. The
@@ -142,10 +159,16 @@ impl DynamicsConfig {
 /// categorical stochastic latent).
 #[derive(Module, Debug)]
 pub struct Dynamics {
+    /// Encodes a flat `[batch, obs_dim]` observation to `[batch, feature]`: a vector MLP, or a
+    /// convolutional or mixed encoder when `pixel` or `mixed` is configured.
     pub encoder: LatentEncoder,
+    /// Advances `h_{t+1} = GRU([z_t, a_t]; h_t)`.
     pub gru: GruCell,
+    /// Predicts `[batch, groups * classes]` latent logits from `h` alone.
     pub prior: Mlp,
+    /// Predicts `[batch, groups * classes]` latent logits from `[h, feature]`.
     pub posterior: Mlp,
+    /// Reconstructs the flat `[batch, obs_dim]` observation from `[h, z]`.
     pub decoder: Mlp,
     /// Predicts reward from the current latent state and the action leaving it: `[h, z, a]`.
     pub reward: Mlp,
@@ -291,8 +314,8 @@ impl Dynamics {
     pub(crate) fn new_keyed(
         config: &DynamicsConfig,
         device: &Device,
-        key: super::noise::NoiseKey,
-        stream: super::noise::StreamId,
+        key: NoiseKey,
+        stream: StreamId,
     ) -> Result<Self, ConfigError> {
         let latent = Self::check(config)?;
         validate_keyed_parameter_paths(KeyedEncoder::of(config));
@@ -471,7 +494,7 @@ fn keyed_parameter_paths(encoder: KeyedEncoder<'_>) -> Vec<String> {
 
 fn validate_keyed_parameter_paths(encoder: KeyedEncoder<'_>) {
     let paths = keyed_parameter_paths(encoder);
-    let unique: std::collections::HashSet<_> = paths
+    let unique: HashSet<_> = paths
         .iter()
         .map(|path| super::noise::parameter_path_id(path))
         .collect();
@@ -484,6 +507,9 @@ fn validate_keyed_parameter_paths(encoder: KeyedEncoder<'_>) {
 
 #[cfg(test)]
 mod keyed_path_tests {
+    use std::collections::{BTreeMap, HashSet};
+
+    use super::super::noise::{NoiseKey, StreamId};
     use super::*;
 
     #[test]
@@ -499,7 +525,7 @@ mod keyed_path_tests {
             },
         ]));
         for paths in [&vector, &pixel, &mixed] {
-            let unique: std::collections::HashSet<_> = paths
+            let unique: HashSet<_> = paths
                 .iter()
                 .map(|path| super::super::noise::parameter_path_id(path))
                 .collect();
@@ -511,10 +537,10 @@ mod keyed_path_tests {
         assert!(mixed.contains(&"encoder.mixed.1.pixels.head.weight".to_owned()));
         assert!(mixed.contains(&"encoder.mixed.fuse.bias".to_owned()));
 
-        let key = super::super::noise::NoiseKey::new(101);
-        let stream = super::super::noise::StreamId::new(0x494e_4954);
+        let key = NoiseKey::new(101);
+        let stream = StreamId::new(0x494e_4954);
         for paths in [&vector, &pixel, &mixed] {
-            let forward: std::collections::BTreeMap<_, _> = paths
+            let forward: BTreeMap<_, _> = paths
                 .iter()
                 .map(|path| {
                     let values = (0..8)
@@ -533,7 +559,7 @@ mod keyed_path_tests {
                     (path.clone(), values)
                 })
                 .collect();
-            let reverse: std::collections::BTreeMap<_, _> = paths
+            let reverse: BTreeMap<_, _> = paths
                 .iter()
                 .rev()
                 .map(|path| {
@@ -607,7 +633,7 @@ enum StepPolicy<'a> {
     /// `noise` at each step, addressed by the step index.
     Padding {
         reset_before_current: &'a Tensor<2>,
-        noise: super::noise::Noise,
+        noise: Noise,
         draw_count: usize,
     },
 }
@@ -698,7 +724,7 @@ fn step_latent(
                 *draw_count,
                 step,
                 0,
-                super::noise::NoisePurpose::Observe,
+                NoisePurpose::Observe,
                 device,
             );
             flatten_latent(
@@ -849,7 +875,7 @@ pub(crate) fn reconstruction_kl(
     config: &DynamicsConfig,
     inputs: StepInputs<'_>,
     reset_before_current: &Tensor<2>,
-    noise: super::noise::Noise,
+    noise: Noise,
     valid_rows: usize,
     device: &Device,
 ) -> Result<(Tensor<1>, Tensor<1>), ModelError> {
@@ -979,6 +1005,7 @@ pub(crate) fn check_sequence_shapes(
 
 #[cfg(all(test, feature = "flex"))]
 mod reconstruction_tests {
+    use super::super::noise::{Noise, NoiseKey, StreamId};
     use super::*;
 
     /// Both policies run one step body; each keeps its mask contract. A masked middle row's
@@ -995,13 +1022,8 @@ mod reconstruction_tests {
             feature: 5,
             ..Default::default()
         };
-        let model = Dynamics::new_keyed(
-            &config,
-            &device,
-            super::super::noise::NoiseKey::new(41),
-            super::super::noise::StreamId::new(0),
-        )
-        .unwrap();
+        let model =
+            Dynamics::new_keyed(&config, &device, NoiseKey::new(41), StreamId::new(0)).unwrap();
         let tensor3 = |values: Vec<f32>, shape: [usize; 3]| {
             Tensor::<3>::from_data(TensorData::new(values, shape), &device)
         };
@@ -1041,9 +1063,9 @@ mod reconstruction_tests {
                 mask: &mask,
                 features: Some(&features),
             };
-            let noise = super::super::noise::Noise::Keyed {
-                key: super::super::noise::NoiseKey::new(42),
-                stream: super::super::noise::StreamId::new(1),
+            let noise = Noise::Keyed {
+                key: NoiseKey::new(42),
+                stream: StreamId::new(1),
             };
             bits(reconstruction_kl(&model, &config, inputs, &no_reset, noise, 2, &device).unwrap())
         };
@@ -1062,13 +1084,8 @@ mod reconstruction_tests {
             feature: 4,
             ..Default::default()
         };
-        let model = Dynamics::new_keyed(
-            &config,
-            &device,
-            super::super::noise::NoiseKey::new(0x0d),
-            super::super::noise::StreamId::new(0),
-        )
-        .unwrap();
+        let model =
+            Dynamics::new_keyed(&config, &device, NoiseKey::new(0x0d), StreamId::new(0)).unwrap();
         let observations = Tensor::<3>::zeros([1, 2, config.obs_dim], &device);
         let actions = Tensor::<3>::zeros([1, 2, config.n_actions], &device);
         let mask = Tensor::<2>::zeros([1, 2], &device);
@@ -1083,7 +1100,7 @@ mod reconstruction_tests {
                 features: Some(&features),
             },
             &mask,
-            super::super::noise::Noise::Compat,
+            Noise::Compat,
             0,
             &device,
         );

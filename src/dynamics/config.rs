@@ -1,8 +1,12 @@
+//! Layered dynamics model configuration: sparse [`ConfigInput`] layers resolved over the versioned
+//! built-in defaults into a validated [`ResolvedConfig`].
+
+use super::identity::SemanticFields;
 use crate::config::{Field, LayeredResolution, ObservationPart, ResolutionReport};
 use crate::data::{ActionSchema, TransitionBatchInput, ValidatedBatch};
 use crate::dynamics::core::DynamicsConfig;
 use crate::dynamics::losses::Objective;
-use crate::error::ConfigError;
+use crate::error::{ConfigError, DataError};
 use crate::internal::nn::{MixedComponentDescriptor, MixedEncoder};
 
 // Bound total resolution allocations to the inference snapshot resource limit (1 GiB).
@@ -24,19 +28,39 @@ pub const DYNAMICS_DEFAULTS_VERSION: &str = "dynamics-defaults-v1";
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub struct ConfigInput {
+    /// Width of the recurrent state `h` and of the prior, posterior, decoder and head MLPs'
+    /// hidden layers; default 128, must be positive.
     pub hidden: Field<usize>,
+    /// Number of categorical variables in the stochastic latent `z`; default 8, must be positive.
     pub groups: Field<usize>,
+    /// Classes per latent categorical; default 8, must be positive. The latent width is
+    /// `groups * classes`.
     pub classes: Field<usize>,
+    /// Encoder output width, which the posterior reads beside `h`; default 128, must be positive.
     pub feature: Field<usize>,
+    /// Flat observation width, which the decoder reconstructs; default 4, must be positive.
     pub obs_dim: Field<usize>,
+    /// Action width; default 2. Zero builds an action-free model.
     pub n_actions: Field<usize>,
+    /// Optional `(channels, height, width)` image shape selecting a convolutional encoder over
+    /// the flat observation; its product must equal `obs_dim`. Default `None`, which with no
+    /// `mixed` parts selects the vector MLP encoder.
     pub pixel: Field<Option<(usize, usize, usize)>>,
     /// Optional packed mixed-observation parts, exclusive with `pixel`; their widths sum to
     /// `obs_dim`. See [`ObservationPart`].
     pub mixed: Field<Option<Vec<ObservationPart>>>,
+    /// Fraction of a uniform distribution mixed into each latent categorical,
+    /// `(1 - unimix) * softmax + unimix / classes`; default 0, must be finite and in `[0, 1)`.
     pub unimix: Field<f32>,
+    /// Reward head size: 0 or 1 selects a scalar head, 2 to 2^24 a symlog two-hot categorical
+    /// head with this many bins; default 0.
     pub reward_bins: Field<usize>,
+    /// Half-width of the two-hot grid `[-range, range]` in symlog space; default 6. The scalar
+    /// head ignores it, so it must keep the default there.
     pub reward_symlog_range: Field<f32>,
+    /// Meaning of the action columns; its width must equal `n_actions`. When no layer sets it,
+    /// resolution derives a continuous schema with `f32::MIN`/`f32::MAX` bounds, `unitless`
+    /// units and `identity` preprocessing; clearing it is an error.
     pub action_schema: Field<ActionSchema>,
 }
 
@@ -436,17 +460,14 @@ impl ResolvedConfig {
     ///
     /// Returns a [`crate::error::DataError`] if the input batch is malformed or its observation
     /// or action width differs from this configuration.
-    pub fn validate_batch(
-        &self,
-        input: TransitionBatchInput,
-    ) -> Result<ValidatedBatch, crate::error::DataError> {
+    pub fn validate_batch(&self, input: TransitionBatchInput) -> Result<ValidatedBatch, DataError> {
         let batch = ValidatedBatch::try_from(input)?;
         for (field, expected, actual) in [
             ("observations", self.obs_dim(), batch.obs_dim()),
             ("actions", self.action_dim(), batch.action_dim()),
         ] {
             if expected != actual {
-                return Err(crate::error::DataError::Shape {
+                return Err(DataError::Shape {
                     field,
                     expected: vec![expected],
                     actual: vec![actual],
@@ -466,24 +487,33 @@ impl ResolvedConfig {
     pub(crate) fn model_config(&self) -> DynamicsConfig {
         self.legacy(&Objective::default())
     }
+    /// Width of the recurrent state `h`.
     pub fn hidden(&self) -> usize {
         self.raw.hidden
     }
+    /// Flat observation width; batches and model inputs must match it.
     pub fn obs_dim(&self) -> usize {
         self.raw.obs_dim
     }
+    /// The resolved `n_actions`, which batches and model inputs must match; zero for an
+    /// action-free model.
     pub fn action_dim(&self) -> usize {
         self.raw.n_actions
     }
+    /// Encoder output width, the resolved `feature`.
     pub fn feature_dim(&self) -> usize {
         self.raw.feature
     }
+    /// Width of the flattened stochastic latent `z`, `groups * classes`.
     pub fn latent_dim(&self) -> usize {
         self.latent_dim
     }
+    /// Per-field provenance (the final operation and the layer or default it came from) and the
+    /// defaults version, here [`DYNAMICS_DEFAULTS_VERSION`].
     pub fn resolution_report(&self) -> &ResolutionReport {
         &self.report
     }
+    /// The schema a layer set, or the one derived from `n_actions` when none did.
     pub fn action_schema(&self) -> &ActionSchema {
         &self.action_schema
     }
@@ -494,9 +524,9 @@ impl ResolvedConfig {
 
     /// The model-semantic fields (topology, schemas, sampling semantics and output meaning) that
     /// the carry and manifest identities encode.
-    pub(crate) fn semantic_fields(&self) -> super::identity::SemanticFields<'_> {
+    pub(crate) fn semantic_fields(&self) -> SemanticFields<'_> {
         let c = &self.raw;
-        super::identity::SemanticFields {
+        SemanticFields {
             hidden: c.hidden,
             groups: c.groups,
             classes: c.classes,

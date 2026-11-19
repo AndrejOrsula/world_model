@@ -2,9 +2,13 @@
 
 mod common;
 
+use std::task::{Context, Poll, Waker};
+
 use burn::module::{Module, ModuleVisitor, Param};
+#[cfg(feature = "training")]
+use burn::tensor::Gradients;
 use burn::tensor::{Device, Tensor, TensorData};
-use common::{FlexRngGuard, bits};
+use common::FlexRngGuard;
 use rand::rngs::StdRng;
 use rand::{Rng, RngExt, SeedableRng};
 use world_model::error::{ConfigError, ModelError};
@@ -100,7 +104,7 @@ fn mlp_soft_update_refuses_what_it_cannot_blend() {
 #[test]
 fn mlp_soft_update_is_detached_and_stays_on_one_device() {
     struct GradientCount<'a> {
-        gradients: &'a burn::tensor::Gradients,
+        gradients: &'a Gradients,
         count: usize,
     }
 
@@ -593,9 +597,9 @@ fn run_sequence_draws_once_per_row_and_group_and_overshoot_draws_nothing() {
             let mut future = std::pin::pin!(unstable::run_sequence_async(
                 &model, &config, inputs, warmup, uniform, &device,
             ));
-            let std::task::Poll::Ready(losses) = future
+            let Poll::Ready(losses) = future
                 .as_mut()
-                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                .poll(&mut Context::from_waker(Waker::noop()))
             else {
                 panic!("Flex completes the asynchronous sequence reads on the first poll");
             };
@@ -760,8 +764,8 @@ fn mixed_encoder_parts_are_the_declared_branches_in_order() {
         })
         .collect();
     assert_eq!(
-        bits(mixed.forward(observation)),
-        bits(mixed.fuse.forward(Tensor::cat(branches, 1)))
+        common::bits(mixed.forward(observation)),
+        common::bits(mixed.fuse.forward(Tensor::cat(branches, 1)))
     );
 }
 
@@ -782,9 +786,9 @@ fn async_straight_through_sampler_matches_the_synchronous_one() {
                 &device,
                 0.1,
             ));
-            let std::task::Poll::Ready(result) = future
+            let Poll::Ready(result) = future
                 .as_mut()
-                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                .poll(&mut Context::from_waker(Waker::noop()))
             else {
                 panic!("the asynchronous sampler awaits nothing");
             };
@@ -798,7 +802,7 @@ fn async_straight_through_sampler_matches_the_synchronous_one() {
     let synchronous =
         unstable::straight_through_unimix(logits.clone(), || rng.random::<f32>(), &device, 0.1)
             .unwrap();
-    assert_eq!(bits(sampled.unwrap()), bits(synchronous));
+    assert_eq!(common::bits(sampled.unwrap()), common::bits(synchronous));
 
     let classless = Tensor::<3>::zeros([1, 2, 0], &device);
     let mut future = std::pin::pin!(unstable::straight_through_unimix_async(
@@ -807,9 +811,9 @@ fn async_straight_through_sampler_matches_the_synchronous_one() {
         &device,
         0.0,
     ));
-    let std::task::Poll::Ready(result) = future
+    let Poll::Ready(result) = future
         .as_mut()
-        .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+        .poll(&mut Context::from_waker(Waker::noop()))
     else {
         panic!("the asynchronous sampler awaits nothing");
     };

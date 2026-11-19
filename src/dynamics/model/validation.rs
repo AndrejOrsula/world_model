@@ -1,3 +1,5 @@
+use burn::tensor::DType;
+
 use super::{Binding, Carry, Device, Dynamics, Model, ModelError, ModelShape, Posterior, Tensor};
 
 impl Model {
@@ -30,7 +32,7 @@ impl Model {
         &self,
         input: &Tensor<D>,
     ) -> Result<(), ModelError> {
-        if input.dtype() != burn::tensor::DType::F32 {
+        if input.dtype() != DType::F32 {
             return Err(ModelError::InvalidInput(
                 "model inputs must use f32 tensors",
             ));
