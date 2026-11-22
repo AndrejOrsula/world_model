@@ -620,6 +620,7 @@ fn trainer_restore_tracks_parameters_for_each_enabled_loss_term() {
             Init::Keyed(NoiseKey::new(101)),
         )
         .unwrap();
+        let (initial, _) = uninterrupted.save_trainer(None).unwrap();
         drop(uninterrupted.step(&data, noise(0)).unwrap());
         drop(split.step(&data, noise(0)).unwrap());
         let (inference, trainer) = split.save_trainer(None).unwrap();
@@ -636,6 +637,12 @@ fn trainer_restore_tracks_parameters_for_each_enabled_loss_term() {
         drop(resumed.step(&data, noise(1)).unwrap());
         let (full, _) = uninterrupted.save_trainer(None).unwrap();
         let (restored, _) = resumed.save_trainer(None).unwrap();
+        // Parity is meaningful only if this loss term moved the weights at all.
+        assert_ne!(
+            initial.weights(),
+            full.weights(),
+            "recipe (reconstruction {reconstruction_weight}, kl {kl_scale}) updated no weight"
+        );
         assert_eq!(full.weights(), restored.weights());
     }
 }

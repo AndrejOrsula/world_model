@@ -137,6 +137,11 @@ pub struct TrainerCheckpoint {
 /// capped on its own (rank 8, 256 Mi elements, at most 100,000 tensors), and every tensor's data
 /// must lie inside the payload as F32, so the default 1 GiB admits at most 256 Mi elements in
 /// total. Raising `max_weights_bytes` raises the total, and the memory a load needs, in proportion.
+///
+/// Restoring a trainer checkpoint rebinds its optimizer record to the new model's parameters by
+/// writing a rewritten copy beside the original, so peak memory includes two copies of the
+/// optimizer payload, up to twice `max_optimizer_bytes`. Lower that limit on memory-constrained
+/// hosts.
 pub struct SnapshotLimits {
     /// Maximum inference weights payload size, in bytes.
     pub max_weights_bytes: usize,

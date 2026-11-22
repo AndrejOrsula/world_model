@@ -238,7 +238,8 @@ fn balanced_kl(
 /// (target 0, "fall") class is upweighted by `pos_weight` so it isn't drowned by
 /// the many surviving steps.
 ///
-/// The caller must provide matching `[batch, width]` tensors, finite binary targets (`0.0` or
+/// The caller must provide matching `[batch, width]` tensors with `width > 0` (an empty width
+/// averages over nothing and yields NaN), finite binary targets (`0.0` or
 /// `1.0`), and a finite nonnegative `pos_weight`; this function does not validate these inputs.
 /// Burn may broadcast compatible tensor axes during elementwise operations, while incompatible
 /// shapes or an expanded result that cannot be reshaped to `[batch]` may panic. The loss is

@@ -263,6 +263,11 @@ impl ConvEncoder {
 
     /// `obs:[batch, channels*height*width] -> [batch, latent]` — reshapes the flat
     /// stacked-image observation to `[batch, C, H, W]` then runs the conv stack.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the observation width is not `channels * height * width` (Burn's reshape
+    /// rejects the element count).
     pub fn forward_flat(&self, obs: Tensor<2>) -> Tensor<2> {
         let b = obs.dims()[0];
         self.forward(obs.reshape([b, self.channels, self.height, self.width]))

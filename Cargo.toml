@@ -7,7 +7,7 @@ license = "Apache-2.0 OR MIT"
 description = "Reusable action-conditioned dynamics models in Rust"
 readme = "README.md"
 repository = "https://github.com/AndrejOrsula/world_model"
-keywords = ["world-model", "dynamics", "reinforcement-learning", "burn"]
+keywords = ["world-model", "model-based-rl", "machine-learning", "burn"]
 categories = ["science", "algorithms"]
 include = [
     "/Cargo.toml",
@@ -30,7 +30,8 @@ flex = ["burn/flex"]
 training = ["burn/autodiff", "burn/optim"]
 ## Adds serialization for configuration inputs and action schemas.
 serde = ["dep:serde"]
-## Adds versioned inference snapshots and resumable trainer checkpoint codecs; implies `serde`.
+## Adds versioned inference snapshots and, together with `training`, resumable trainer checkpoints;
+## implies `serde`.
 checkpoint = [
     "serde",
     "dep:serde_json",
