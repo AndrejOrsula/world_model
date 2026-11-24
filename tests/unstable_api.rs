@@ -709,6 +709,44 @@ fn model_horizon_error_scores_each_horizon_against_its_own_step() {
 }
 
 #[test]
+fn raw_dynamics_preserves_error_order_and_mixed_encoder_validation() {
+    let device = Device::flex();
+    let mut config = DynamicsConfig::default();
+    config.groups = usize::MAX;
+    config.classes = 1;
+    config.n_actions = 1;
+    config.obs_dim = 1;
+    config.pixel = Some((1, 1, 1));
+    config.mixed = Some(vec![world_model::config::ObservationPart::State { dim: 1 }]);
+    config.reward_bins = 2;
+    config.reward_symlog_range = 0.0;
+    assert_eq!(
+        Dynamics::new(&config, &device).err(),
+        Some(ConfigError::DimensionOverflow {
+            field: "GRU input width"
+        })
+    );
+
+    config.groups = 1;
+    assert_eq!(
+        Dynamics::new(&config, &device).err(),
+        Some(ConfigError::Invalid {
+            field: "mixed",
+            reason: "cannot be combined with pixel"
+        })
+    );
+
+    config.pixel = None;
+    assert_eq!(
+        Dynamics::new(&config, &device).err(),
+        Some(ConfigError::Invalid {
+            field: "reward_symlog_range",
+            reason: "reward two-hot grid must be representable"
+        })
+    );
+}
+
+#[test]
 fn mixed_encoder_parts_are_the_declared_branches_in_order() {
     // The compatibility constructor draws from Flex's global RNG.
     let _rng = FlexRngGuard::lock();

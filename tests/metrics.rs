@@ -41,6 +41,22 @@ fn merge_matches_single_stream_and_empty_merge_is_identity() {
 }
 
 #[test]
+fn update_count_overflow_leaves_accumulator_unchanged() {
+    let mut one = SquaredError::new();
+    one.update(0.0, 0.0).unwrap();
+    let mut errors = one;
+    for _ in 0..63 {
+        errors.merge(errors).unwrap();
+        errors.merge(one).unwrap();
+    }
+    assert_eq!(errors.count(), u64::MAX);
+
+    let before = errors;
+    assert_eq!(errors.update(0.0, 0.0), Err(SquaredErrorError::Overflow));
+    assert_eq!(errors, before);
+}
+
+#[test]
 fn refuses_empty_and_mismatched_slices() {
     let empty = SquaredError::new();
     assert_eq!(empty.mse(), Err(SquaredErrorError::Empty));

@@ -20,15 +20,6 @@ fn finite_rows(value: &Value, length: Option<usize>, row_length: usize) -> bool 
     })
 }
 
-fn finite_values(value: &Value, length: usize) -> bool {
-    value.as_array().is_some_and(|values| {
-        values.len() == length
-            && values
-                .iter()
-                .all(|entry| entry.as_f64().is_some_and(f64::is_finite))
-    })
-}
-
 fn response_metric_is_valid(value: &Value) -> bool {
     value
         .as_f64()
@@ -81,7 +72,7 @@ fn shared_protocol_fixture_matches_rust_contract() {
         assert!(finite_rows(&branch["actions"], Some(horizon), 2));
         assert!(finite_rows(&branch["predicted"], Some(horizon + 1), 4));
         assert!(finite_rows(&branch["truth"], Some(horizon + 1), 4));
-        assert!(finite_values(&branch["error"], horizon));
+        assert!(finite_vector(&branch["error"], horizon));
         assert!(response_metric_is_valid(&branch["rmse"]));
         assert!(response_metric_is_valid(&branch["persistenceRmse"]));
     }

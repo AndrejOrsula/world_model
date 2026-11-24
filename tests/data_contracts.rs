@@ -490,59 +490,82 @@ fn device_packed_targets_match_host_round_trip_for_all_target_kinds() {
     ))
     .unwrap();
 
-    let device_input = DeviceTransitionDataInput::new(
-        Tensor::from_data(TensorData::new(vec![0.0; 6], [1, 3, 2]), &device),
-        Tensor::from_data(TensorData::new(vec![0.0; 3], [1, 3, 1]), &device),
-        Tensor::from_data(TensorData::new(vec![1.0, 1.0, 0.0], [1, 3]), &device),
-        Some(schema()),
-        Some(DevicePackedTargetBlock::new(
-            vec![0],
-            2,
-            Tensor::from_data(TensorData::new(vec![10.0, 11.0], [1, 2]), &device),
-        )),
-        Some(DevicePackedTargetBlock::new(
-            vec![1],
-            1,
-            Tensor::from_data(TensorData::new(vec![2.5], [1, 1]), &device),
-        )),
-        Some(DevicePackedTargetBlock::new(
-            vec![0],
-            1,
-            Tensor::from_data(TensorData::new(vec![1.0], [1, 1]), &device),
-        )),
-        Some(ContinuationConvention::BootstrapAtTruncation),
-        TransitionMetadata::default(),
-    );
-    let device_batch =
-        common::block_on(ValidatedTransitionBatch::try_from_device(device_input)).unwrap();
+    let device_input = || {
+        DeviceTransitionDataInput::new(
+            Tensor::from_data(TensorData::new(vec![0.0; 6], [1, 3, 2]), &device),
+            Tensor::from_data(TensorData::new(vec![0.0; 3], [1, 3, 1]), &device),
+            Tensor::from_data(TensorData::new(vec![1.0, 1.0, 0.0], [1, 3]), &device),
+            Some(schema()),
+            Some(DevicePackedTargetBlock::new(
+                vec![0],
+                2,
+                Tensor::from_data(TensorData::new(vec![10.0, 11.0], [1, 2]), &device),
+            )),
+            Some(DevicePackedTargetBlock::new(
+                vec![1],
+                1,
+                Tensor::from_data(TensorData::new(vec![2.5], [1, 1]), &device),
+            )),
+            Some(DevicePackedTargetBlock::new(
+                vec![0],
+                1,
+                Tensor::from_data(TensorData::new(vec![1.0], [1, 1]), &device),
+            )),
+            Some(ContinuationConvention::BootstrapAtTruncation),
+            TransitionMetadata::default(),
+        )
+    };
+    // 12 dense floats + 4 target floats + 2 schema bounds + 3 indices = 21 elements.
+    // Float and index storage plus 11 schema string bytes determines the exact byte limit.
+    let payload_bytes = 18 * size_of::<f32>() + 3 * size_of::<usize>() + 11;
+    let device_batch = common::block_on(ValidatedTransitionBatch::try_from_device_with_limits(
+        device_input(),
+        DataLimits::new(21, payload_bytes),
+    ))
+    .unwrap();
 
+    for (name, device_target, host_target) in [
+        ("successors", device_batch.successors(), host.successors()),
+        ("rewards", device_batch.rewards(), host.rewards()),
+        (
+            "continuations",
+            device_batch.continuations(),
+            host.continuations(),
+        ),
+    ] {
+        let device_target = device_target.expect("device target is present");
+        let host_target = host_target.expect("host target is present");
+        assert_eq!(
+            device_target.indices(),
+            host_target.indices(),
+            "{name} indices"
+        );
+        assert_eq!(device_target.width(), host_target.width(), "{name} width");
+        assert_eq!(
+            device_target.values(),
+            host_target.values(),
+            "{name} values"
+        );
+    }
     assert_eq!(
-        device_batch.successors().unwrap().indices(),
-        host.successors().unwrap().indices()
+        common::block_on(ValidatedTransitionBatch::try_from_device_with_limits(
+            device_input(),
+            DataLimits::new(20, payload_bytes),
+        ))
+        .err(),
+        Some(DataError::Limit {
+            what: "transition payload elements"
+        })
     );
     assert_eq!(
-        device_batch.successors().unwrap().width(),
-        host.successors().unwrap().width()
-    );
-    assert_eq!(
-        device_batch.successors().unwrap().values(),
-        host.successors().unwrap().values()
-    );
-    assert_eq!(
-        device_batch.rewards().unwrap().indices(),
-        host.rewards().unwrap().indices()
-    );
-    assert_eq!(
-        device_batch.rewards().unwrap().values(),
-        host.rewards().unwrap().values()
-    );
-    assert_eq!(
-        device_batch.continuations().unwrap().indices(),
-        host.continuations().unwrap().indices()
-    );
-    assert_eq!(
-        device_batch.continuations().unwrap().values(),
-        host.continuations().unwrap().values()
+        common::block_on(ValidatedTransitionBatch::try_from_device_with_limits(
+            device_input(),
+            DataLimits::new(21, payload_bytes - 1),
+        ))
+        .err(),
+        Some(DataError::Limit {
+            what: "transition payload bytes"
+        })
     );
 }
 

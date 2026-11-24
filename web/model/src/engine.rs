@@ -323,24 +323,7 @@ impl Lab {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn train_step_sync(&mut self) -> Result<TrainReport, Box<dyn std::error::Error>> {
-        let next_update = self.next_update()?;
-        let batch = training_data::generate_batch(
-            self.seed ^ next_update.wrapping_mul(0x9e37_79b9_7f4a_7c15),
-        )?;
-        let outcome = self.fitter.step_checked(
-            &batch,
-            Noise::Keyed {
-                key: NoiseKey::new(self.seed),
-                stream: StreamId::new(next_update),
-            },
-        )?;
-        let loss = crate::block_on(outcome.loss_report())?;
-        Ok(TrainReport {
-            trained: true,
-            updates: self.fitter.fit_steps(),
-            reconstruction_loss: loss.reconstruction,
-            kl_loss: loss.kl,
-        })
+        crate::block_on(self.train_step_async())
     }
 
     pub async fn train_step_async(&mut self) -> Result<TrainReport, Box<dyn std::error::Error>> {
@@ -721,15 +704,38 @@ mod tests {
     }
 
     #[test]
-    fn async_training_step_matches_the_sync_step() {
-        let mut sync_lab = Lab::try_new(57).expect("seeded dynamics model");
-        let mut async_lab = Lab::try_new(57).expect("seeded dynamics model");
-        let sync = sync_lab.train_step_sync().expect("sync step");
-        let async_report = crate::block_on(async_lab.train_step_async()).expect("async step");
-        assert!(async_report.trained);
-        assert_eq!(async_report.updates, 1);
-        assert_eq!(async_report, sync);
-        assert!(async_lab.describe_value().trained);
+    fn training_step_matches_seeded_fitter() {
+        let seed = 57;
+        let mut lab = Lab::try_new(seed).expect("seeded dynamics model");
+        let mut reference = Lab::try_new(seed).expect("seeded reference dynamics model");
+
+        for update in 1_u64..=2 {
+            let report = lab.train_step_sync().expect("lab update");
+            let batch =
+                training_data::generate_batch(seed ^ update.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                    .expect("seeded batch");
+            let outcome = reference
+                .fitter
+                .step_checked(
+                    &batch,
+                    Noise::Keyed {
+                        key: NoiseKey::new(seed),
+                        stream: StreamId::new(update),
+                    },
+                )
+                .expect("fitter update");
+            let loss = crate::block_on(outcome.loss_report()).expect("loss report");
+            assert_eq!(report.updates, update);
+            assert!(report.trained);
+            assert_eq!(report.reconstruction_loss, loss.reconstruction);
+            assert_eq!(report.kl_loss, loss.kl);
+        }
+
+        assert!(lab.describe_value().trained);
+        assert_eq!(
+            crate::block_on(lab.forecast(request())).expect("lab forecast"),
+            crate::block_on(reference.forecast(request())).expect("fitter forecast")
+        );
     }
 
     #[test]

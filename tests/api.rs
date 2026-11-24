@@ -982,7 +982,7 @@ fn transition_feature_losses_ignore_nonfinite_padding_and_preserve_valid_gradien
 }
 
 #[test]
-fn forecast_limits_reject_horizon_before_rollout() {
+fn mean_field_forecast_respects_horizon_and_output_limits() {
     let device = Device::flex();
     let config = ConfigInput::resolve_layers(&[]).unwrap();
     let model = config
@@ -1004,9 +1004,25 @@ fn forecast_limits_reject_horizon_before_rollout() {
     let actions = Tensor::zeros([1, 2, config.action_dim()], &device);
     let limits = ForecastLimits::new(1, 1, 1024).unwrap();
     assert!(matches!(
-        model.forecast_mean_field_with_limits(&posterior, actions, limits),
+        model.forecast_mean_field_with_limits(&posterior, actions.clone(), limits),
         Err(ModelError::Limit {
             what: "forecast steps"
+        })
+    ));
+
+    let output_bytes = 2 * (config.obs_dim() + config.latent_dim()) * size_of::<f32>();
+    let forecast = |byte_limit| {
+        let limits = ForecastLimits::new(2, 3, byte_limit).unwrap();
+        model.forecast_mean_field_with_limits(&posterior, actions.clone(), limits)
+    };
+    assert_eq!(
+        forecast(output_bytes).unwrap().future_latents.dims(),
+        [1, 2, config.latent_dim()]
+    );
+    assert!(matches!(
+        forecast(output_bytes - 1),
+        Err(ModelError::Limit {
+            what: "forecast output bytes"
         })
     ));
 }

@@ -1,6 +1,7 @@
 //! Layered configuration fields, their resolution provenance, and options shared by model
 //! families.
 
+use crate::data::ActionSchema;
 use crate::error::ConfigError;
 use crate::internal::random::NoiseKey;
 
@@ -308,5 +309,117 @@ impl<'a, L> LayeredResolution<'a, L> {
         }
         self.entries.push(entry);
         Ok(value)
+    }
+}
+
+/// Validate an action schema shared by the model-family configuration resolvers.
+pub(crate) fn validate_action_schema(
+    action_schema: &ActionSchema,
+    action_dim: usize,
+    width_reason: &'static str,
+) -> Result<(), ConfigError> {
+    let width = action_schema.width();
+    if width != action_dim {
+        return Err(ConfigError::Invalid {
+            field: "action_schema",
+            reason: width_reason,
+        });
+    }
+
+    let ActionSchema::Continuous {
+        lower_bounds,
+        upper_bounds,
+        units,
+        preprocessing,
+    } = action_schema
+    else {
+        return Ok(());
+    };
+
+    // `width()` is the lower-bound length for continuous schemas. Check shape before scanning
+    // bounds or trimming labels, as both family resolvers did before sharing this helper.
+    let metadata_is_valid = upper_bounds.len() == action_dim
+        && units.len() == action_dim
+        && lower_bounds
+            .iter()
+            .zip(upper_bounds)
+            .all(|(lower, upper)| lower.is_finite() && upper.is_finite() && lower <= upper)
+        && units.iter().all(|unit| !unit.trim().is_empty())
+        && !preprocessing.trim().is_empty();
+
+    if !metadata_is_valid {
+        return Err(ConfigError::Invalid {
+            field: "action_schema",
+            reason: "continuous schema bounds, units, and preprocessing must be valid",
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod action_schema_tests {
+    use super::Field;
+    use crate::data::ActionSchema;
+    use crate::error::ConfigError;
+
+    fn resolve(schema: ActionSchema, n_actions: usize) -> Result<(), ConfigError> {
+        let mut input = crate::dynamics::ConfigInput::new(4, n_actions);
+        input.action_schema = Field::Set(schema);
+        crate::dynamics::ConfigInput::resolve_layers(&[input]).map(|_| ())
+    }
+
+    fn continuous(
+        lower_bounds: Vec<f32>,
+        upper_bounds: Vec<f32>,
+        units: &[&str],
+        preprocessing: &str,
+    ) -> ActionSchema {
+        ActionSchema::Continuous {
+            lower_bounds,
+            upper_bounds,
+            units: units.iter().map(|unit| (*unit).to_owned()).collect(),
+            preprocessing: preprocessing.to_owned(),
+        }
+    }
+
+    #[test]
+    fn model_resolver_preserves_action_schema_validation() {
+        let invalid = [
+            continuous(vec![2.0], vec![1.0], &["m"], "identity"),
+            continuous(vec![f32::NAN], vec![1.0], &["m"], "identity"),
+            continuous(vec![f32::NEG_INFINITY], vec![1.0], &["m"], "identity"),
+            continuous(vec![0.0], vec![f32::INFINITY], &["m"], "identity"),
+            continuous(vec![0.0], vec![], &["m"], "identity"),
+            continuous(vec![0.0], vec![1.0], &[], "identity"),
+            continuous(vec![0.0], vec![1.0], &["\u{2003}"], "identity"),
+            continuous(vec![0.0], vec![1.0], &["m"], " "),
+        ];
+        let reason = "continuous schema bounds, units, and preprocessing must be valid";
+        let wrong_width = continuous(vec![f32::NAN, 0.0], vec![], &[], " ");
+
+        assert_eq!(
+            resolve(continuous(vec![-0.0], vec![0.0], &["m"], "identity"), 1),
+            Ok(())
+        );
+        assert_eq!(
+            resolve(ActionSchema::DiscreteOneHot { cardinality: 1 }, 1),
+            Ok(())
+        );
+        for schema in &invalid {
+            assert_eq!(
+                resolve(schema.clone(), 1),
+                Err(ConfigError::Invalid {
+                    field: "action_schema",
+                    reason,
+                })
+            );
+        }
+        assert_eq!(
+            resolve(wrong_width.clone(), 1),
+            Err(ConfigError::Invalid {
+                field: "action_schema",
+                reason: "schema width must equal n_actions",
+            })
+        );
     }
 }

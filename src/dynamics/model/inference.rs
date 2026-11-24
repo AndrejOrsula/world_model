@@ -5,6 +5,7 @@ use super::{
     Carry, ForecastLimits, Model, ModelError, Noise, NonZeroUsize, Posterior, Tensor,
     TransitionOutputs,
 };
+use crate::distributions;
 use crate::dynamics::noise::NoisePurpose;
 
 impl Model {
@@ -120,21 +121,9 @@ impl Model {
         features: Tensor<2>,
         noise: Noise,
     ) -> Result<Posterior, ModelError> {
-        self.check_carry(carry)?;
-        let batch = carry.h.dims()[0];
-        let expected_feature = self.shape.resolved.feature_dim();
-        self.check_input("features", &features, &[batch, expected_feature])?;
+        let probs = self.posterior_probs(carry, features)?;
         let device = self.device();
-        let logits = self
-            .inner
-            .posterior
-            .forward(Tensor::cat(vec![carry.h.clone(), features], 1))
-            .reshape([batch, self.shape.groups, self.shape.classes]);
-        let probs = crate::distributions::soft_latent_unimix(logits, self.shape.unimix).reshape([
-            batch,
-            self.shape.groups,
-            self.shape.classes,
-        ]);
+        let batch = carry.h.dims()[0];
         let draws = crate::dynamics::noise::inference_uniforms(
             noise,
             batch * self.shape.groups,
@@ -143,8 +132,7 @@ impl Model {
             NoisePurpose::Observe,
             &device,
         );
-        let z = crate::distributions::sample_categorical(probs, draws)
-            .reshape([batch, self.shape.groups * self.shape.classes]);
+        let z = distributions::flatten_latent(distributions::sample_categorical(probs, draws));
         Ok(Posterior::new(
             carry.h.clone(),
             z,
@@ -160,6 +148,19 @@ impl Model {
         carry: &Carry,
         features: Tensor<2>,
     ) -> Result<Posterior, ModelError> {
+        let probs = self.posterior_probs(carry, features)?;
+        let device = self.device();
+        let z = distributions::flatten_latent(probs);
+        Ok(Posterior::new(
+            carry.h.clone(),
+            z,
+            self.binding(&device),
+            carry.step,
+        ))
+    }
+
+    /// Checks the carry before the feature shape and computes grouped posterior probabilities.
+    fn posterior_probs(&self, carry: &Carry, features: Tensor<2>) -> Result<Tensor<3>, ModelError> {
         self.check_carry(carry)?;
         let batch = carry.h.dims()[0];
         self.check_input(
@@ -167,19 +168,12 @@ impl Model {
             &features,
             &[batch, self.shape.resolved.feature_dim()],
         )?;
-        let device = self.device();
         let logits = self
             .inner
             .posterior
             .forward(Tensor::cat(vec![carry.h.clone(), features], 1))
             .reshape([batch, self.shape.groups, self.shape.classes]);
-        let z = crate::distributions::soft_latent_unimix(logits, self.shape.unimix);
-        Ok(Posterior::new(
-            carry.h.clone(),
-            z,
-            self.binding(&device),
-            carry.step,
-        ))
+        Ok(distributions::categorical_probs(logits, self.shape.unimix))
     }
     /// Apply actions `[B, action_dim]` to a posterior and advance its recurrent state by one step.
     ///

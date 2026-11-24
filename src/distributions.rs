@@ -4,29 +4,12 @@ use burn::tensor::{Device, Int, Tensor, TensorData, activation};
 
 use crate::error::ModelError;
 
-/// Expected (soft) grouped-categorical latent: per-group class probabilities,
-/// flattened to `[batch, groups*classes]`. Differentiable and low-variance — used
-/// for multi-step free-running prediction (the training overshoot pass and the
-/// eval rollout), where a hard sample would inject noise that compounds over the
-/// horizon.
-pub fn soft_latent(logits: Tensor<3>) -> Tensor<2> {
-    let [b, g, c] = logits.dims();
-    activation::softmax(logits, 2).reshape([b, g * c])
-}
-
 /// Mix a uniform categorical into each group's softmax and flatten the result.
 ///
 /// `logits` has shape `[batch, groups, classes]`. The caller must provide at least one class
 /// per group and a finite `unimix` in `[0.0, 1.0)`; `unimix <= 0.0` uses the plain softmax path.
 pub fn soft_latent_unimix(logits: Tensor<3>, unimix: f32) -> Tensor<2> {
-    if unimix <= 0.0 {
-        return soft_latent(logits);
-    }
-    let [b, g, c] = logits.dims();
-    let mixed = activation::softmax(logits, 2)
-        .mul_scalar(1.0 - unimix)
-        .add_scalar(unimix / c as f32);
-    mixed.reshape([b, g * c])
+    flatten_latent(categorical_probs(logits, unimix))
 }
 
 /// Straight-through grouped-categorical sample with a uniform probability floor: the value is a
@@ -57,11 +40,11 @@ pub fn straight_through_unimix(
     device: &Device,
     unimix: f32,
 ) -> Result<Tensor<3>, ModelError> {
-    let [batch, groups, classes] = sampler_dims(&logits)?;
+    let [batch, groups, _] = sampler_dims(&logits)?;
     let draws = std::iter::repeat_with(uniform)
         .take(batch * groups)
         .collect::<Vec<f32>>();
-    let probs = categorical_probs(logits, unimix, classes);
+    let probs = categorical_probs(logits, unimix);
     Ok(straight_through_from_draws(probs, draws, device))
 }
 
@@ -95,14 +78,21 @@ fn sampler_dims(logits: &Tensor<3>) -> Result<[usize; 3], ModelError> {
 }
 
 /// Per-group class probabilities, mixed with a uniform floor when `unimix > 0`.
-fn categorical_probs(logits: Tensor<3>, unimix: f32, classes: usize) -> Tensor<3> {
+pub(crate) fn categorical_probs(logits: Tensor<3>, unimix: f32) -> Tensor<3> {
     let probs = activation::softmax(logits, 2);
     if unimix <= 0.0 {
         return probs;
     }
+    let classes = probs.dims()[2];
     probs
         .mul_scalar(1.0 - unimix)
         .add_scalar(unimix / classes as f32)
+}
+
+/// Flatten `[batch, groups, classes]` latents to `[batch, groups * classes]`.
+pub(crate) fn flatten_latent(latent: Tensor<3>) -> Tensor<2> {
+    let [batch, groups, classes] = latent.dims();
+    latent.reshape([batch, groups * classes])
 }
 
 /// Sample one hard class per `[batch, group]` row on the device from host draws, and attach the
@@ -299,7 +289,7 @@ mod soft_unimix_tests {
                 TensorData::new(vec![0.0, -(index as f32) / 100.0, -1000.0], [1, 1, 3]),
                 &device,
             );
-            let probs = categorical_probs(logits.clone(), 0.0, 3);
+            let probs = categorical_probs(logits.clone(), 0.0);
             let values = probs.into_data().try_to_vec::<f32>().unwrap();
             if values.iter().sum::<f32>() < draw {
                 found = true;

@@ -43,8 +43,8 @@ impl Error for SquaredErrorError {}
 
 /// Streaming sum of squared errors for finite paired values.
 ///
-/// Updates reject non-finite inputs and arithmetic or count overflow. A failed
-/// single-pair update leaves this accumulator unchanged.
+/// If [`update`](Self::update) or [`merge`](Self::merge) fails, both the count
+/// and the sum keep their previous values.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SquaredError {
     count: u64,
@@ -73,17 +73,10 @@ impl SquaredError {
         }
         let error = predicted - target;
         let squared_error = error * error;
-        let sum = self.sum + squared_error;
-        let count = self
-            .count
-            .checked_add(1)
-            .ok_or(SquaredErrorError::Overflow)?;
-        if !sum.is_finite() {
-            return Err(SquaredErrorError::Overflow);
-        }
-        self.sum = sum;
-        self.count = count;
-        Ok(())
+        self.merge(Self {
+            count: 1,
+            sum: squared_error,
+        })
     }
 
     /// Adds every pair from equally sized slices.
@@ -133,12 +126,9 @@ impl SquaredError {
         if self.count == 0 {
             return Err(SquaredErrorError::Empty);
         }
-        let mse = self.sum / self.count as f64;
-        if mse.is_finite() {
-            Ok(mse)
-        } else {
-            Err(SquaredErrorError::Overflow)
-        }
+        // Every successful update or merge preserves a finite nonnegative
+        // sum. A nonzero u64 count casts to a finite f64 of at least one.
+        Ok(self.sum / self.count as f64)
     }
 
     /// Returns the root mean squared error, or [`SquaredErrorError::Empty`]

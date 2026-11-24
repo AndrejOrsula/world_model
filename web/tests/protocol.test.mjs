@@ -50,6 +50,7 @@ test("validates finite bounded forecast and teaching inputs", () => {
     (value) => { value.start[1] = -0.36; },
     (value) => { value.start[3] = 1.51; },
     (value) => { delete value.start[0]; },
+    (value) => { value.horizon = 0; },
     (value) => { value.horizon = 25; },
     (value) => { value.command[1] = Infinity; },
     (value) => { delete value.command[0]; },
@@ -62,8 +63,23 @@ test("validates finite bounded forecast and teaching inputs", () => {
     mutate(invalid);
     assert.throws(() => validateForecastRequest(invalid));
   }
+  for (const [seed, horizon, payload, sign] of [[0, 1, 0, -1], [0xffff_ffff, 24, 2, 1]]) {
+    const start = [0.6, 0.35, 1.5, 1.5].map((limit) => sign * limit);
+    const valid = { ...request(), seed, horizon, payload, start, command: [-1, 1] };
+    assert.equal(validateForecastRequest(valid), valid);
+  }
   assert.equal(validateTeachSteps(1), 1);
+  assert.equal(validateTeachSteps(200), 200);
+  assert.throws(() => validateTeachSteps(0));
   assert.throws(() => validateTeachSteps(201));
+});
+
+test("forecast messages require a schema-2 record", () => {
+  for (const invalid of [null, Object.assign([], request()), { ...request(), schema: 1 }]) {
+    assert.throws(() => validateForecastRequest(invalid), {
+      code: "invalid_request", message: "request schema must be 2",
+    });
+  }
 });
 
 test("shared Rust and JavaScript protocol fixture satisfies both contracts", () => {
@@ -71,14 +87,56 @@ test("shared Rust and JavaScript protocol fixture satisfies both contracts", () 
   assert.equal(validateForecastResult(fixture.response, fixture.request), fixture.response);
 });
 
-test("rejects malformed and non-finite model output", () => {
-  assert.equal(validateForecastResult(result()).branches.length, 3);
-  const bad = result();
-  bad.branches[1].predicted[0][0] = Number.NaN;
-  assert.throws(() => validateForecastResult(bad), /non-finite/);
-  const sparse = result();
-  delete sparse.branches[0].predicted[1][0];
-  assert.throws(() => validateForecastResult(sparse), /invalid or non-finite/);
+test("forecast results reject malformed or non-finite branch data", () => {
+  for (const change of [
+    (reply) => { reply.branches[0] = null; },
+    (reply) => { reply.branches[1].predicted[0][0] = Number.NaN; },
+    (reply) => { delete reply.branches[0].predicted[1][0]; },
+    (reply) => { reply.branches[0].rmse = -1; },
+    (reply) => { reply.branches[0].persistenceRmse = Infinity; },
+  ]) {
+    const reply = result();
+    change(reply);
+    assert.throws(() => validateForecastResult(reply), {
+      code: "invalid_response", message: "forecast result contains invalid or non-finite branch data",
+    });
+  }
+});
+
+test("forecast headers validate history, counters and the request they answer", () => {
+  const valid = result();
+  valid.seed = 0;
+  valid.updates = 0;
+  valid.model.updates = -1;
+  assert.equal(validateForecastResult(valid), valid);
+
+  const headerError = { code: "invalid_response", message: "forecast result has invalid horizon or branches" };
+  for (const fields of [
+    { history: [] }, { history: Array(1) }, { updates: -1 }, { model: null }, { horizon: 0 },
+    { trained: "yes" }, { model: { ...valid.model, updates: 1.5 } },
+  ]) {
+    assert.throws(() => validateForecastResult({ ...valid, ...fields }), headerError);
+  }
+  for (const mismatched of [{ ...request(), seed: 3 }, { ...request(), horizon: 3 }]) {
+    assert.throws(() => validateForecastResult(result(), mismatched), headerError);
+  }
+});
+
+test("forecast branch order is free, but each required ID must occur exactly once", () => {
+  const valid = result();
+  valid.branches.reverse();
+  assert.equal(validateForecastResult(valid), valid);
+
+  const invalid = [
+    [["coast", "coast", "brake"], "forecast result contains invalid or non-finite branch data"],
+    [["other", "command", "brake"], "forecast result omits a required branch"],
+    [["coast", "command"], "forecast result has invalid horizon or branches"],
+  ];
+  for (const [ids, message] of invalid) {
+    const reply = result();
+    reply.branches = ids.map((id, index) => ({ ...reply.branches[index], id }));
+    assert.throws(() => validateForecastResult(reply), { code: "invalid_response", message });
+  }
 });
 
 test("one-slot forecast queue keeps only latest and can cancel by generation", () => {

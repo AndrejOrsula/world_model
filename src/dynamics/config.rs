@@ -2,7 +2,7 @@
 //! built-in defaults into a validated [`ResolvedConfig`].
 
 use super::identity::SemanticFields;
-use crate::config::{Field, LayeredResolution, ObservationPart, ResolutionReport};
+use crate::config::{self, Field, LayeredResolution, ObservationPart, ResolutionReport};
 use crate::data::{ActionSchema, TransitionBatchInput, ValidatedBatch};
 use crate::dynamics::core::DynamicsConfig;
 use crate::dynamics::losses::Objective;
@@ -156,155 +156,16 @@ impl ConfigInput {
 impl RequestedConfig {
     fn validate(self) -> Result<ResolvedConfig, ConfigError> {
         let c = &self.raw;
-        for (field, value) in [
-            ("hidden", c.hidden),
-            ("groups", c.groups),
-            ("classes", c.classes),
-            ("feature", c.feature),
-            ("obs_dim", c.obs_dim),
-        ] {
-            if value == 0 {
-                return Err(ConfigError::Invalid {
-                    field,
-                    reason: "must be greater than zero",
-                });
-            }
-        }
-        if !c.unimix.is_finite() || !(0.0..1.0).contains(&c.unimix) {
-            return Err(ConfigError::Invalid {
-                field: "unimix",
-                reason: "must be finite and in [0, 1)",
-            });
-        }
-        let latent_dim = c
-            .groups
-            .checked_mul(c.classes)
-            .ok_or(ConfigError::DimensionOverflow {
-                field: "latent_dim",
-            })?;
-        let transition_input =
-            latent_dim
-                .checked_add(c.n_actions)
-                .ok_or(ConfigError::DimensionOverflow {
-                    field: "transition_input",
-                })?;
-        let gru_input = transition_input
-            .checked_add(c.hidden)
-            .ok_or(ConfigError::DimensionOverflow { field: "gru_input" })?;
-        let posterior_input =
-            c.hidden
-                .checked_add(c.feature)
-                .ok_or(ConfigError::DimensionOverflow {
-                    field: "posterior_input",
-                })?;
-        let decoder_input =
-            c.hidden
-                .checked_add(latent_dim)
-                .ok_or(ConfigError::DimensionOverflow {
-                    field: "decoder_input",
-                })?;
-        if let Some(parts) = &c.mixed {
-            if c.pixel.is_some() {
-                return Err(ConfigError::Invalid {
-                    field: "mixed",
-                    reason: "cannot be combined with pixel",
-                });
-            }
-            MixedComponentDescriptor::check_parts(parts, c.obs_dim)?;
-        }
-        let model_parameter_count = parameter_count(
-            c,
-            latent_dim,
-            transition_input,
-            gru_input,
-            posterior_input,
-            decoder_input,
+        validate_core_config(c)?;
+        let (latent_dim, model_parameter_count) = model_size(c)?;
+        validate_pixel_shape(c)?;
+        validate_reward_head(c)?;
+        validate_resolution_allocation(
+            model_parameter_count,
+            c.n_actions,
+            self.action_schema.is_none(),
         )?;
-        if let Some((channels, height, width)) = c.pixel {
-            let pixels = channels
-                .checked_mul(height)
-                .and_then(|x| x.checked_mul(width))
-                .ok_or(ConfigError::DimensionOverflow { field: "pixel" })?;
-            if channels == 0 || height == 0 || width == 0 || pixels != c.obs_dim {
-                return Err(ConfigError::Invalid {
-                    field: "pixel",
-                    reason: "must have positive dimensions whose product equals obs_dim",
-                });
-            }
-        }
-        if c.reward_bins >= 2 {
-            if c.reward_bins > crate::twohot::MAX_EXACT_BINS {
-                return Err(ConfigError::Invalid {
-                    field: "reward_bins",
-                    reason: "must be representable as an F32 grid index (at most 2^24)",
-                });
-            }
-            if crate::twohot::validate_grid(c.reward_bins, c.reward_symlog_range).is_err() {
-                return Err(ConfigError::Invalid {
-                    field: "reward_symlog_range",
-                    reason: "must produce a strictly increasing F32 grid with finite inverse symlog",
-                });
-            }
-        } else if c.reward_symlog_range != DynamicsConfig::default().reward_symlog_range {
-            return Err(ConfigError::Invalid {
-                field: "reward_symlog_range",
-                reason: "is ignored by the scalar reward head and must use its default",
-            });
-        }
-        let model_parameter_bytes = model_parameter_count
-            .checked_mul(size_of::<f32>())
-            .filter(|_| model_parameter_count <= MAX_MODEL_PARAMETER_ELEMENTS)
-            .ok_or(ConfigError::DimensionOverflow {
-                field: "model_parameters",
-            })?;
-        let schema_bytes = if self.action_schema.is_none() {
-            default_action_schema_allocation_bytes(c.n_actions)?
-        } else {
-            0
-        };
-        model_parameter_bytes
-            .checked_add(schema_bytes)
-            .filter(|bytes| {
-                *bytes <= MAX_RESOLUTION_ALLOCATION_BYTES && isize::try_from(*bytes).is_ok()
-            })
-            .ok_or(ConfigError::DimensionOverflow {
-                field: "model_parameters",
-            })?;
-        let action_schema = match self.action_schema {
-            Some(schema) => schema,
-            None => default_action_schema(c.n_actions)?,
-        };
-        if action_schema.width() != c.n_actions {
-            return Err(ConfigError::Invalid {
-                field: "action_schema",
-                reason: "schema width must equal n_actions",
-            });
-        }
-        if let ActionSchema::Continuous {
-            lower_bounds,
-            upper_bounds,
-            units,
-            preprocessing,
-        } = &action_schema
-            && (lower_bounds.len() != c.n_actions
-                || upper_bounds.len() != c.n_actions
-                || units.len() != c.n_actions
-                || lower_bounds
-                    .iter()
-                    .chain(upper_bounds)
-                    .any(|bound| !bound.is_finite())
-                || lower_bounds
-                    .iter()
-                    .zip(upper_bounds)
-                    .any(|(lower, upper)| lower > upper)
-                || units.iter().any(|unit| unit.trim().is_empty())
-                || preprocessing.trim().is_empty())
-        {
-            return Err(ConfigError::Invalid {
-                field: "action_schema",
-                reason: "continuous schema bounds, units, and preprocessing must be valid",
-            });
-        }
+        let action_schema = resolve_action_schema(self.action_schema, c.n_actions)?;
         Ok(ResolvedConfig {
             raw: self.raw,
             report: self.report,
@@ -312,6 +173,149 @@ impl RequestedConfig {
             action_schema,
         })
     }
+}
+
+fn validate_core_config(c: &DynamicsConfig) -> Result<(), ConfigError> {
+    c.check_positive_dimensions("must be greater than zero")?;
+    if !(0.0..1.0).contains(&c.unimix) {
+        return Err(ConfigError::Invalid {
+            field: "unimix",
+            reason: "must be finite and in [0, 1)",
+        });
+    }
+    Ok(())
+}
+
+fn model_size(c: &DynamicsConfig) -> Result<(usize, usize), ConfigError> {
+    let latent = c
+        .groups
+        .checked_mul(c.classes)
+        .ok_or(ConfigError::DimensionOverflow {
+            field: "latent_dim",
+        })?;
+    let transition_input =
+        latent
+            .checked_add(c.n_actions)
+            .ok_or(ConfigError::DimensionOverflow {
+                field: "transition_input",
+            })?;
+    let gru_input = transition_input
+        .checked_add(c.hidden)
+        .ok_or(ConfigError::DimensionOverflow { field: "gru_input" })?;
+    let posterior_input =
+        c.hidden
+            .checked_add(c.feature)
+            .ok_or(ConfigError::DimensionOverflow {
+                field: "posterior_input",
+            })?;
+    let decoder_input = c
+        .hidden
+        .checked_add(latent)
+        .ok_or(ConfigError::DimensionOverflow {
+            field: "decoder_input",
+        })?;
+    validate_mixed_config(c)?;
+    let model_parameter_count = parameter_count(
+        c,
+        latent,
+        transition_input,
+        gru_input,
+        posterior_input,
+        decoder_input,
+    )?;
+    Ok((latent, model_parameter_count))
+}
+
+fn validate_mixed_config(c: &DynamicsConfig) -> Result<(), ConfigError> {
+    if let Some(parts) = &c.mixed {
+        if c.pixel.is_some() {
+            return Err(ConfigError::Invalid {
+                field: "mixed",
+                reason: "cannot be combined with pixel",
+            });
+        }
+        MixedComponentDescriptor::check_parts(parts, c.obs_dim)?;
+    }
+    Ok(())
+}
+
+fn validate_pixel_shape(c: &DynamicsConfig) -> Result<(), ConfigError> {
+    if let Some((channels, height, width)) = c.pixel {
+        let pixels = channels
+            .checked_mul(height)
+            .and_then(|x| x.checked_mul(width))
+            .ok_or(ConfigError::DimensionOverflow { field: "pixel" })?;
+        // Core validation guarantees positive obs_dim, so this equality also rejects zero axes.
+        if pixels != c.obs_dim {
+            return Err(ConfigError::Invalid {
+                field: "pixel",
+                reason: "must have positive dimensions whose product equals obs_dim",
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_reward_head(c: &DynamicsConfig) -> Result<(), ConfigError> {
+    if c.reward_bins >= 2 {
+        if c.reward_bins > crate::twohot::MAX_EXACT_BINS {
+            return Err(ConfigError::Invalid {
+                field: "reward_bins",
+                reason: "must be representable as an F32 grid index (at most 2^24)",
+            });
+        }
+        if crate::twohot::validate_grid(c.reward_bins, c.reward_symlog_range).is_err() {
+            return Err(ConfigError::Invalid {
+                field: "reward_symlog_range",
+                reason: "must produce a strictly increasing F32 grid with finite inverse symlog",
+            });
+        }
+    } else if c.reward_symlog_range != DynamicsConfig::default().reward_symlog_range {
+        return Err(ConfigError::Invalid {
+            field: "reward_symlog_range",
+            reason: "is ignored by the scalar reward head and must use its default",
+        });
+    }
+    Ok(())
+}
+
+fn validate_resolution_allocation(
+    model_parameter_count: usize,
+    n_actions: usize,
+    has_default_action_schema: bool,
+) -> Result<(), ConfigError> {
+    let model_parameter_bytes = model_parameter_count
+        .checked_mul(size_of::<f32>())
+        .filter(|_| model_parameter_count <= MAX_MODEL_PARAMETER_ELEMENTS)
+        .ok_or(ConfigError::DimensionOverflow {
+            field: "model_parameters",
+        })?;
+    let schema_bytes = if has_default_action_schema {
+        default_action_schema_allocation_bytes(n_actions)?
+    } else {
+        0
+    };
+    model_parameter_bytes
+        .checked_add(schema_bytes)
+        .filter(|bytes| {
+            *bytes <= MAX_RESOLUTION_ALLOCATION_BYTES && isize::try_from(*bytes).is_ok()
+        })
+        .ok_or(ConfigError::DimensionOverflow {
+            field: "model_parameters",
+        })?;
+    Ok(())
+}
+
+fn resolve_action_schema(
+    schema: Option<ActionSchema>,
+    n_actions: usize,
+) -> Result<ActionSchema, ConfigError> {
+    let schema = match schema {
+        Some(schema) => schema,
+        None => default_action_schema(n_actions)?,
+    };
+    config::validate_action_schema(&schema, n_actions, "schema width must equal n_actions")?;
+    Ok(schema)
 }
 
 fn default_action_schema(n_actions: usize) -> Result<ActionSchema, ConfigError> {
@@ -694,6 +698,35 @@ mod clear_tests {
     }
 
     #[test]
+    fn explicit_action_schema_at_model_parameter_limit_is_allowed() {
+        let max_parameters = MAX_MODEL_PARAMETER_ELEMENTS;
+        let obs_dim = (max_parameters - 43) / 3;
+        assert_eq!(3 * obs_dim + 43, max_parameters);
+
+        let input = |obs_dim, action_schema| ConfigInput {
+            hidden: Field::Set(1),
+            groups: Field::Set(1),
+            classes: Field::Set(1),
+            feature: Field::Set(1),
+            obs_dim: Field::Set(obs_dim),
+            n_actions: Field::Set(1),
+            action_schema,
+            ..Default::default()
+        };
+        let schema = Field::Set(ActionSchema::DiscreteOneHot { cardinality: 1 });
+
+        assert!(ConfigInput::resolve_layers(&[input(obs_dim, schema.clone())]).is_ok());
+        for over_limit in [input(obs_dim, Field::Inherit), input(obs_dim + 1, schema)] {
+            assert!(matches!(
+                ConfigInput::resolve_layers(&[over_limit]),
+                Err(ConfigError::DimensionOverflow {
+                    field: "model_parameters"
+                })
+            ));
+        }
+    }
+
+    #[test]
     fn default_config_keeps_its_action_schema() {
         let config = ConfigInput::resolve_layers(&[]).unwrap();
         assert_eq!(config.action_dim(), 2);
@@ -743,6 +776,15 @@ mod clear_tests {
             ..Default::default()
         };
         assert!(ConfigInput::resolve_layers(&[valid]).is_ok());
+
+        let two_bin_range = 3.0;
+        assert_ne!(two_bin_range, DynamicsConfig::default().reward_symlog_range);
+        let two_bin = ConfigInput {
+            reward_bins: Field::Set(2),
+            reward_symlog_range: Field::Set(two_bin_range),
+            ..Default::default()
+        };
+        assert!(ConfigInput::resolve_layers(&[two_bin]).is_ok());
     }
 
     #[test]

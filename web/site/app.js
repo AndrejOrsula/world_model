@@ -50,9 +50,14 @@ let cancelCompletion = null;
 let cancelStatusWaiter = null;
 let padPointer = null;
 
+function readSeed() {
+  const seed = clamp(Math.trunc(asNumber(el.seed, 17)), 0, MAX_SEED);
+  el.seed.value = String(seed);
+  return seed;
+}
+
 function scenario() {
-  const seedValue = clamp(Math.trunc(asNumber(el.seed, 17)), 0, MAX_SEED);
-  el.seed.value = String(seedValue);
+  const seed = readSeed();
   const magnitude = clamp(asNumber(el.magnitude, 0.7), 0, 1);
   const horizon = clamp(Math.trunc(asNumber(el.horizon, 16)), MIN_HORIZON, MAX_HORIZON);
   const payload = clamp(asNumber(el.payload, 0.4), GANTRY.payload[0], GANTRY.payload[1]);
@@ -60,7 +65,7 @@ function scenario() {
   const ty = el.commandY * magnitude;
   return {
     schema: SCHEMA,
-    seed: seedValue,
+    seed,
     start: [clamp(asNumber(el.x, -0.42), -TRAVEL_X, TRAVEL_X), clamp(asNumber(el.y, -0.2), -TRAVEL_Y, TRAVEL_Y),
       clamp(asNumber(el.vx, 0), -GANTRY.velocityLimit, GANTRY.velocityLimit), clamp(asNumber(el.vy, 0), -GANTRY.velocityLimit, GANTRY.velocityLimit)],
     horizon,
@@ -336,6 +341,11 @@ function changeControl() {
   scheduleForecast();
 }
 
+function handleSeedChange() {
+  applySeededState(readSeed());
+  changeControl();
+}
+
 function setScenario(values, preset = "custom") {
   el.seed.value = String(values.seed);
   el.x.value = String(values.x); el.y.value = String(values.y);
@@ -523,18 +533,8 @@ document.querySelectorAll("[data-preset]").forEach((button) => button.addEventLi
   control.addEventListener("input", changeControl);
   control.addEventListener("change", changeControl);
 });
-el.seed.addEventListener("input", () => {
-  const seed = clamp(Math.trunc(asNumber(el.seed, 17)), 0, MAX_SEED);
-  el.seed.value = String(seed);
-  applySeededState(seed);
-  changeControl();
-});
-el.seed.addEventListener("change", () => {
-  const seed = clamp(Math.trunc(asNumber(el.seed, 17)), 0, MAX_SEED);
-  el.seed.value = String(seed);
-  applySeededState(seed);
-  changeControl();
-});
+el.seed.addEventListener("input", handleSeedChange);
+el.seed.addEventListener("change", handleSeedChange);
 el.pad.addEventListener("pointerdown", (event) => { padPointer = event.pointerId; el.pad.setPointerCapture(event.pointerId); handleCommandPointer(event); });
 el.pad.addEventListener("pointermove", (event) => { if (event.pointerId === padPointer) handleCommandPointer(event); });
 el.pad.addEventListener("pointerup", (event) => { if (event.pointerId === padPointer) padPointer = null; });

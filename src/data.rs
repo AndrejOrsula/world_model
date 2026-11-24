@@ -866,16 +866,6 @@ async fn read_target_block(
     match block {
         None => Ok(None),
         Some(block) => {
-            let [rows, width] = block.values.dims();
-            if rows != block.indices.len() || width != block.width {
-                return Err(DataError::Shape {
-                    field,
-                    expected: vec![block.indices.len(), block.width],
-                    actual: vec![rows, width],
-                });
-            }
-            rows.checked_mul(width)
-                .ok_or(DataError::DimensionOverflow { field })?;
             let values = readback(field, block.values).await?;
             Ok(Some(PackedTargetBlock::new(
                 block.indices,
@@ -886,19 +876,32 @@ async fn read_target_block(
     }
 }
 
-#[derive(Clone, Copy)]
-struct DeviceTargetSpec<'a> {
-    indices: &'a [usize],
-    width: usize,
-    values_len: usize,
+struct PackedTargetSize {
+    value_count: usize,
+    index_count: usize,
 }
 
-fn device_target_spec<'a>(
+impl PackedTargetSize {
+    fn from_shape(
+        field: &'static str,
+        [index_count, width]: [usize; 2],
+    ) -> Result<Self, DataError> {
+        let value_count = index_count
+            .checked_mul(width)
+            .ok_or(DataError::DimensionOverflow { field })?;
+        Ok(Self {
+            value_count,
+            index_count,
+        })
+    }
+}
+
+fn device_target_size(
     field: &'static str,
-    block: Option<&'a DevicePackedTargetBlock>,
+    block: Option<&DevicePackedTargetBlock>,
     rows: usize,
     expected_width: usize,
-) -> Result<Option<DeviceTargetSpec<'a>>, DataError> {
+) -> Result<Option<PackedTargetSize>, DataError> {
     let Some(block) = block else {
         return Ok(None);
     };
@@ -909,17 +912,16 @@ fn device_target_spec<'a>(
             actual: vec![block.width],
         });
     }
-    let [target_rows, width] = block.values.dims();
-    if target_rows != block.indices.len() || width != block.width {
+    let expected = [block.indices.len(), block.width];
+    let actual = block.values.dims();
+    if actual != expected {
         return Err(DataError::Shape {
             field,
-            expected: vec![block.indices.len(), block.width],
-            actual: vec![target_rows, width],
+            expected: expected.to_vec(),
+            actual: actual.to_vec(),
         });
     }
-    target_rows
-        .checked_mul(width)
-        .ok_or(DataError::DimensionOverflow { field })?;
+    let size = PackedTargetSize::from_shape(field, expected)?;
     let mut previous = None;
     for (offset, index) in block.indices.iter().copied().enumerate() {
         if index >= rows || previous.is_some_and(|prior| prior >= index) {
@@ -930,11 +932,7 @@ fn device_target_spec<'a>(
         }
         previous = Some(index);
     }
-    Ok(Some(DeviceTargetSpec {
-        indices: &block.indices,
-        width,
-        values_len: target_rows * width,
-    }))
+    Ok(Some(size))
 }
 
 /// Row, observation and action element counts for a dense batch, rejecting overflow.
@@ -980,7 +978,7 @@ fn prevalidate_device(
         limits,
         shape,
         Some(schema),
-        device_target_specs(input, rows, shape.obs_dim)?,
+        device_target_sizes(input, rows, shape.obs_dim)?,
         &input.metadata,
     )?;
     Ok(shape)
@@ -1002,15 +1000,15 @@ fn device_shape(input: &DeviceTransitionDataInput) -> Result<(BatchShape, usize)
     Ok((BatchShape::new(batch, steps, obs_dim, action_dim), rows))
 }
 
-fn device_target_specs(
+fn device_target_sizes(
     input: &DeviceTransitionDataInput,
     rows: usize,
     obs_dim: usize,
-) -> Result<[Option<DeviceTargetSpec<'_>>; 3], DataError> {
+) -> Result<[Option<PackedTargetSize>; 3], DataError> {
     Ok([
-        device_target_spec("successors", input.successors.as_ref(), rows, obs_dim)?,
-        device_target_spec("rewards", input.rewards.as_ref(), rows, 1)?,
-        device_target_spec("continuations", input.continuations.as_ref(), rows, 1)?,
+        device_target_size("successors", input.successors.as_ref(), rows, obs_dim)?,
+        device_target_size("rewards", input.rewards.as_ref(), rows, 1)?,
+        device_target_size("continuations", input.continuations.as_ref(), rows, 1)?,
     ])
 }
 
@@ -1208,12 +1206,13 @@ fn enforce_device_data_limits(
     limits: DataLimits,
     shape: BatchShape,
     schema: Option<&ActionSchema>,
-    targets: [Option<DeviceTargetSpec<'_>>; 3],
+    targets: [Option<PackedTargetSize>; 3],
     metadata: &TransitionMetadata,
 ) -> Result<(), DataError> {
     let mut footprint = device_dense_footprint(shape)?;
     for target in targets.into_iter().flatten() {
-        add_device_target_footprint(&mut footprint, target)?;
+        footprint.add_floats(target.value_count)?;
+        footprint.add_indices(target.index_count)?;
     }
     add_schema_footprint(&mut footprint, schema)?;
     add_metadata_footprint(&mut footprint, metadata)?;
@@ -1233,31 +1232,6 @@ fn device_dense_footprint(shape: BatchShape) -> Result<PayloadFootprint, DataErr
     // Device validity is read back as F32 before host boolean validation.
     footprint.add_floats(rows)?;
     Ok(footprint)
-}
-
-/// Counts one packed device target after confirming its value count matches its indices
-/// and width.
-fn add_device_target_footprint(
-    footprint: &mut PayloadFootprint,
-    target: DeviceTargetSpec<'_>,
-) -> Result<(), DataError> {
-    let expected_values =
-        target
-            .indices
-            .len()
-            .checked_mul(target.width)
-            .ok_or(DataError::DimensionOverflow {
-                field: "packed targets",
-            })?;
-    if expected_values != target.values_len {
-        return Err(DataError::Shape {
-            field: "packed targets",
-            expected: vec![target.indices.len(), target.width],
-            actual: vec![target.values_len],
-        });
-    }
-    footprint.add_floats(target.values_len)?;
-    footprint.add_indices(target.indices.len())
 }
 
 impl TryFrom<TransitionDataInput> for ValidatedTransitionBatch {
@@ -1633,12 +1607,8 @@ fn validate_packed_target(
             actual: vec![block.width],
         });
     }
-    let value_count = block
-        .indices
-        .len()
-        .checked_mul(block.width)
-        .ok_or(DataError::DimensionOverflow { field })?;
-    validate::shape(field, vec![block.values.len()], &[value_count])?;
+    let size = PackedTargetSize::from_shape(field, [block.indices.len(), block.width])?;
+    validate::shape(field, vec![block.values.len()], &[size.value_count])?;
     validate::finite(field, &block.values)?;
     let mut previous = None;
     for (offset, index) in block.indices.iter().copied().enumerate() {
@@ -1704,9 +1674,8 @@ fn validate_continuations(input: &TransitionDataInput) -> Result<(), DataError> 
 #[cfg(test)]
 mod tests {
     use super::{
-        ActionSchema, BatchShape, DataLimits, DeviceTargetSpec, TransitionBatchInput,
-        TransitionMetadata, ValidatedBatch, enforce_device_data_limits,
-        validate_action_schema_metadata,
+        ActionSchema, BatchShape, PackedTargetSize, TransitionBatchInput, ValidatedBatch,
+        device_dense_footprint, validate_action_schema_metadata,
     };
     use crate::error::DataError;
 
@@ -1837,25 +1806,8 @@ mod tests {
         );
     }
 
-    fn device_limits(
-        shape: [usize; 4],
-        targets: [Option<DeviceTargetSpec<'_>>; 3],
-        limits: DataLimits,
-    ) -> Result<(), DataError> {
-        let [batch, steps, obs_dim, action_dim] = shape;
-        enforce_device_data_limits(
-            limits,
-            BatchShape::new(batch, steps, obs_dim, action_dim),
-            Some(&ActionSchema::DiscreteOneHot {
-                cardinality: action_dim,
-            }),
-            targets,
-            &TransitionMetadata::default(),
-        )
-    }
-
     #[test]
-    fn device_limits_report_dense_overflow_in_column_order() {
+    fn device_dense_footprint_reports_overflow_in_column_order() {
         for (shape, field) in [
             ([usize::MAX, 2, usize::MAX, usize::MAX], "batch/steps"),
             ([1, 2, usize::MAX, usize::MAX], "observations"),
@@ -1864,8 +1816,10 @@ mod tests {
             ([1, 1, usize::MAX, 1], "payload elements"),
             ([1, 1, usize::MAX - 1, 1], "payload elements"),
         ] {
+            let [batch, steps, obs_dim, action_dim] = shape;
             assert_eq!(
-                device_limits(shape, [None; 3], DataLimits::default()),
+                device_dense_footprint(BatchShape::new(batch, steps, obs_dim, action_dim))
+                    .map(|_| ()),
                 Err(DataError::DimensionOverflow { field }),
                 "{shape:?}"
             );
@@ -1873,47 +1827,11 @@ mod tests {
     }
 
     #[test]
-    fn device_limits_check_then_count_each_packed_target() {
-        let indices = [0, 1];
-        let spec = |width, values_len| {
-            Some(DeviceTargetSpec {
-                indices: &indices,
-                width,
-                values_len,
-            })
-        };
-        let unlimited = DataLimits::default();
+    fn packed_target_size_rejects_overflow() {
         assert_eq!(
-            device_limits(SHAPE, [None, spec(usize::MAX, 0), None], unlimited),
-            Err(DataError::DimensionOverflow {
-                field: "packed targets"
-            })
-        );
-        assert_eq!(
-            device_limits(SHAPE, [None, None, spec(3, 5)], unlimited),
-            Err(shape_error("packed targets", &[2, 3], &[5]))
-        );
-        assert_eq!(
-            device_limits(SHAPE, [spec(3, 7), spec(usize::MAX, 0), None], unlimited),
-            Err(shape_error("packed targets", &[2, 3], &[7]))
-        );
-        // Twelve dense floats with validity, eight target floats and four target indices.
-        let targets = [spec(3, 6), spec(1, 2), None];
-        let bytes = 20 * size_of::<f32>() + 4 * size_of::<usize>();
-        assert_eq!(
-            device_limits(SHAPE, targets, DataLimits::new(24, bytes)),
-            Ok(())
-        );
-        assert_eq!(
-            device_limits(SHAPE, targets, DataLimits::new(23, bytes)),
-            Err(DataError::Limit {
-                what: "transition payload elements"
-            })
-        );
-        assert_eq!(
-            device_limits(SHAPE, targets, DataLimits::new(24, bytes - 1)),
-            Err(DataError::Limit {
-                what: "transition payload bytes"
+            PackedTargetSize::from_shape("successors", [usize::MAX, 2]).err(),
+            Some(DataError::DimensionOverflow {
+                field: "successors"
             })
         );
     }

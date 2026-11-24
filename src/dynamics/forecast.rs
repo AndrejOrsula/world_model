@@ -8,8 +8,9 @@ use std::num::NonZeroUsize;
 use burn::tensor::{Device, Tensor};
 
 use super::carry::Posterior;
-use super::model::Model;
+use super::model::{Model, ModelShape};
 use super::noise::{Noise, NoisePurpose};
+use crate::distributions;
 use crate::error::ModelError;
 
 /// Caller-supplied admission limits for forecast outputs.
@@ -90,22 +91,8 @@ pub(super) fn forecast_mean_field(
 ) -> Result<Forecast, ModelError> {
     let [batch, horizon, action_dim] = check_actions(model, from, &actions)?;
     let shape = model.shape();
-    check_limits(limits, horizon, 1)?;
-    let output_bytes = check_forecast_capacity(&[batch, horizon, shape.obs])?
-        .checked_add(check_forecast_capacity(&[
-            batch,
-            horizon,
-            shape.groups * shape.classes,
-        ])?)
-        .ok_or(ModelError::InvalidInput("forecast output size overflow"))?;
-    check_output_limit(limits, output_bytes)?;
-    from.step
-        .checked_add(u64::try_from(horizon).map_err(|_| ModelError::Limit {
-            what: "forecast step counter",
-        })?)
-        .ok_or(ModelError::Limit {
-            what: "forecast step counter",
-        })?;
+    check_limits(limits, shape, batch, horizon, 1)?;
+    forecast_step(from.step, horizon)?;
     let first_action = actions
         .clone()
         .slice([0..batch, 0..1, 0..action_dim])
@@ -123,7 +110,7 @@ pub(super) fn forecast_mean_field(
                 .prior
                 .forward(h.clone())
                 .reshape([batch, shape.groups, shape.classes]);
-        let z = crate::distributions::soft_latent_unimix(prior, shape.unimix);
+        let z = distributions::soft_latent_unimix(prior, shape.unimix);
         observations.push(
             model
                 .inner()
@@ -161,16 +148,7 @@ pub(super) fn forecast_sampled(
     let shape = model.shape();
     let device = model.device();
     let particle_count = particles.get();
-    check_limits(limits, horizon, particle_count)?;
-    let output_bytes = check_forecast_capacity(&[batch, particle_count, horizon, shape.obs])?
-        .checked_add(check_forecast_capacity(&[
-            batch,
-            particle_count,
-            horizon,
-            shape.groups * shape.classes,
-        ])?)
-        .ok_or(ModelError::InvalidInput("forecast output size overflow"))?;
-    check_output_limit(limits, output_bytes)?;
+    check_limits(limits, shape, batch, horizon, particle_count)?;
     let lanes_per_particle = batch
         .checked_mul(shape.groups)
         .ok_or(ModelError::InvalidInput(
@@ -182,13 +160,7 @@ pub(super) fn forecast_sampled(
             .ok_or(ModelError::InvalidInput(
                 "forecast random lane count overflow",
             ))?;
-    from.step
-        .checked_add(u64::try_from(horizon).map_err(|_| ModelError::Limit {
-            what: "forecast step counter",
-        })?)
-        .ok_or(ModelError::Limit {
-            what: "forecast step counter",
-        })?;
+    forecast_step(from.step, horizon)?;
     // Particles fold into the batch, particle-major: row `particle * batch + lane` rolls lane
     // `lane` of particle `particle`, so every network runs once per horizon step.
     let rows = batch * particle_count;
@@ -225,12 +197,8 @@ pub(super) fn forecast_sampled(
                 .prior
                 .forward(h.clone())
                 .reshape([rows, shape.groups, shape.classes]);
-        let probs = crate::distributions::soft_latent_unimix(logits, shape.unimix).reshape([
-            rows,
-            shape.groups,
-            shape.classes,
-        ]);
-        let z = crate::distributions::sample_categorical(probs, draws).reshape([rows, latent]);
+        let probs = distributions::categorical_probs(logits, shape.unimix);
+        let z = distributions::flatten_latent(distributions::sample_categorical(probs, draws));
         outputs.push(
             model
                 .inner()
@@ -273,13 +241,7 @@ fn forecast_draws(
     device: &Device,
 ) -> Result<Vec<Tensor<1>>, ModelError> {
     let draw = |count: usize, t: usize| {
-        let step = u64::try_from(t)
-            .ok()
-            .and_then(|offset| from_step.checked_add(offset))
-            .and_then(|step| step.checked_add(1))
-            .ok_or(ModelError::Limit {
-                what: "forecast step counter",
-            })?;
+        let step = forecast_step(from_step, t + 1)?;
         Ok(super::noise::inference_uniforms(
             noise,
             count,
@@ -351,17 +313,30 @@ fn check_forecast_capacity(shape: &[usize]) -> Result<usize, ModelError> {
     Ok(bytes)
 }
 
+/// Check bounds in admission order. A mean-field forecast has one particle.
 fn check_limits(
     limits: ForecastLimits,
+    shape: &ModelShape,
+    batch: usize,
     horizon: usize,
     particles: usize,
 ) -> Result<(), ModelError> {
     within(horizon, limits.max_steps, "forecast steps")?;
-    within(particles, limits.max_particles, "forecast particles")
+    within(particles, limits.max_particles, "forecast particles")?;
+    let output_bytes = |width| check_forecast_capacity(&[batch, particles, horizon, width]);
+    let bytes = output_bytes(shape.obs)?
+        .checked_add(output_bytes(shape.groups * shape.classes)?)
+        .ok_or(ModelError::InvalidInput("forecast output size overflow"))?;
+    within(bytes, limits.max_output_bytes, "forecast output bytes")
 }
 
-fn check_output_limit(limits: ForecastLimits, bytes: usize) -> Result<(), ModelError> {
-    within(bytes, limits.max_output_bytes, "forecast output bytes")
+fn forecast_step(from_step: u64, offset: usize) -> Result<u64, ModelError> {
+    u64::try_from(offset)
+        .ok()
+        .and_then(|offset| from_step.checked_add(offset))
+        .ok_or(ModelError::Limit {
+            what: "forecast step counter",
+        })
 }
 
 /// Rejects `value` above `limit`, naming the bound `what`.
@@ -487,7 +462,7 @@ mod tests {
             .posterior
             .forward(Tensor::cat(vec![carry.h.clone(), feature], 1))
             .reshape([1, 2, 3]);
-        let post_probs = crate::distributions::soft_latent_unimix(post_logits, 0.25)
+        let post_probs = distributions::soft_latent_unimix(post_logits, 0.25)
             .into_data()
             .try_to_vec::<f32>()
             .unwrap();
@@ -515,7 +490,7 @@ mod tests {
             posterior.h.clone(),
         );
         let prior_logits = model.inner().prior.forward(forecast_h).reshape([1, 2, 3]);
-        let expected_mean = crate::distributions::soft_latent_unimix(prior_logits.clone(), 0.25);
+        let expected_mean = distributions::soft_latent_unimix(prior_logits.clone(), 0.25);
         let mean = model
             .forecast_mean_field(&posterior, actions.clone())
             .unwrap();
@@ -523,7 +498,7 @@ mod tests {
             golden::bits(mean.future_latents),
             golden::bits(expected_mean.reshape([1, 1, 6]))
         );
-        let prior_probs = crate::distributions::soft_latent_unimix(prior_logits, 0.25)
+        let prior_probs = distributions::soft_latent_unimix(prior_logits, 0.25)
             .into_data()
             .try_to_vec::<f32>()
             .unwrap();

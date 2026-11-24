@@ -110,7 +110,56 @@ impl Default for DynamicsConfig {
     }
 }
 
+struct CheckedWidths {
+    latent: usize,
+    gru_input: usize,
+    posterior_input: usize,
+    decoder_input: usize,
+    head_input: usize,
+}
+
+impl CheckedWidths {
+    fn new(config: &DynamicsConfig) -> Result<Self, ConfigError> {
+        let latent = config.latent_dim()?;
+        let gru_input = checked_width(latent, config.n_actions, "GRU input width")?;
+        let posterior_input =
+            checked_width(config.hidden, config.feature, "posterior input width")?;
+        let decoder_input = checked_width(config.hidden, latent, "decoder input width")?;
+        let head_input = checked_width(decoder_input, config.n_actions, "head input width")?;
+        Ok(Self {
+            latent,
+            gru_input,
+            posterior_input,
+            decoder_input,
+            head_input,
+        })
+    }
+}
+
+fn checked_width(left: usize, right: usize, field: &'static str) -> Result<usize, ConfigError> {
+    left.checked_add(right)
+        .ok_or(ConfigError::DimensionOverflow { field })
+}
+
 impl DynamicsConfig {
+    pub(super) fn check_positive_dimensions(
+        &self,
+        reason: &'static str,
+    ) -> Result<(), ConfigError> {
+        for (field, value) in [
+            ("hidden", self.hidden),
+            ("groups", self.groups),
+            ("classes", self.classes),
+            ("feature", self.feature),
+            ("obs_dim", self.obs_dim),
+        ] {
+            if value == 0 {
+                return Err(ConfigError::Invalid { field, reason });
+            }
+        }
+        Ok(())
+    }
+
     /// Flattened stochastic latent width, `groups * classes`.
     ///
     /// # Errors
@@ -188,7 +237,7 @@ impl Dynamics {
     /// is unrepresentable; no parameter is created then. `n_actions` may be zero, which builds an
     /// action-free model.
     pub fn new(config: &DynamicsConfig, device: &Device) -> Result<Self, ConfigError> {
-        let latent = Self::check(config)?;
+        let widths = Self::check(config)?;
         let h = config.hidden;
         Ok(Self {
             encoder: match (config.pixel, &config.mixed) {
@@ -208,99 +257,25 @@ impl Dynamics {
                     device,
                 )),
             },
-            gru: GruCell::new(latent + config.n_actions, h, device),
-            prior: Mlp::new(h, h, latent, device),
-            posterior: Mlp::new(h + config.feature, h, latent, device),
-            decoder: Mlp::new(h + latent, h, config.obs_dim, device),
+            gru: GruCell::new(widths.gru_input, h, device),
+            prior: Mlp::new(h, h, widths.latent, device),
+            posterior: Mlp::new(widths.posterior_input, h, widths.latent, device),
+            decoder: Mlp::new(widths.decoder_input, h, config.obs_dim, device),
             // Reward and continuation are paired with the current replay tuple `(s_t, a_t, r_t,
             // c_t)`, so their input includes the action executed from the current latent state.
-            reward: Mlp::new(
-                h + latent + config.n_actions,
-                h,
-                config.reward_out_dim(),
-                device,
-            ),
-            continue_head: Mlp::new(h + latent + config.n_actions, h, 1, device),
+            reward: Mlp::new(widths.head_input, h, config.reward_out_dim(), device),
+            continue_head: Mlp::new(widths.head_input, h, 1, device),
         })
     }
 
-    /// Validate every width the constructors derive from `config` before any parameter exists,
-    /// returning the flattened latent width.
-    fn check(config: &DynamicsConfig) -> Result<usize, ConfigError> {
-        for (field, value) in [
-            ("hidden", config.hidden),
-            ("groups", config.groups),
-            ("classes", config.classes),
-            ("feature", config.feature),
-            ("obs_dim", config.obs_dim),
-        ] {
-            if value == 0 {
-                return Err(ConfigError::Invalid {
-                    field,
-                    reason: "must be nonzero",
-                });
-            }
-        }
-        let latent = config.latent_dim()?;
-        let h = config.hidden;
-        let width = |parts: &[usize], field: &'static str| {
-            parts
-                .iter()
-                .try_fold(0usize, |total, part| total.checked_add(*part))
-                .ok_or(ConfigError::DimensionOverflow { field })
-        };
-        let gru_input = width(&[latent, config.n_actions], "GRU input width")?;
-        let posterior_input = width(&[h, config.feature], "posterior input width")?;
-        let decoder_input = width(&[h, latent], "decoder input width")?;
-        let head_input = width(&[h, latent, config.n_actions], "head input width")?;
-        match (config.pixel, &config.mixed) {
-            (Some(_), Some(_)) => {
-                return Err(ConfigError::Invalid {
-                    field: "mixed",
-                    reason: "cannot be combined with pixel",
-                });
-            }
-            (None, Some(parts)) => {
-                MixedComponentDescriptor::check_parts(parts, config.obs_dim)?;
-                MixedEncoder::check(
-                    &MixedComponentDescriptor::packed(parts),
-                    config.obs_dim,
-                    config.feature,
-                    config.feature,
-                )?;
-            }
-            (Some((channels, height, width)), None) => {
-                ConvEncoder::check(channels, height, width, config.feature)?;
-                if channels
-                    .checked_mul(height)
-                    .and_then(|pixels| pixels.checked_mul(width))
-                    != Some(config.obs_dim)
-                {
-                    return Err(ConfigError::Invalid {
-                        field: "pixel",
-                        reason: "channels * height * width must equal obs_dim",
-                    });
-                }
-            }
-            (None, None) => Mlp::check(config.obs_dim, config.feature, config.feature)?,
-        }
-        GruCell::check(gru_input, h)?;
-        Mlp::check(h, h, latent)?;
-        Mlp::check(posterior_input, h, latent)?;
-        Mlp::check(decoder_input, h, config.obs_dim)?;
-        Mlp::check(head_input, h, config.reward_out_dim())?;
-        Mlp::check(head_input, h, 1)?;
-        config.reward_twohot().map_err(|error| match error {
-            TwohotError::InvalidBins => ConfigError::Invalid {
-                field: "reward_bins",
-                reason: "two-hot bin count must be between 2 and 2^24",
-            },
-            _ => ConfigError::Invalid {
-                field: "reward_symlog_range",
-                reason: "reward two-hot grid must be representable",
-            },
-        })?;
-        Ok(latent)
+    /// Validate the raw constructor configuration before any parameter exists.
+    fn check(config: &DynamicsConfig) -> Result<CheckedWidths, ConfigError> {
+        config.check_positive_dimensions("must be nonzero")?;
+        let widths = CheckedWidths::new(config)?;
+        check_encoder(config)?;
+        check_model_layers(config, &widths)?;
+        check_reward_grid(config)?;
+        Ok(widths)
     }
 
     /// Construct every parameter from host-generated path-indexed keyed values. Parameter paths and
@@ -317,7 +292,7 @@ impl Dynamics {
         key: NoiseKey,
         stream: StreamId,
     ) -> Result<Self, ConfigError> {
-        let latent = Self::check(config)?;
+        let widths = Self::check(config)?;
         validate_keyed_parameter_paths(KeyedEncoder::of(config));
         let h = config.hidden;
         Ok(Self {
@@ -354,19 +329,19 @@ impl Dynamics {
                     "encoder.vector",
                 )),
             },
-            gru: GruCell::new_keyed(latent + config.n_actions, h, device, key, stream),
-            prior: Mlp::new_keyed(h, h, latent, device, key, stream, "prior"),
+            gru: GruCell::new_keyed(widths.gru_input, h, device, key, stream),
+            prior: Mlp::new_keyed(h, h, widths.latent, device, key, stream, "prior"),
             posterior: Mlp::new_keyed(
-                h + config.feature,
+                widths.posterior_input,
                 h,
-                latent,
+                widths.latent,
                 device,
                 key,
                 stream,
                 "posterior",
             ),
             decoder: Mlp::new_keyed(
-                h + latent,
+                widths.decoder_input,
                 h,
                 config.obs_dim,
                 device,
@@ -375,7 +350,7 @@ impl Dynamics {
                 "decoder",
             ),
             reward: Mlp::new_keyed(
-                h + latent + config.n_actions,
+                widths.head_input,
                 h,
                 config.reward_out_dim(),
                 device,
@@ -384,7 +359,7 @@ impl Dynamics {
                 "reward",
             ),
             continue_head: Mlp::new_keyed(
-                h + latent + config.n_actions,
+                widths.head_input,
                 h,
                 1,
                 device,
@@ -409,6 +384,66 @@ impl Dynamics {
             self.continue_head.forward(state_action),
         )
     }
+}
+
+fn check_encoder(config: &DynamicsConfig) -> Result<(), ConfigError> {
+    match (config.pixel, &config.mixed) {
+        (Some(_), Some(_)) => Err(ConfigError::Invalid {
+            field: "mixed",
+            reason: "cannot be combined with pixel",
+        }),
+        (None, Some(parts)) => {
+            MixedComponentDescriptor::check_parts(parts, config.obs_dim)?;
+            MixedEncoder::check(
+                &MixedComponentDescriptor::packed(parts),
+                config.obs_dim,
+                config.feature,
+                config.feature,
+            )?;
+            Ok(())
+        }
+        (Some((channels, height, width)), None) => {
+            ConvEncoder::check(channels, height, width, config.feature)?;
+            if channels
+                .checked_mul(height)
+                .and_then(|pixels| pixels.checked_mul(width))
+                != Some(config.obs_dim)
+            {
+                return Err(ConfigError::Invalid {
+                    field: "pixel",
+                    reason: "channels * height * width must equal obs_dim",
+                });
+            }
+            Ok(())
+        }
+        (None, None) => Mlp::check(config.obs_dim, config.feature, config.feature),
+    }
+}
+
+fn check_model_layers(config: &DynamicsConfig, widths: &CheckedWidths) -> Result<(), ConfigError> {
+    let hidden = config.hidden;
+    GruCell::check(widths.gru_input, hidden)?;
+    Mlp::check(hidden, hidden, widths.latent)?;
+    Mlp::check(widths.posterior_input, hidden, widths.latent)?;
+    Mlp::check(widths.decoder_input, hidden, config.obs_dim)?;
+    Mlp::check(widths.head_input, hidden, config.reward_out_dim())?;
+    Mlp::check(widths.head_input, hidden, 1)
+}
+
+fn check_reward_grid(config: &DynamicsConfig) -> Result<(), ConfigError> {
+    config
+        .reward_twohot()
+        .map_err(|error| match error {
+            TwohotError::InvalidBins => ConfigError::Invalid {
+                field: "reward_bins",
+                reason: "two-hot bin count must be between 2 and 2^24",
+            },
+            _ => ConfigError::Invalid {
+                field: "reward_symlog_range",
+                reason: "reward two-hot grid must be representable",
+            },
+        })
+        .map(|_| ())
 }
 
 /// Append action columns to a state vector. Action-free models use an empty action tensor to
@@ -711,11 +746,7 @@ fn step_latent(
         StepPolicy::Padding {
             noise, draw_count, ..
         } => {
-            let probs = distributions::soft_latent_unimix(post_logits, config.unimix).reshape([
-                batch,
-                config.groups,
-                config.classes,
-            ]);
+            let probs = distributions::categorical_probs(post_logits, config.unimix);
             let step = u64::try_from(t).map_err(|_| ModelError::Limit {
                 what: "dynamics model categorical draw step",
             })?;
@@ -727,7 +758,7 @@ fn step_latent(
                 NoisePurpose::Observe,
                 device,
             );
-            flatten_latent(
+            distributions::flatten_latent(
                 distributions::sample_categorical(probs.clone(), draws)
                     + (probs.clone() - probs.detach()),
             )
@@ -913,13 +944,6 @@ pub(crate) fn latent_width(config: &DynamicsConfig) -> Result<usize, ModelError>
     config
         .latent_dim()
         .map_err(|_| ModelError::InvalidInput("latent width overflows"))
-}
-
-/// Flatten `[batch, groups, classes]` latents to `[batch, groups * classes]`; the product cannot
-/// overflow because the tensor already holds that many elements per row.
-fn flatten_latent(latent: Tensor<3>) -> Tensor<2> {
-    let [batch, groups, classes] = latent.dims();
-    latent.reshape([batch, groups * classes])
 }
 
 /// Encode a `[batch, steps, obs]` sequence in one encoder pass over `[batch * steps, obs]` rows:

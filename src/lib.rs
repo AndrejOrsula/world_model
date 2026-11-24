@@ -1,10 +1,9 @@
-//! Experimental action-conditioned predictive models on [Burn](https://burn.dev): a latent
-//! dynamics model ([`dynamics`]) with forecasts, sequence losses and an optional standalone
-//! fitter.
+//! Experimental action-conditioned models on [Burn](https://burn.dev). Forecast observations
+//! with the latent dynamics model ([`dynamics`]), which also provides sequence losses and an
+//! optional fitter.
 //!
-//! [`data`] holds the checked ingress types, [`config`] the layered configuration report,
-//! [`snapshot`] the versioned snapshot limits and provenance, and [`metrics`] a streaming error
-//! metric.
+//! Use [`data`] to check batches, [`config`] to inspect configuration resolution, [`metrics`] to
+//! score forecasts, and [`snapshot`] for format versions, size limits and producer information.
 //!
 //! # Features
 #![doc = document_features::document_features!()]
@@ -18,18 +17,22 @@ mod internal;
 pub mod metrics;
 pub mod snapshot;
 
-/// Concrete composition primitives needed by downstream model adapters.
+/// Building blocks for downstream model adapters.
 ///
-/// These exports are unstable composition API and may change in any release. They are the pieces a
-/// reinforcement-learning consumer needs to assemble its own agent around the models: the network
-/// modules and the mixed encoder's descriptor and parts, the latent samplers and continuation BCE,
-/// the two-hot codec with its transforms, and the legacy dynamics model sequence objective with its
-/// horizon diagnostic. The repository tests each export directly (`tests/unstable_api.rs`, not part
-/// of the package). The `try_new_compat` constructors validate positive dimensions, derived widths,
-/// and representable F32 parameter bytes before allocation; they do not impose a resource-admission
-/// budget. Callers remain responsible for tensor shapes and matching devices, except that
-/// `run_sequence`, `run_sequence_async` and `model_horizon_error` check their tensors' shapes from
-/// metadata. Synchronous helpers do not read tensor values back to validate them.
+/// This module also provides latent samplers, continuation loss, two-hot targets and transforms,
+/// and the legacy dynamics model sequence objective and horizon diagnostic. These exports and
+/// `from_parts` may change in any release.
+///
+/// The `try_new_compat` constructors check positive dimensions, derived widths and representable
+/// F32 parameter sizes before allocation. Callers set their own resource budgets.
+///
+/// Supply tensors with the expected shapes on matching devices.
+/// [`run_sequence`](crate::unstable::run_sequence),
+/// [`run_sequence_async`](crate::unstable::run_sequence_async) and
+/// [`model_horizon_error`](crate::unstable::model_horizon_error) check shapes from metadata.
+/// Their API docs describe the value readbacks during evaluation.
+///
+/// The repository tests each export in `tests/unstable_api.rs`, outside the published crate.
 pub mod unstable {
     pub use crate::distributions::{
         continue_bce, soft_latent_unimix, straight_through_unimix, straight_through_unimix_async,
