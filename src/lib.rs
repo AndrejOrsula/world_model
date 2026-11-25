@@ -1,12 +1,20 @@
-//! Experimental action-conditioned models on [Burn](https://burn.dev). Forecast observations
-//! with the latent dynamics model ([`dynamics`]), which also provides sequence losses and an
-//! optional fitter.
+//! Experimental models on [Burn](https://burn.dev). [`dynamics`] forecasts observations from
+//! actions. The dynamics model also provides sequence losses and optional fitting.
 //!
-//! Use [`data`] to check batches, [`config`] to inspect configuration resolution, [`metrics`] to
-//! score forecasts, and [`snapshot`] for format versions, size limits and producer information.
+//! See [`data`] for checked inputs, [`config`] for layered configuration, [`metrics`] for
+//! forecast scores, and [`snapshot`] for checkpoint formats.
 //!
 //! # Features
-#![doc = document_features::document_features!()]
+//!
+//! | Feature | Meaning |
+//! | --- | --- |
+//! | `flex` | Default single-threaded CPU backend. |
+//! | `training` | Burn autodiff, optimizers and standalone dynamics model fitting. |
+//! | `serde` | Configuration and action-schema serialization. |
+//! | `checkpoint` | Versioned inference snapshots. With `training`, also resumable trainer checkpoints. Implies `serde`. |
+//! | `simd` | SIMD Flex kernels. Numerical comparisons use declared tolerances. |
+//! | `rayon` | Parallel Flex kernels. Numerical comparisons use declared tolerances. |
+//! | `wgpu` | WGPU backend. Callers select the runtime device. |
 
 pub mod config;
 pub mod data;
@@ -19,12 +27,10 @@ pub mod snapshot;
 
 /// Building blocks for downstream model adapters.
 ///
-/// This module also provides latent samplers, continuation loss, two-hot targets and transforms,
-/// and the legacy dynamics model sequence objective and horizon diagnostic. These exports and
-/// `from_parts` may change in any release.
-///
-/// The `try_new_compat` constructors check positive dimensions, derived widths and representable
-/// F32 parameter sizes before allocation. Callers set their own resource budgets.
+/// Includes network layers, mixed encoders, latent samplers, losses, two-hot transforms, and
+/// dynamics model sequence objectives. That method and these exports may change in any release. The
+/// `try_new_compat` constructors check positive dimensions, derived widths and representable F32
+/// parameter sizes before allocation. Callers set their own resource budgets.
 ///
 /// Supply tensors with the expected shapes on matching devices.
 /// [`run_sequence`](crate::unstable::run_sequence),

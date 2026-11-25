@@ -33,7 +33,7 @@ const el = {
   backend: byId("backend-value"), updates: byId("updates-value"), rmse: byId("rmse-value"), persistence: byId("persistence-value"),
   trained: byId("trained-badge"), metricFootnote: byId("metric-footnote"), errorSummary: byId("error-summary"),
   teach: byId("teach-button"), teachSteps: byId("teach-steps"), cancel: byId("cancel-train"), progress: byId("training-progress"), progressFill: byId("progress-fill"), progressCopy: byId("progress-copy"),
-  restore: byId("restore-starter"), resetUntrained: byId("reset-untrained"), trainNote: byId("train-note"), commandAnnouncement: byId("command-announcement"),
+  restore: byId("restore-starter"), resetUntrained: byId("reset-untrained"), commandAnnouncement: byId("command-announcement"),
 };
 
 let client = null;
@@ -103,22 +103,19 @@ function setStatus(state, message) {
 function statusFromWorker(status) {
   if (!status || typeof status !== "object") return;
   lastStatus = status;
-  if (status.state === "loading") setStatus("loading", status.message || "Loading the world model…");
-  else if (status.state === "ready") setStatus("ready", status.message || "World model ready. Try a different motor command.");
-  else if (status.state === "training") setStatus("training", status.message || "Updating the model…");
-  else if (status.state === "error") setStatus("error", status.message || "The world model is unavailable right now. Try again.");
+  if (status.state === "loading") setStatus("loading", status.message || "Loading model…");
+  else if (status.state === "ready") setStatus("ready", status.message || "Model ready.");
+  else if (status.state === "training") setStatus("training", status.message || "Training…");
+  else if (status.state === "error") setStatus("error", status.message || "Model unavailable. Retry.");
   if (["ready", "training"].includes(status.state) && typeof status.trained === "boolean") {
     setModelStatus(status.trained, Number.isSafeInteger(status.updates) ? status.updates : null);
   }
 }
 
 function setModelStatus(trained, updates) {
-  el.trained.textContent = trained ? "Trained model" : "Untrained";
+  el.trained.textContent = trained ? "Trained" : "Untrained";
   el.trained.dataset.trained = String(trained);
   if (Number.isSafeInteger(updates) && updates >= 0) el.updates.textContent = updates.toLocaleString();
-  el.trainNote.textContent = trained
-    ? "This model has been trained. Updates shown come from the worker."
-    : "This model has fresh, untrained weights. Forecasts are not evidence of learned quality.";
 }
 
 function setReady(enabled) {
@@ -145,11 +142,11 @@ function render() {
     el.arenaTick.textContent = `T+${(currentStep * CONTROL_PERIOD_S).toFixed(2)} s`;
     el.play.setAttribute("aria-label", playback ? "Pause timeline" : "Play timeline");
     el.play.firstElementChild.textContent = playback ? "Ⅱ" : "▶";
-    el.runHint.textContent = `Showing ${forecastResult.backend} forecast · seed ${forecastResult.seed}.`;
-    el.arenaDescription.textContent = `Step ${currentStep} of ${forecastResult.horizon}, ${format(currentStep * CONTROL_PERIOD_S)} seconds. Shared measured tool position ${format(forecastResult.initial[0])} m, ${format(forecastResult.initial[1])} m. ${forecastResult.branches.map((branch) => {
+    el.runHint.textContent = `${forecastResult.backend} · seed ${forecastResult.seed}`;
+    el.arenaDescription.textContent = `Step ${currentStep} of ${forecastResult.horizon}. ${format(currentStep * CONTROL_PERIOD_S)} seconds. Start: x ${format(forecastResult.initial[0])} meters, y ${format(forecastResult.initial[1])} meters. ${forecastResult.branches.map((branch) => {
       const predicted = branch.predicted[Math.min(currentStep, branch.predicted.length - 1)];
       const truth = branch.truth[Math.min(currentStep, branch.truth.length - 1)];
-      return `${BRANCH_LABELS[branch.id]}: dynamics model predicts ${format(predicted[0])} m, ${format(predicted[1])} m; simulated robot reaches ${format(truth[0])} m, ${format(truth[1])} m.`;
+      return `${BRANCH_LABELS[branch.id]}. Model x ${format(predicted[0])} meters, y ${format(predicted[1])} meters. Simulator x ${format(truth[0])} meters, y ${format(truth[1])} meters.`;
     }).join(" ")}`;
   } else {
     el.timeline.disabled = true;
@@ -164,8 +161,8 @@ function render() {
     el.persistence.textContent = "—";
     if (lastStatus && ["ready", "training"].includes(lastStatus.state) && typeof lastStatus.trained === "boolean") setModelStatus(lastStatus.trained, lastStatus.updates);
     else { el.updates.textContent = "—"; el.trained.textContent = "Loading"; }
-    el.metricFootnote.textContent = "Metrics appear only after a real model response.";
-    el.runHint.textContent = "Run a forecast to compare the model with the simulated robot.";
+    el.metricFootnote.textContent = "RMSE appears after a forecast.";
+    el.runHint.textContent = "";
   }
   const errors = drawErrorChart(el.chart, forecastResult);
   const chartDescription = el.chart.querySelector("#chart-description");
@@ -176,13 +173,13 @@ function render() {
     el.updates.textContent = forecastResult.updates.toLocaleString();
     el.rmse.textContent = format(model, 3);
     el.persistence.textContent = format(baseline, 3);
-    el.errorSummary.textContent = errors ? `Mean state error · ${forecastResult.horizon} steps` : "No error data";
+    el.errorSummary.textContent = errors ? `Mean error · ${forecastResult.horizon} steps` : "No error data";
     chartDescription.textContent = errors
       ? `Mean Euclidean error across x, y, vx and vy for three branches over ${forecastResult.horizon} future steps. At step ${forecastResult.horizon}, the dynamics model mean is ${format(errors.model.at(-1), 3)} and the state-hold persistence mean is ${format(errors.persistence.at(-1), 3)}.`
       : "The worker response did not include usable state-error data.";
     el.metricFootnote.textContent = forecastResult.trained
-      ? "RMSE values average the three worker-reported branch results over this horizon."
-      : "Forecast uses fresh weights. The worker-reported errors describe this run only.";
+      ? "Each RMSE averages the three branches over this horizon."
+      : "Fresh weights. This run’s error does not measure learned quality.";
     setModelStatus(forecastResult.trained, forecastResult.updates);
     setReady(Boolean(client) && el.status.dataset.state !== "error");
   } else {
@@ -220,7 +217,7 @@ async function connect() {
   setReady(false);
   el.arenaEmpty.hidden = false;
   el.arenaEmpty.lastElementChild.textContent = "Preparing the arena…";
-  setStatus("loading", "Loading the world model…");
+  setStatus("loading", "Loading model…");
   try {
     const { createClient } = await import("./client.js");
     if (myGeneration !== generation) return;
@@ -228,15 +225,15 @@ async function connect() {
     client = nextClient;
     await nextClient.ready;
     if (myGeneration !== generation) { nextClient.dispose(); return; }
-    if (lastStatus?.state !== "error") setStatus("ready", "World model ready. Try a different push.");
+    if (lastStatus?.state !== "error") setStatus("ready", "Model ready.");
     setReady(true);
     el.arenaEmpty.hidden = true;
     await requestForecast();
   } catch (error) {
     if (myGeneration !== generation) return;
     console.error("world_model worker initialization failed", error);
-    setStatus("error", "The world model is unavailable right now. Check the model files, then try again.");
-    el.arenaEmpty.lastElementChild.textContent = "Model unavailable. Use Try again to reload.";
+    setStatus("error", "Could not load model. Check model files and retry.");
+    el.arenaEmpty.lastElementChild.textContent = "Model unavailable. Retry to reload.";
     el.arenaEmpty.hidden = false;
     setReady(false);
   }
@@ -250,11 +247,11 @@ async function requestForecast() {
   const myRevision = scenarioRevision;
   busy = true;
   setReady(false);
-  el.run.querySelector("span:first-child").textContent = "Calculating…";
+  el.run.querySelector("span:first-child").textContent = "Forecasting…";
   el.arenaEmpty.hidden = false;
-  el.arenaEmpty.lastElementChild.textContent = "Calculating the new scenario…";
-  setStatus("loading", "Comparing three futures…");
-  if (forecastResult) el.runHint.textContent = "Updating scenario; readout still shows the last completed forecast.";
+  el.arenaEmpty.lastElementChild.textContent = "Forecasting…";
+  setStatus("loading", "Forecasting…");
+  if (forecastResult) el.runHint.textContent = "Updating; showing last forecast.";
   try {
     const result = await client.forecast(request);
     if (myGeneration !== generation) return;
@@ -263,7 +260,7 @@ async function requestForecast() {
     lastRequest = request;
     currentStep = 0;
     el.arenaEmpty.hidden = true;
-    setStatus("ready", forecastResult.trained ? "Trained world model ready. Futures share the same observed state." : "Untrained model loaded. Results shown are real, but not evidence of learned forecasts.");
+    setStatus("ready", forecastResult.trained ? "Forecast ready." : "Forecast ready. Fresh weights do not show learned quality.");
     render();
   } catch (error) {
     if (myGeneration !== generation) return;
@@ -272,14 +269,14 @@ async function requestForecast() {
     forecastResult = null;
     render();
     el.arenaEmpty.hidden = false;
-    el.arenaEmpty.lastElementChild.textContent = "Forecast failed. Adjust the scenario or try again.";
-    setStatus("error", "The forecast failed. Check the worker status, then try again.");
+    el.arenaEmpty.lastElementChild.textContent = "Forecast failed. Retry.";
+    setStatus("error", "Forecast failed. Retry.");
     el.errorSummary.textContent = "Forecast unavailable";
     setReady(false);
   } finally {
     if (myGeneration === generation) {
       busy = false;
-      el.run.querySelector("span:first-child").textContent = "Fork futures";
+      el.run.querySelector("span:first-child").textContent = "Run forecast";
       setReady(Boolean(client) && el.status.dataset.state !== "error");
       if (myRevision !== scenarioRevision && el.status.dataset.state !== "error") requestTimer = setTimeout(requestForecast, 0);
     }
@@ -299,7 +296,7 @@ function showProgress(progress) {
 function clearTrainingProgress() {
   el.progress.hidden = true;
   el.progressFill.value = 0;
-  el.progressCopy.textContent = "Ready when you are";
+  el.progressCopy.textContent = "Ready";
 }
 
 function scheduleForecast() {
@@ -308,7 +305,7 @@ function scheduleForecast() {
   if (client && forecastResult) {
     el.share.disabled = true;
     el.export.disabled = true;
-    el.runHint.textContent = "Scenario changed; the readout shows the last completed forecast until the new one arrives.";
+    el.runHint.textContent = "Scenario changed; showing last forecast.";
   }
   if (!client || busy || el.status.dataset.state === "error") return;
   requestTimer = setTimeout(() => requestForecast(), 170);
@@ -426,13 +423,13 @@ async function copyShare() {
   const url = new URL(location.href);
   url.hash = encodeScenario(scenario());
   const text = url.toString();
-  if (text.length > MAX_SHARE_LENGTH) { setStatus("error", "This scenario link is too long to share."); return; }
+  if (text.length > MAX_SHARE_LENGTH) { setStatus("error", "Link too long to share."); return; }
   try {
     await navigator.clipboard.writeText(text);
-    el.runHint.textContent = "Scenario link copied. It recreates the controls and seed.";
+    el.runHint.textContent = "Scenario link copied.";
   } catch {
     history.replaceState(null, "", url);
-    el.runHint.textContent = "Scenario link is in the address bar. Copy it to share.";
+    el.runHint.textContent = "Link in address bar. Copy to share.";
   }
 }
 
@@ -456,21 +453,20 @@ async function teach() {
   el.cancel.hidden = false;
   el.progress.hidden = false;
   el.progressFill.value = 0;
-  el.progressCopy.textContent = "Starting real optimizer updates…";
-  setStatus("training", "Training the dynamics model on freshly simulated gantry pick-and-place moves…");
+  el.progressCopy.textContent = "Starting…";
+  setStatus("training", "Training on simulated gantry moves…");
   try {
     const steps = clamp(Math.trunc(asNumber(el.teachSteps, 10)), 1, 20);
     const outcome = await client.teach({ steps });
     if (myGeneration !== generation) return;
     if (outcome && Number.isSafeInteger(outcome.updates) && outcome.updates >= 0) el.updates.textContent = outcome.updates.toLocaleString();
     el.progressFill.value = 100;
-    el.progressCopy.textContent = "Training complete. Forecasting the same scenario…";
+    el.progressCopy.textContent = "Training complete. Forecasting…";
     lastStatus = null;
-    setStatus("ready", "Training finished. Comparing the updated model…");
+    setStatus("ready", "Training complete. Updating forecast…");
     busy = false;
     await requestForecast();
     if (myGeneration !== generation) return;
-    el.trainNote.textContent = "Training outcome and update count came from the worker.";
   } catch (error) {
     if (error?.canceled || error?.name === "AbortError") {
       if (error?.canceled && cancelCompletion) {
@@ -481,13 +477,13 @@ async function teach() {
         if (myGeneration !== generation) return;
       }
       if (el.status.dataset.state !== "error") {
-        setStatus("ready", "Training cancelled. Completed updates remain in the model.");
+        setStatus("ready", "Training canceled. Updates kept.");
       }
-      el.progressCopy.textContent = "Cancelled. Completed updates are kept.";
+      el.progressCopy.textContent = "Canceled. Updates kept.";
     } else {
       if (myGeneration !== generation) return;
       console.error("world_model training failed", error);
-      setStatus("error", "Training stopped before completion. Try again or restore the starter.");
+      setStatus("error", "Training failed. Retry or restore starter.");
       el.progressCopy.textContent = error?.message || "Training failed.";
     }
   } finally {
@@ -508,7 +504,7 @@ async function resetModel(trained) {
   busy = true;
   setReady(false);
   stopPlayback();
-  setStatus("loading", trained ? "Restoring the trained starter…" : "Resetting to fresh untrained weights…");
+  setStatus("loading", trained ? "Restoring starter…" : "Resetting to untrained weights…");
   try {
     await client.resetModel({ trained });
     clearTrainingProgress();
@@ -517,11 +513,11 @@ async function resetModel(trained) {
     forecastResult = validateForecastResult(result, replayRequest);
     lastRequest = replayRequest;
     currentStep = 0;
-    setStatus("ready", trained ? "Trained starter restored." : "Model reset. This model is untrained.");
+    setStatus("ready", trained ? "Starter restored." : "Reset to untrained weights.");
     render();
   } catch (error) {
     console.error("world_model reset failed", error);
-    setStatus("error", "The model could not be reset. Reload the worker and try again.");
+    setStatus("error", "Reset failed. Retry.");
   } finally {
     busy = false;
     setReady(Boolean(client) && el.status.dataset.state !== "error");
@@ -567,7 +563,7 @@ el.cancel.addEventListener("click", () => {
   el.cancel.disabled = true;
   el.cancel.textContent = "Canceling…";
   el.progressCopy.textContent = "Canceling after the current update…";
-  setStatus("training", "Finishing the current optimizer update…");
+  setStatus("training", "Finishing update…");
   cancelCompletion = new Promise((resolve) => { cancelStatusWaiter = resolve; });
 });
 el.restore.addEventListener("click", () => resetModel(true));

@@ -1,26 +1,14 @@
-//! The dynamics model network and the teacher-forced recursion every dynamics model objective
-//! shares.
+//! Dynamics model network and shared teacher-forced loss passes.
 //!
-//! [`Dynamics`] is the latent dynamics model: a deterministic GRU state
-//! `h` plus a grouped-categorical stochastic latent `z` (the prior predicts `z` from `h`, the
-//! posterior from `h` and the encoded observation), with a decoder and action-conditioned reward
-//! and continuation heads. [`teacher_forced`] is the legacy-batch posterior pass, whose mask only
-//! weights losses: the v1 model's sequence loss takes reconstruction and KL from it through
-//! [`sequence_reconstruction_kl`], and `super::sequence_objective` adds the reward and
-//! continuation heads per step and its overshoot pass. [`reconstruction_kl`] is the v1
-//! transition objective, whose mask marks padding, with episode resets and device sampling. Both
-//! run one step body, `teacher_pass`, under a `StepPolicy` that names each contract.
+//! [`Dynamics`] combines a deterministic GRU state `h` with grouped-categorical latent `z`. The
+//! prior predicts from `h`, and the posterior from `h` and encoded observations. Decoder, reward
+//! and continuation heads read `[h, z]` or `[h, z, a]`. [`teacher_forced`] serves sequence losses.
+//! [`reconstruction_kl`] serves the transition objective with padding and episode resets.
 //!
-//! START-STATE CONVENTION (`h_0 = 0`), crate-wide and load-bearing. Every recursion over the
-//! dynamics model — the teacher-forced pass here, the legacy overshoot pass and
-//! [`model_horizon_error`](crate::unstable::model_horizon_error) diagnostic, the v1 model's observe
-//! and forecast paths, and Oniro's acting, imagination-root and resident-collector recursions that
-//! migrate onto this crate — reads its first posterior at the zero recurrent state and only then
-//! advances `h_{t+1} = GRU(z_t, a_t; h_t)`. The convention is about where a recursion begins, not
-//! where imagination starts from: an imagination root is a mid-episode state at recurrent depth
-//! `min(t, imag_root_prefix)`, and the recursion that recovers it still starts at `h = 0`, at the
-//! prefix's first row. Resident collectors reset recurrent state with a multiplicative mask
-//! (`h.mul(keep)`), which represents zero and no other initial state.
+//! Every dynamics model recursion starts at `h_0 = 0`. It reads the first posterior at zero, then
+//! advances `h_{t+1} = GRU(z_t, a_t; h_t)`. This applies to
+//! [`model_horizon_error`](crate::unstable::model_horizon_error) and to mid-episode imagination
+//! roots recovered from their prefix.
 
 use std::collections::HashSet;
 
@@ -77,7 +65,6 @@ pub struct DynamicsConfig {
     /// with `pixel`; `None` (the default) leaves the encoder to `pixel`.
     pub mixed: Option<Vec<ObservationPart>>,
 
-    // --- Optional variants: each option defaults to the original behaviour -----------
     /// Unimix: mix this fraction of a uniform categorical into the latent's softmax
     /// (`(1-u)·softmax + u/classes`), to keep the prior from collapsing.
     /// `0.0` (default) = the original pure softmax (byte-identical).
@@ -183,13 +170,8 @@ impl DynamicsConfig {
         }
     }
 
-    /// The symlog two-hot reward codec when the categorical head is enabled
-    /// (`reward_bins >= 2`), else `None` (the scalar head). Cheap + deterministic +
-    /// host-side, so it is rebuilt at each call site rather than stored in the
-    /// `#[derive(Module)]` [`Dynamics`]. The sequence objective
-    /// ([`run_sequence`](crate::unstable::run_sequence)) uses it to encode reward targets for the
-    /// categorical head, and config resolution uses it to reject unrepresentable grids. The scalar
-    /// head uses no codec.
+    /// Symlog two-hot codec when `reward_bins >= 2`, else `None` for the scalar head. The sequence
+    /// objective ([`run_sequence`](crate::unstable::run_sequence)) encodes categorical targets.
     ///
     /// # Errors
     ///
@@ -200,8 +182,6 @@ impl DynamicsConfig {
             .then(|| Twohot::try_new(self.reward_bins, self.reward_symlog_range))
             .transpose()
     }
-
-    // Reward-head compatibility is resolved by the consumer.
 }
 
 /// Latent dynamics model (deterministic GRU state + grouped
@@ -261,8 +241,6 @@ impl Dynamics {
             prior: Mlp::new(h, h, widths.latent, device),
             posterior: Mlp::new(widths.posterior_input, h, widths.latent, device),
             decoder: Mlp::new(widths.decoder_input, h, config.obs_dim, device),
-            // Reward and continuation are paired with the current replay tuple `(s_t, a_t, r_t,
-            // c_t)`, so their input includes the action executed from the current latent state.
             reward: Mlp::new(widths.head_input, h, config.reward_out_dim(), device),
             continue_head: Mlp::new(widths.head_input, h, 1, device),
         })
@@ -645,27 +623,20 @@ pub(crate) struct TeacherStep {
     pub(crate) mask: Tensor<1>,
 }
 
-/// The mask contract and draw source of one teacher-forced pass. [`teacher_pass`] runs the step
-/// body both contracts share (prior, posterior, straight-through sample, decoder, masked
-/// reconstruction and KL); a variant fixes where they differ: resets, the feature row the
-/// posterior reads, the source of the sample's uniforms, and the recurrent update. Both start
-/// from `h_0 = 0` and apply the GRU `steps - 1` times. Each variant keeps the operation order,
-/// and so the float association and draw order, that its recorded oracles pin.
+/// Mask, reset, and sampling contracts for the shared teacher-forced pass. Both policies start at
+/// `h_0 = 0` and apply the GRU `steps - 1` times. Their operation and draw order is significant.
 enum StepPolicy<'a> {
-    /// Legacy contract ([`teacher_forced`]): the mask is a loss weight, not padding. Nothing resets
-    /// the state, so callers must supply single-episode windows; every row, masked or not, feeds
-    /// its caller feature to the posterior, samples through
-    /// [`distributions::straight_through_unimix`] with one `uniform` call per batch row and latent
-    /// group, and advances the GRU. `latent` is the checked `groups * classes`.
+    /// The legacy contract uses the mask only to weight losses. Every row feeds the posterior,
+    /// samples through [`distributions::straight_through_unimix`] once per batch row and latent
+    /// group, and advances state. Callers supply single-episode windows. `latent` is checked
+    /// `groups * classes`.
     LossWeight {
         uniform: &'a mut dyn FnMut() -> f32,
         latent: usize,
     },
-    /// Padding contract ([`reconstruction_kl`]): the mask marks valid rows. The state is zeroed
-    /// before each valid row marked in `reset_before_current`; an invalid row's feature is
-    /// multiplied by zero, so a caller holding non-finite padding selects it away first, and its
-    /// state is carried over unchanged. The sample draws `draw_count` device uniforms from
-    /// `noise` at each step, addressed by the step index.
+    /// The padding contract uses the mask for valid rows. Reset state before valid rows marked in
+    /// `reset_before_current`. Invalid rows zero their feature and preserve state. Draw
+    /// `draw_count` device uniforms per step, addressed by the step index.
     Padding {
         reset_before_current: &'a Tensor<2>,
         noise: Noise,
@@ -673,13 +644,10 @@ enum StepPolicy<'a> {
     },
 }
 
-/// The teacher-forced pass shared by `sequence_objective::run_sequence` and
-/// [`sequence_reconstruction_kl`]: posterior every step from `h_0 = 0`, one straight-through
-/// sample per step, and the GRU advanced `steps - 1` times, every row included; the mask weights
-/// the losses only (see [`StepPolicy::LossWeight`]). Returns the masked reconstruction and KL
-/// sums. After each step's reconstruction and before its KL, `on_step` sees the step's state,
-/// action and mask, so a caller can add heads without a second pass; the core itself passes
-/// `|_| Ok(())`. `latent` is the checked `groups * classes`; shapes are the caller's to check.
+/// Shared sequence-loss pass. Reads a posterior and draws once per row and group at every step,
+/// advances the GRU `steps - 1` times, and returns masked reconstruction and KL sums. The mask
+/// weights losses only. `on_step` receives state, action, and mask after reconstruction and before
+/// KL. `latent` is checked `groups * classes`. Callers check shapes.
 pub(crate) fn teacher_forced(
     model: &Dynamics,
     config: &DynamicsConfig,
@@ -853,17 +821,10 @@ fn teacher_pass(
     Ok((recon, kl))
 }
 
-/// Reconstruction and KL of the legacy sequence objective, valid-step normalised: the
-/// teacher-forced pass of `sequence_objective::run_sequence` without the reward and continuation
-/// heads, and without the overshoot pass, which predicts nothing when its warmup covers every
-/// step.
-///
-/// Draws exactly as `sequence_objective::run_sequence`: one `uniform` call per batch row and
-/// latent group at every step, masked rows included, so the caller's random stream is unchanged.
-/// `valid` is the mask's sum, at least 1, held by the caller on the host; a binary mask sums
-/// exactly in any order, so it equals the device sum the sequence objective reads back. This uses
-/// the legacy loss-weight recurrence, which carries state through every row; callers must provide
-/// single-episode windows.
+/// Valid-step-normalized reconstruction and KL for the sequence objective, without reward,
+/// continuation, or overshoot terms. Draws once per row and latent group at every step, including
+/// masked rows. `valid` is the positive mask sum supplied by the caller. State advances through
+/// every row, so callers must provide single-episode windows.
 ///
 /// # Errors
 ///
@@ -896,11 +857,9 @@ pub(crate) fn sequence_reconstruction_kl(
     Ok((recon.mul_scalar(1.0 / valid), kl.mul_scalar(1.0 / valid)))
 }
 
-/// V1 standalone objective over prepared transitions: current-observation reconstruction plus
-/// balanced KL, with keyed or compatibility device sampling. This stays separate from the legacy
-/// learner's reward, continuation, and prior-overshooting terms. `reset_before_current`
-/// (`[batch, steps]`) zeroes the recurrent state before each valid row that starts an episode;
-/// invalid rows neither read features nor advance the state (see [`StepPolicy::Padding`]).
+/// The transition objective computes current-observation reconstruction and balanced KL with
+/// device sampling. `reset_before_current` (`[batch, steps]`) resets state before each valid
+/// episode-start row. Invalid rows neither read features nor advance state.
 pub(crate) fn reconstruction_kl(
     model: &Dynamics,
     config: &DynamicsConfig,

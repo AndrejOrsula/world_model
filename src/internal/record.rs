@@ -4,10 +4,10 @@
 use std::collections::BTreeMap;
 
 #[cfg(feature = "training")]
-use burn::tensor::Bytes;
+use burn::store::burn_pack::{Reader, Tensor, Writer};
+use burn::store::{ModuleSnapshot, SafetensorsStore, SafetensorsStoreError};
 #[cfg(feature = "training")]
-use burn_pack::{Reader, Tensor, Writer};
-use burn_store::{ModuleSnapshot, SafetensorsStoreError};
+use burn::tensor::Bytes;
 
 #[cfg(feature = "training")]
 use crate::error::SnapshotError;
@@ -175,8 +175,6 @@ pub(crate) fn save_weights<M>(module: &M) -> Result<Vec<u8>, SafetensorsStoreErr
 where
     M: ModuleSnapshot,
 {
-    use burn_store::SafetensorsStore;
-
     let mut store = SafetensorsStore::from_bytes(None).clear_metadata();
     module.save_into(&mut store)?;
     store.get_bytes()
@@ -187,8 +185,6 @@ pub(crate) fn load_weights<M>(module: &mut M, bytes: Vec<u8>) -> Result<bool, Sa
 where
     M: ModuleSnapshot,
 {
-    use burn_store::SafetensorsStore;
-
     let mut store = SafetensorsStore::from_bytes(Some(bytes));
     let applied = module.load_from(&mut store)?;
     Ok(applied.missing.is_empty() && applied.errors.is_empty() && applied.unused.is_empty())

@@ -1,5 +1,4 @@
-//! Layered configuration fields, their resolution provenance, and options shared by model
-//! families.
+//! Layered model configuration, resolution provenance, and shared options.
 
 use crate::data::ActionSchema;
 use crate::error::ConfigError;
@@ -8,11 +7,9 @@ use crate::internal::random::NoiseKey;
 #[derive(Clone, Debug, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
-/// One layer's operation for a configuration field.
-///
-/// Layers are applied in slice order. `Inherit` leaves the value and provenance from the
-/// previous layer unchanged; each other variant replaces both. The field's resolver determines
-/// whether `ResetDefault` and `Clear` are accepted and what value they produce.
+/// Operation on a field in one configuration layer. Layers apply in slice order.
+/// `Inherit` preserves the previous value and provenance. Other variants replace both.
+/// The resolver defines how reset and clear behave.
 pub enum Field<T> {
     /// Keep the value and provenance established by defaults or earlier layers.
     #[default]
@@ -25,15 +22,10 @@ pub enum Field<T> {
     Clear,
 }
 
-/// One component of a packed mixed observation, in packing order.
-///
-/// A family's `mixed` configuration field lists the components of its flat observation row end
-/// to end: a `State` part is `dim` raw values and a `Pixels` part is one flattened
-/// `channels × height × width` image in CHW order. Offsets follow from the order, and the widths
-/// must sum to the configured observation width. Each part has its own encoder branch (an MLP
-/// for state, the convolutional encoder for pixels), fused into one latent feature vector.
-/// Selecting a mixed encoder adds a `mixed` member to the model's semantic identity; models
-/// without one keep their identity unchanged.
+/// Component of a packed observation. State parts contain `dim` values. Pixel parts contain a
+/// flattened CHW image. Parts pack in order, and their widths must sum to the observation width.
+/// Each part uses its own encoder branch. The branches fuse into one latent vector. Mixed
+/// encoders add `mixed` to semantic identity. Configurations without one retain their identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(
     feature = "serde",
@@ -49,30 +41,27 @@ pub enum ObservationPart {
     },
     /// One flattened image in CHW order.
     Pixels {
-        /// Channel count, the outermost CHW axis; resolution requires it to be positive.
+        /// Positive outermost CHW dimension.
         channels: usize,
-        /// Image rows, the middle CHW axis; resolution requires it to be positive.
+        /// Positive middle CHW dimension.
         height: usize,
-        /// Image columns, the innermost CHW axis; resolution requires it to be positive.
+        /// Positive innermost CHW dimension.
         width: usize,
     },
 }
 
-/// Select parameter initialization for a model-family build.
+/// Parameter initialization for a model-family build.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Init {
     /// Burn's historical initializers and backend RNG behavior.
     Compat,
-    /// Host-generated parameter values addressed by parameter path and flat index.
+    /// Host-generated values keyed by parameter path and flat index.
     Keyed(NoiseKey),
 }
 
-/// Identifies the source of a field's final resolution operation.
-///
-/// `Default` means no layer supplied a non-inherited operation. `Layer` contains the
-/// zero-based index in the slice passed to the resolver; later non-inherited operations replace
-/// earlier ones and their provenance.
+/// Source of a field's final resolution operation. `Default` means every layer inherited.
+/// `Layer` is the zero-based index of the last non-inherited operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ConfigOrigin {
@@ -82,10 +71,8 @@ pub enum ConfigOrigin {
     Layer(usize),
 }
 
-/// Describes the final operation recorded for a resolved configuration field.
-///
-/// `Default` indicates that every layer inherited. Other variants identify the last
-/// non-inherited operation, even when `ResetDefault` or `Clear` leaves the field unset.
+/// Final operation on a resolved field. `Default` means every layer inherited. Other variants
+/// identify the last operation, even if reset or clear leaves the value unset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FieldOperation {
@@ -99,11 +86,7 @@ pub enum FieldOperation {
     Clear,
 }
 
-/// Provenance for one field processed by a configuration resolver.
-///
-/// An entry is recorded for every field reached on successful resolution, including fields
-/// whose resolved value is unset. Its origin and operation describe the final layer operation,
-/// or the resolver's starting value when all layers inherit.
+/// Provenance for a field reached during successful resolution, including unset fields.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ResolutionEntry {
@@ -125,17 +108,17 @@ impl ResolutionEntry {
         }
     }
 
-    /// The resolver's name for this field.
+    /// Resolver field name.
     pub fn field(&self) -> &'static str {
         self.field
     }
 
-    /// The final non-inherited operation, or [`FieldOperation::Default`] if none was applied.
+    /// Final non-inherited operation, or [`FieldOperation::Default`].
     pub fn operation(&self) -> FieldOperation {
         self.operation
     }
 
-    /// The source of the final operation; layer indices are zero-based.
+    /// Source of the final operation. Layer indices start at zero.
     pub fn origin(&self) -> ConfigOrigin {
         self.origin
     }
@@ -146,10 +129,8 @@ impl ResolutionEntry {
     }
 }
 
-/// Provenance for the fields processed during a successful configuration resolution.
-///
-/// Entries follow the resolver's field declaration order. The report describes resolution
-/// operations, not field values: a field can have an entry even when its value is unset.
+/// Provenance for fields processed during successful resolution, in declaration order. Entries
+/// describe operations, not values, so an unset field can still have one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ResolutionReport {
@@ -158,7 +139,7 @@ pub struct ResolutionReport {
 }
 
 impl ResolutionReport {
-    /// Builds a provenance report with the defaults version used by its resolver.
+    /// Build a report with the resolver's defaults version.
     pub(crate) fn new(entries: Vec<ResolutionEntry>, defaults_version: &'static str) -> Self {
         Self {
             entries,
@@ -166,32 +147,27 @@ impl ResolutionReport {
         }
     }
 
-    /// The provenance of `field`, or `None` when the family declares no such field. A report
-    /// holds one entry per declared field (at most twelve), in declaration order, so a scan is
-    /// cheaper than any index.
+    /// Provenance for `field`, or `None` if the family does not declare it.
     pub fn entry(&self, field: &str) -> Option<&ResolutionEntry> {
         self.entries.iter().find(|entry| entry.field == field)
     }
 
-    /// The source of `field`'s final operation, or `None` if the report has no such field.
+    /// Source of `field`'s final operation, or `None` if absent.
     pub fn origin(&self, field: &str) -> Option<ConfigOrigin> {
         self.entry(field).map(ResolutionEntry::origin)
     }
 
-    /// The final operation for `field`, or `None` if the report has no such field.
+    /// Final operation for `field`, or `None` if absent.
     pub fn operation(&self, field: &str) -> Option<FieldOperation> {
         self.entry(field).map(ResolutionEntry::operation)
     }
 
-    /// Every recorded field entry, in the family's declaration order.
+    /// Entries in declaration order.
     pub fn fields(&self) -> &[ResolutionEntry] {
         &self.entries
     }
 
-    /// Version label for the defaults and resolution contract used to build this report.
-    ///
-    /// The label is supplied by the resolving configuration family. It identifies that
-    /// family's defaults contract; it does not version this report's serialized form.
+    /// Version label for the resolver's defaults contract, not this report's serialized form.
     pub const fn defaults_version(&self) -> &'static str {
         self.defaults_version
     }
@@ -336,8 +312,7 @@ pub(crate) fn validate_action_schema(
         return Ok(());
     };
 
-    // `width()` is the lower-bound length for continuous schemas. Check shape before scanning
-    // bounds or trimming labels, as both family resolvers did before sharing this helper.
+    // `width()` is the lower-bound length. Check metadata lengths before scanning values.
     let metadata_is_valid = upper_bounds.len() == action_dim
         && units.len() == action_dim
         && lower_bounds

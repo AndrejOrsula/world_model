@@ -43,7 +43,7 @@ impl Model {
         }
         Ok(())
     }
-    /// The binding new carries and posteriors record for this model on `device`.
+    /// Binding recorded by carries and posteriors created on `device`.
     pub(super) fn binding(&self, device: &Device) -> Binding {
         Binding {
             revision: self.revision,
@@ -59,8 +59,7 @@ impl Model {
     pub(super) fn check_posterior(&self, posterior: &Posterior) -> Result<(), ModelError> {
         self.check_binding(&posterior.binding)
     }
-    /// Checks the model binding a carry or posterior records: weight revision, semantic
-    /// identity, configuration digest, device and autodiff mode, in that order.
+    /// Check revision, semantic identity, config digest, device and autodiff mode, in order.
     fn check_binding(&self, binding: &Binding) -> Result<(), ModelError> {
         let Binding {
             revision,
@@ -90,8 +89,7 @@ impl Model {
     pub(crate) fn inner(&self) -> &Dynamics {
         &self.inner
     }
-    /// The device of the model's parameters, read from one encoder weight (see
-    /// `LatentEncoder::device`).
+    /// Parameter device, read from an encoder weight.
     pub(crate) fn device(&self) -> Device {
         self.inner.encoder.device()
     }

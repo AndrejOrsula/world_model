@@ -22,14 +22,16 @@ checkpoint = ["world_model/checkpoint"]
 
 [dependencies]
 burn = { version = "=0.22.1", default-features = false, features = ["std"] }
-getrandom = { version = "=0.4.3", features = ["wasm_js"] }
-rand = "0.10.3"
+rand = "0.10.4"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
 sha2 = "=0.11.1"
-wasm-bindgen = "=0.2.129"
-wasm-bindgen-futures = "=0.4.79"
 world_model = { path = "../..", default-features = false, features = ["flex", "training", "checkpoint"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "=0.4.3", features = ["wasm_js"] }
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "=0.4.80"
 
 [lints.rust]
 unsafe_code = "forbid"

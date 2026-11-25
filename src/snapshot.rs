@@ -4,28 +4,16 @@ use crate::internal::random::NoiseKey;
 #[cfg(all(feature = "training", feature = "checkpoint"))]
 use crate::internal::random::StreamId;
 
-/// Burn release this crate links, recorded as producer provenance in every snapshot.
+/// Burn version recorded in snapshot provenance.
 ///
-/// Inference manifests record it as `producer.burn_version` and trainer manifests as
-/// `optimizer.burn_version`. The version 1 trainer parser accepts no other value; the dynamics
-/// model inference parser accepts the versions in [`ACCEPTED_INFERENCE_PRODUCERS`], which always
-/// include this one.
+/// Dynamics model inference accepts this and [`ACCEPTED_INFERENCE_PRODUCERS`].
 pub const BURN_VERSION: &str = "0.22.1";
 
-/// Burn releases whose dynamics model inference snapshots this build accepts as
-/// `producer.burn_version`.
+/// Exact Burn versions accepted as dynamics model inference producers.
 ///
-/// An explicit list, never a range, compared by exact string equality: it always contains
-/// [`BURN_VERSION`], and each older release in it was admitted with the cross-version evidence that
-/// the repository's supported-producer policy requires: a committed inference fixture written by
-/// that release whose single-threaded Flex outputs are bit-identical under this build. Trainer
-/// snapshots are not covered: their `burnpack` optimizer record has no cross-version guarantee, so
-/// `optimizer.burn_version` must equal [`BURN_VERSION`]. CI checks that the list names
-/// [`BURN_VERSION`] once and is unique and sorted ascending by version.
-///
-/// `0.22.0` was admitted with the Burn 0.22.1 upgrade: the repository's `burn-0.22.0` inference
-/// fixture loads under this build with outputs bit-identical to its recorded `x86_64-fma` and
-/// `aarch64-neon` goldens.
+/// Matching uses exact strings. The list includes [`BURN_VERSION`]. Each older version has a
+/// committed fixture whose single-thread Flex output matches its recorded goldens. Optimizer
+/// records have no cross-version guarantee.
 pub const ACCEPTED_INFERENCE_PRODUCERS: &[&str] = &["0.22.0", BURN_VERSION];
 
 const DEFAULT_MAX_WEIGHTS_BYTES: usize = 1024 * 1024 * 1024;
@@ -46,11 +34,7 @@ pub enum SnapshotKind {
     Trainer,
 }
 
-/// Stable format identity available even when serialization codecs are disabled.
-///
-/// A descriptor identifies a model family, payload kind, and format version. The fields are
-/// private so callers can use the supported constants without constructing unsupported
-/// combinations.
+/// Snapshot family, payload kind, and format version, available without codecs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct SnapshotDescriptor {
@@ -102,11 +86,7 @@ impl SnapshotDescriptor {
 }
 
 #[cfg(feature = "checkpoint")]
-/// Validated inference snapshot manifest and weights payload.
-///
-/// The manifest is JSON and the weights are the opaque serialized model payload. Public
-/// ingestion validates the manifest, payload metadata, digest, and configured byte limit before
-/// constructing this container.
+/// Validated dynamics model inference manifest and weights payload.
 #[derive(Clone, Debug)]
 pub struct Checkpoint {
     pub(crate) manifest: String,
@@ -115,11 +95,7 @@ pub struct Checkpoint {
 
 #[derive(Clone, Debug)]
 #[cfg(all(feature = "training", feature = "checkpoint"))]
-/// Validated trainer snapshot manifest and optimizer payload.
-///
-/// The manifest is JSON and the optimizer bytes contain the serialized trainer state. Public
-/// ingestion validates the manifest, payload length and digest, and configured byte limit before
-/// constructing this container.
+/// Validated trainer manifest and optimizer payload.
 pub struct TrainerCheckpoint {
     pub(crate) manifest: String,
     pub(crate) optimizer: Vec<u8>,
@@ -127,21 +103,14 @@ pub struct TrainerCheckpoint {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-/// Maximum payload sizes accepted when loading snapshots.
+/// Caller-configurable snapshot payload limits in bytes. Defaults are 1 GiB for weights and 3 GiB
+/// for optimizer data.
 ///
-/// Both values are byte counts: `max_weights_bytes` applies to inference weights and
-/// `max_optimizer_bytes` applies to trainer optimizer data. Defaults are 1 GiB and 3 GiB,
-/// respectively. These limits do not change snapshot contents or serialized formats.
-///
-/// The weights byte limit is also the only bound on the total element count. Each tensor is
-/// capped on its own (rank 8, 256 Mi elements, at most 100,000 tensors), and every tensor's data
-/// must lie inside the payload as F32, so the default 1 GiB admits at most 256 Mi elements in
-/// total. Raising `max_weights_bytes` raises the total, and the memory a load needs, in proportion.
-///
-/// Restoring a trainer checkpoint rebinds its optimizer record to the new model's parameters by
-/// writing a rewritten copy beside the original, so peak memory includes two copies of the
-/// optimizer payload, up to twice `max_optimizer_bytes`. Lower that limit on memory-constrained
-/// hosts.
+/// `max_weights_bytes` caps serialized inference weights. `max_optimizer_bytes` caps trainer data.
+/// Weights are F32. Each tensor has rank ≤8 and ≤256 Mi elements, with at most 100,000 tensors.
+/// The weights byte limit also bounds aggregate elements. Trainer restore rewrites optimizer
+/// parameter IDs while keeping the original record, so optimizer payload memory can reach twice
+/// `max_optimizer_bytes`. Model allocation and load overhead can use additional memory.
 pub struct SnapshotLimits {
     /// Maximum inference weights payload size, in bytes.
     pub max_weights_bytes: usize,
@@ -175,9 +144,7 @@ impl SnapshotLimits {
     }
 }
 
-/// Keyed trainer random state returned by a checkpoint restore.
-///
-/// The serialized representation is validated against the supported algorithm and versions.
+/// Key and stream cursors restored from a trainer checkpoint.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 #[cfg(all(feature = "training", feature = "checkpoint"))]
@@ -188,10 +155,8 @@ pub struct RngSnapshot {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg(all(feature = "training", feature = "checkpoint"))]
-/// Position of one keyed random stream in a trainer checkpoint.
-///
-/// The stream and stream ID select the random substream; `next_counter` records the counter to
-/// use for its next draw when training resumes.
+/// Position of a keyed random stream. The `stream` and `id` fields select the substream.
+/// `next_counter` gives its next draw counter.
 pub struct StreamCursor {
     pub(crate) stream: TrainerStream,
     pub(crate) id: StreamId,

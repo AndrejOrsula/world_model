@@ -1,19 +1,9 @@
-//! Symlog + two-hot value encoding (a robust value head). The critic
-//! predicts a categorical distribution over a fixed grid of bins placed in
-//! *symlog* space; a scalar target `y` is encoded as a two-hot vector over its two
-//! nearest bins, and the predicted value is read back as `symexp` of the
-//! distribution's expected bin coordinate. This decouples value learning from the
-//! reward/return magnitude (symlog compresses large values) and turns the
-//! regression into a well-behaved classification (cross-entropy on the two-hot
-//! target), which is markedly more stable than MSE on a raw scalar.
-//!
-//! All host-side and deterministic — no RNG, no backend dependence — so it does
-//! not perturb the seeded init stream. The differentiable cross-entropy itself is
-//! assembled by the caller from `log_softmax(logits)` and the two-hot target
-//! tensor built here.
+//! Two-hot value codec on an evenly spaced symlog grid. Scalar targets spread across neighboring
+//! bins. Distributions decode with `symexp` of the expected grid coordinate. The host-side codec
+//! is deterministic and uses no RNG. Callers compute differentiable cross-entropy from
+//! `log_softmax(logits)` and the encoded target.
 
-/// `symlog(x) = sign(x) * ln(|x| + 1)` — a smooth, invertible compression that is
-/// near-linear around 0 and logarithmic in the tails.
+/// `symlog(x) = sign(x) * ln(|x| + 1)`, near-linear around zero and logarithmic in the tails.
 pub fn symlog(x: f32) -> f32 {
     x.signum() * x.abs().ln_1p()
 }
@@ -27,12 +17,10 @@ pub fn symexp(x: f32) -> f32 {
     x.signum() * x.abs().min(MAX_FINITE_INPUT).exp_m1()
 }
 
-/// A two-hot codec over `bins` evenly-spaced coordinates in symlog space spanning
-/// `[-range, range]`.
+/// Two-hot codec over `bins` evenly spaced symlog coordinates spanning `[-range, range]`.
 ///
-/// `try_new` accepts grids whose indices and coordinates are representable in `f32`,
-/// and whose endpoints have a finite inverse symlog. `new` panics when these conditions
-/// do not hold.
+/// `try_new` requires representable indices and coordinates and endpoints with finite inverse
+/// symlog. `new` panics if these conditions fail.
 #[derive(Clone, Debug)]
 pub struct Twohot {
     coords: Vec<f32>,

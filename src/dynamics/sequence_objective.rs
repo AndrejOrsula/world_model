@@ -1,12 +1,7 @@
-//! The full dynamics model sequence objective, implemented over [`super::core`].
-//!
-//! [`run_sequence`] is Oniro's five-term training loss over aligned `T`-row windows: the shared
-//! teacher-forced pass with reward and continuation heads added per step, then a free-running
-//! overshoot pass. [`run_sequence`] remains available through [`crate::unstable`] as an adapter
-//! for callers that provide raw tensors. The stable
-//! [`super::model::Model::sequence_objective_losses`] method uses this implementation;
-//! [`model_horizon_error`] remains an unstable open-loop diagnostic. The recorded oracle below
-//! pins the implementation's random draw order, losses and gradients.
+//! Five-term dynamics model sequence objective over [`super::core`]. The stable
+//! [`super::model::Model::sequence_objective_losses`] method and unstable
+//! [`crate::unstable::run_sequence`] adapter use this implementation. The open-loop diagnostic is
+//! [`crate::unstable::model_horizon_error`].
 
 use std::task::{Context, Poll, Waker};
 
@@ -42,8 +37,7 @@ pub struct SequenceInputs<'a> {
     pub mask: &'a Tensor<2>,
 }
 
-/// Per-step prediction losses, accumulated over a (masked) sequence; each is a one-element tensor
-/// still attached to the model's graph.
+/// Masked sequence losses, each a one-element tensor attached to the model's graph.
 #[derive(Debug)]
 pub struct SeqLosses {
     /// Feature-mean squared reconstruction error, divided by the mask's sum (at least 1).
@@ -53,36 +47,25 @@ pub struct SeqLosses {
     pub reward: Tensor<1>,
     /// Balanced posterior-prior KL with the summed free-bits floor; normalised like `recon`.
     pub kl: Tensor<1>,
-    /// Free-running (latent-overshooting) reconstruction: warmup on the
-    /// posterior, then roll the PRIOR and reconstruct against truth — trains the
-    /// prior+decoder for the multi-step open-loop prediction the eval measures.
+    /// Free-running reconstruction after posterior warmup and prior rollout.
     pub open_loop: Tensor<1>,
     /// Continuation BCE (predict survival vs the fall) — the control signal.
     pub continue_loss: Tensor<1>,
 }
 
-/// Run the dynamics model over one batch of single-episode sequences and accumulate the masked,
-/// valid-step-normalised losses. Two passes share the model params:
-/// 1. **teacher-forced** (posterior every step): recon + reward + KL — learns the
-///    representation and the 1-step dynamics.
-/// 2. **free-running overshoot**: `overshoot_warmup` posterior steps, then roll
-///    the PRIOR (soft latent) and reconstruct against truth — learns multi-step
-///    open-loop prediction, closing the teacher-forcing/free-running gap.
+/// Compute masked, valid-step-normalized losses for single-episode sequences. The teacher-forced
+/// pass predicts reconstruction, reward, and KL. The overshoot pass warms up on posterior latents,
+/// then rolls the prior and reconstructs. Both start at `h_0 = 0`, and each nonfinal step advances
+/// the GRU after reading its posterior. Without precomputed features, observations are encoded in
+/// step order.
 ///
-/// Both passes follow the module's `h_0 = 0` start-state convention (see the module docs): the
-/// first posterior is read at `h = 0` and the GRU advance that produces `h_{t+1}` sits at the END
-/// of each loop body. Both encode each step's observation inside the loop, so the encoder
-/// gradients accumulate step by step, bit for bit as in Oniro's sequence loss.
-///
-/// `uniform` supplies the posterior samples' uniform draws in `[0, 1)`: one call per batch row
-/// and latent group at each teacher-forced step, masked rows included, in the row order of
-/// [`straight_through_unimix`](crate::unstable::straight_through_unimix); the overshoot pass
-/// draws nothing. A caller holding a `rand` generator passes `|| rng.random::<f32>()`, so this
-/// API does not depend on the caller's `rand` version. The mask weights the losses only: every
-/// row is computed, sampled and advanced. A zero continuation target marks the transition at that
-/// step as terminal. If it occurs before the final step, all later rows in that batch row must have
-/// zero mask; a terminal at the final step is valid. Zero-weight rows after a terminal are
-/// permitted, but still advance recurrent state.
+/// The `uniform` closure supplies draws in `[0, 1)`. It is called once per batch row and latent
+/// group at each teacher-forced step, including masked rows, in
+/// [`straight_through_unimix`](crate::unstable::straight_through_unimix) order. Overshoot draws
+/// nothing. The mask weights losses only. Every row is computed, sampled, and advanced. A zero
+/// continuation target marks a terminal transition. If it occurs before the final step, all later
+/// rows in that batch row must have zero mask. A terminal at the final step is valid. Later
+/// zero-weight rows still advance state.
 ///
 /// # Errors
 ///
@@ -113,10 +96,9 @@ pub fn run_sequence(
     )
 }
 
-/// [`run_sequence`] for backends without synchronous readback, such as browser WebGPU: the same
-/// body, device operations and draw order, with its host reads (the episode-window check, the
-/// categorical head's reward targets and the two mask-sum normalisers) awaited. On a backend with
-/// synchronous readback it returns [`run_sequence`]'s losses bit for bit.
+/// Async-readback version of [`run_sequence`] for backends without synchronous reads, such as
+/// browser WebGPU. It preserves device operations and draw order. Synchronous backends return
+/// identical losses.
 ///
 /// # Errors
 ///
@@ -141,9 +123,8 @@ pub async fn run_sequence_async(
     .await
 }
 
-/// [`run_sequence`], optionally over precomputed `[batch, steps, feature]` encoder `features`.
-/// [`SyncRead`]'s futures are ready when created, so the body completes on its first poll; the
-/// `None` arm keeps that invariant a typed [`ModelError::TensorReadback`] rather than a panic.
+/// Synchronous [`run_sequence`] implementation, optionally using precomputed
+/// `[batch, steps, feature]` encoder features.
 fn run_sequence_inner(
     model: &Dynamics,
     config: &DynamicsConfig,
@@ -196,9 +177,7 @@ async fn run_sequence_body<R: Readback>(
     let latent = core::latent_width(config)?;
     let reward_two_hot = reward_targets::<R>(config, rewards, device).await?;
 
-    // --- pass 1: teacher-forced (posterior), with the reward and continuation heads ---
-    // Without precomputed features each step encodes inside the loop, as in Oniro's sequence loss,
-    // so the encoder gradients accumulate in the same order.
+    // Pass 1 computes teacher-forced losses and per-step reward and continuation heads.
     let mut reward = Tensor::<1>::zeros([1], device);
     let mut continue_loss = Tensor::<1>::zeros([1], device);
     let (recon, kl) = core::teacher_forced(
@@ -318,8 +297,7 @@ fn overshoot_loss(
         features,
     } = inputs;
     let [batch, seq_len, _] = observations.dims();
-    // Same `h_0 = 0` start state and same end-of-body GRU advance as pass 1. Without precomputed
-    // features the warmup steps encode one step at a time, which keeps the recorded gradients.
+    // Match pass 1's start state and GRU advance order.
     let mut h = Tensor::<2>::zeros([batch, config.hidden], device);
     let mut open_loop = Tensor::<1>::zeros([1], device);
 
@@ -391,35 +369,22 @@ async fn validate_single_episode_window<R: Readback>(
     Ok(())
 }
 
-/// Open-loop dynamics evaluation. `warmup` posterior steps (observing), then for
-/// each horizon `1..=horizon` two predictions, BOTH decoded through the same
-/// model so they pay the same autoencoding floor:
-/// - **rolled**: roll the PRIOR forward (dynamics ON), decode, score vs truth.
-/// - **frozen**: hold the last warmup latent+state fixed (dynamics OFF) — the
-///   model's own "predict-no-change" ablation.
-///
-/// `rolled < frozen` isolates exactly "did the learned dynamics help", free of
-/// the autoencoding floor that a raw-obs baseline (velocity/persistence) dodges.
-/// Returns `(rolled, frozen)` mean-MSE curves.
+/// Compare open-loop predictions after `warmup` posterior steps. `rolled` advances the prior at
+/// each horizon. `frozen` decodes the last observed state at every horizon. Both use the same
+/// decoder, so their mean-MSE curves share its reconstruction floor. Returns `(rolled, frozen)`.
 ///
 /// # Errors
 ///
-/// Returns [`ModelError::InvalidInput`] for `warmup == 0`: the frozen ablation is the decode of
-/// the LAST OBSERVED step, captured only inside the `t < warmup` branch, so with no warmup step
-/// there is nothing to hold (`[world_model] warmup` is schema-declared `0..=100`). Returns
-/// [`ModelError::Shape`] when `observations` or `actions` disagree with `config` or with each
-/// other, or `warmup + horizon` exceeds the sequence length, and
+/// Returns [`ModelError::InvalidInput`] when `warmup == 0`, [`ModelError::Shape`] when tensors
+/// disagree with `config` or each other, or `warmup + horizon` exceeds the sequence length, and
 /// [`ModelError::TensorReadback`] when a curve value cannot be read back.
 ///
-/// Uses the crate's `h_0 = 0` start-state convention (see `dynamics::core`), i.e. the SAME
-/// recursion [`run_sequence`] trains: the diagnostic must measure the model at the states the loss
-/// actually fit, not one GRU application away from them.
+/// Uses the same `h_0 = 0` recurrence as [`run_sequence`].
 ///
 /// # Panics
 ///
-/// Panics if no frozen prediction was captured during warmup, which cannot happen once the
-/// `warmup == 0` check passes. Burn's tensor operations may panic when `model`'s layer widths
-/// differ from `config` or the tensors are not on `device`, which this function does not check.
+/// Burn tensor operations may panic when model widths disagree with `config` or tensors are not on
+/// `device`.
 pub fn model_horizon_error(
     model: &Dynamics,
     config: &DynamicsConfig,
@@ -630,11 +595,8 @@ fn mse<const D: usize>(prediction: Tensor<D>, target: Tensor<D>) -> Tensor<1> {
     (prediction - target).powf_scalar(2.0).mean()
 }
 
-/// Fixed-input regression oracle for the legacy sequence losses. Each case feeds seeded `StdRng`
-/// draws through the injected uniform closure and pins the exact draws consumed, the loss bits and,
-/// with `training`, a digest of every parameter and input gradient. The expected reports were
-/// recorded from the host-sampling, two-pass implementation before the device-sampling and
-/// trimmed-core changes; a changed report is a behaviour change, never a tolerance question.
+/// Fixed-input regression oracle for sequence-loss draw order, loss bits, and (with `training`)
+/// parameter and input gradients.
 #[cfg(all(test, feature = "flex"))]
 mod legacy_sampling_oracle {
     use std::fmt::Write as _;
@@ -834,7 +796,7 @@ mod legacy_sampling_oracle {
         .expect("oracle model configuration is valid")
     }
 
-    /// The two drivers of the one sequence body: blocking reads, and awaited reads.
+    /// Blocking and awaited readback drivers for the shared sequence body.
     pub(super) const PATHS: [&str; 2] = ["sync", "async"];
 
     fn run(
@@ -1157,8 +1119,7 @@ mod legacy_sampling_oracle {
         }
     }
 
-    /// The `[batch, steps, bins]` targets hold, at `[b, t]`, the codec's encoding of reward
-    /// `[b, t]`, so a per-step slice is the per-step encoding the loss read before.
+    /// Encoded target slices match the codec's per-reward encoding.
     #[test]
     fn two_hot_targets_match_the_per_row_codec() {
         let device = Device::flex();
@@ -1195,9 +1156,7 @@ t2-overshoot draws=8 digest=cbae49a6c5b0132c recon=3ef22db1 reward=3f9a1150 kl=3
 t2-masked-tail-unimix draws=8 digest=e7a8921ff7d5918e recon=3ef274bb reward=3f18ec51 kl=3dccccce open_loop=00000000 continue=3f6075f8\n\
 t2-features-twohot draws=12 digest=3ce86855cb9d76e5 recon=3eff57f8 reward=3fd90d1f kl=3d5cafea open_loop=00000000 continue=3f4e87bb\n\
 t3-singleton-classes draws=6 digest=72fe2ac00b4d3f5a recon=3eef5466 reward=3eb7ea77 kl=3dccccce open_loop=3f032522 continue=40400f70\n";
-    // The two multi-step cases that encode inside the loss carry their per-step digests:
-    // pass 1 encodes each step inside the loop, as Oniro's sequence loss does, so the
-    // encoder gradients accumulate in the consumer's order. Every loss is unchanged.
+    // Multi-step cases pin encoder gradient accumulation order.
     #[cfg(feature = "training")]
     const EXPECTED_GRADIENTS: &str = "\
 t1 draws=4 digest=c246717a46338d66 recon=3e3010f2 reward=3e80b47a kl=3dccccce open_loop=00000000 continue=40daacc8 params=30 grads=32bfcaa13f9e1212\n\

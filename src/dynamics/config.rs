@@ -1,5 +1,4 @@
-//! Layered dynamics model configuration: sparse [`ConfigInput`] layers resolved over the versioned
-//! built-in defaults into a validated [`ResolvedConfig`].
+//! Resolve sparse [`ConfigInput`] layers over versioned defaults into [`ResolvedConfig`].
 
 use super::identity::SemanticFields;
 use crate::config::{self, Field, LayeredResolution, ObservationPart, ResolutionReport};
@@ -13,54 +12,46 @@ use crate::internal::nn::{MixedComponentDescriptor, MixedEncoder};
 const MAX_MODEL_PARAMETER_ELEMENTS: usize = 256 * 1024 * 1024;
 const MAX_RESOLUTION_ALLOCATION_BYTES: usize = 1024 * 1024 * 1024;
 
-/// Identifier for the built-in dynamics model defaults used when resolving configuration layers.
-///
-/// Changing these defaults requires a new version so resolution reports can identify the
-/// defaults that produced a configuration.
+/// Built-in defaults version recorded in resolution reports. Change it when defaults change.
 pub const DYNAMICS_DEFAULTS_VERSION: &str = "dynamics-defaults-v1";
 
-/// Sparse dynamics model configuration layer.
-///
-/// Outside this crate, build a layer with [`ConfigInput::new`] or `ConfigInput::default()`
-/// followed by field assignment; the type is `#[non_exhaustive]`, so struct literals are not
-/// available there.
+/// Sparse dynamics model configuration layer. Outside the crate, use [`ConfigInput::new`] or
+/// `default()` followed by field assignment. `#[non_exhaustive]` prevents struct literals.
 #[derive(Clone, Debug, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub struct ConfigInput {
-    /// Width of the recurrent state `h` and of the prior, posterior, decoder and head MLPs'
-    /// hidden layers; default 128, must be positive.
+    /// Recurrent state and MLP hidden width. Default 128. Must be positive.
     pub hidden: Field<usize>,
-    /// Number of categorical variables in the stochastic latent `z`; default 8, must be positive.
+    /// Number of categorical latent variables `z`. Default 8. Must be positive.
     pub groups: Field<usize>,
-    /// Classes per latent categorical; default 8, must be positive. The latent width is
-    /// `groups * classes`.
+    /// Classes per categorical. Default 8. Must be positive. Latent width is `groups * classes`.
     pub classes: Field<usize>,
-    /// Encoder output width, which the posterior reads beside `h`; default 128, must be positive.
+    /// Encoder output width. Default 128. Must be positive.
     pub feature: Field<usize>,
-    /// Flat observation width, which the decoder reconstructs; default 4, must be positive.
+    /// Flat observation width. Default 4. Must be positive.
     pub obs_dim: Field<usize>,
     /// Action width; default 2. Zero builds an action-free model.
     pub n_actions: Field<usize>,
-    /// Optional `(channels, height, width)` image shape selecting a convolutional encoder over
-    /// the flat observation; its product must equal `obs_dim`. Default `None`, which with no
-    /// `mixed` parts selects the vector MLP encoder.
+    /// Optional `(channels, height, width)` image shape. Its product must equal `obs_dim`.
+    /// Default `None`. Without `mixed`, selects the vector MLP encoder.
     pub pixel: Field<Option<(usize, usize, usize)>>,
-    /// Optional packed mixed-observation parts, exclusive with `pixel`; their widths sum to
-    /// `obs_dim`. See [`ObservationPart`].
+    /// Optional packed mixed-observation parts. Cannot combine with `pixel`. Widths sum to
+    /// `obs_dim`.
+    /// See [`ObservationPart`].
     pub mixed: Field<Option<Vec<ObservationPart>>>,
-    /// Fraction of a uniform distribution mixed into each latent categorical,
-    /// `(1 - unimix) * softmax + unimix / classes`; default 0, must be finite and in `[0, 1)`.
+    /// Uniform mixture per latent categorical is `(1 - unimix) * softmax + unimix / classes`.
+    /// Default 0. Must be finite and in `[0, 1)`.
     pub unimix: Field<f32>,
-    /// Reward head size: 0 or 1 selects a scalar head, 2 to 2^24 a symlog two-hot categorical
-    /// head with this many bins; default 0.
+    /// Values 0 or 1 select a scalar reward head. Values 2 through 2^24 select a symlog two-hot
+    /// head with that many bins. Default 0.
     pub reward_bins: Field<usize>,
-    /// Half-width of the two-hot grid `[-range, range]` in symlog space; default 6. The scalar
-    /// head ignores it, so it must keep the default there.
+    /// Half-width of the two-hot symlog grid `[-range, range]`. Default 6. Scalar heads ignore
+    /// the range and require this default.
     pub reward_symlog_range: Field<f32>,
-    /// Meaning of the action columns; its width must equal `n_actions`. When no layer sets it,
-    /// resolution derives a continuous schema with `f32::MIN`/`f32::MAX` bounds, `unitless`
-    /// units and `identity` preprocessing; clearing it is an error.
+    /// Defines action-column meaning. Width must equal `n_actions`. If unset, resolution derives a
+    /// continuous schema with `f32::MIN`/`f32::MAX` bounds, `unitless` units and `identity`
+    /// preprocessing. Clearing is an error.
     pub action_schema: Field<ActionSchema>,
 }
 
@@ -73,12 +64,10 @@ pub(crate) struct RequestedConfig {
 
 /// A validated dynamics model configuration ready for model construction.
 ///
-/// Resolution guarantees positive hidden, group, class, feature, and observation dimensions;
-/// representable derived dimensions and resolution allocations capped at 256 Mi f32 model
-/// parameters and 1 GiB total; a valid optional pixel shape; valid reward-head settings; and an
-/// action schema whose width matches `n_actions`. Its `latent_dim` is the checked product of
-/// `groups` and `classes`. The resolution report records the field sources and defaults version
-/// used to produce these values.
+/// Dimensions are positive and derived widths representable. Resolution allows at most 256 Mi
+/// model parameters and 1 GiB total allocations. Encoder and reward settings are valid, and the
+/// action schema matches `n_actions`. `latent_dim` is checked `groups * classes`. The report
+/// records field sources and defaults version.
 #[derive(Clone, Debug)]
 pub struct ResolvedConfig {
     pub(crate) raw: DynamicsConfig,
@@ -88,8 +77,7 @@ pub struct ResolvedConfig {
 }
 
 impl ConfigInput {
-    /// A layer that sets the environment-derived `obs_dim` and `n_actions` and inherits every
-    /// other field.
+    /// Layer setting environment-derived `obs_dim` and `n_actions`, inheriting other fields.
     pub fn new(obs_dim: usize, n_actions: usize) -> Self {
         Self {
             hidden: Field::Inherit,
@@ -107,19 +95,17 @@ impl ConfigInput {
         }
     }
 
-    /// Resolve `layers` over the built-in defaults (`dynamics-defaults-v1`): every field but
-    /// `pixel`, `mixed` and `action_schema` is required with a default, `pixel` and `mixed` are
-    /// optional, and an unset `action_schema` is derived from `n_actions` at validation. An empty
-    /// layer list is the defaults.
+    /// Resolve layers over `dynamics-defaults-v1`. All fields except `pixel`, `mixed` and
+    /// `action_schema` have defaults. `pixel` and `mixed` are optional. An unset action schema is
+    /// derived from `n_actions`. An empty list uses defaults.
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError::ClearRequired`] if a layer clears a required field or
-    /// `action_schema`. Returns [`ConfigError::Invalid`] for invalid dimensions, `unimix`,
-    /// pixel shape, mixed parts (empty, a zero dimension, widths not summing to `obs_dim`, or set
-    /// together with `pixel`), reward settings, or action schema. Returns
-    /// [`ConfigError::DimensionOverflow`] if a derived dimension or allocation size cannot be
-    /// represented, or resolution allocations exceed the 256 Mi-element / 1 GiB ceilings.
+    /// Returns [`ConfigError::ClearRequired`] if a required field or `action_schema` is cleared.
+    /// Returns [`ConfigError::Invalid`] for invalid dimensions, `unimix`, pixel shape, empty or
+    /// zero-width mixed parts, mixed widths not summing to `obs_dim`, mixed parts with `pixel`, or
+    /// invalid reward settings or action schema. Returns [`ConfigError::DimensionOverflow`] if a
+    /// derived size is unrepresentable or resolution allocations exceed 256 Mi elements / 1 GiB.
     pub fn resolve_layers(layers: &[Self]) -> Result<ResolvedConfig, ConfigError> {
         let defaults = DynamicsConfig::default();
         let mut layered = LayeredResolution::new(layers);

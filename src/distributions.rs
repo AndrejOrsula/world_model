@@ -4,32 +4,26 @@ use burn::tensor::{Device, Int, Tensor, TensorData, activation};
 
 use crate::error::ModelError;
 
-/// Mix a uniform categorical into each group's softmax and flatten the result.
-///
-/// `logits` has shape `[batch, groups, classes]`. The caller must provide at least one class
-/// per group and a finite `unimix` in `[0.0, 1.0)`; `unimix <= 0.0` uses the plain softmax path.
+/// Apply uniform mixing to softmax probabilities and flatten `[batch, groups, classes]` to
+/// `[batch, groups * classes]`. The input needs at least one class and finite `unimix` in
+/// `[0, 1)`. Values `unimix <= 0` use plain softmax.
 pub fn soft_latent_unimix(logits: Tensor<3>, unimix: f32) -> Tensor<2> {
     flatten_latent(categorical_probs(logits, unimix))
 }
 
-/// Straight-through grouped-categorical sample with a uniform probability floor: the value is a
-/// hard one-hot (no gradient), the gradient flows to the logits through `probs - probs.detach()`.
+/// Sample hard one-hot rows with a straight-through gradient through the soft probabilities.
 ///
-/// `logits` has shape `[batch, groups, classes]`. The caller must provide a matching `device`
-/// and a finite `unimix` in `[0.0, 1.0)`; `unimix <= 0.0` uses the plain softmax path.
+/// `logits` has shape `[batch, groups, classes]`, and `device` must match. `unimix` must be finite
+/// in `[0, 1)`. Values `unimix <= 0` use plain softmax.
 ///
-/// `uniform` is called exactly once per `[batch, group]` row, in row-major order, and should
-/// return a sample from `[0, 1)`; each row takes the first class whose cumulative probability
-/// exceeds it, or the last class with positive mass when none does (the last class if no class has
-/// positive mass). No call happens when an error is returned.
-/// A caller holding a `rand` generator passes `|| rng.random::<f32>()`, so this API does not
-/// depend on the caller's `rand` version.
+/// Calls `uniform` once per row in row-major order. It should return a draw in `[0, 1)`. Each row
+/// selects the first class whose cumulative probability exceeds the draw, or the last class with
+/// positive mass if none does (the last class if all masses are zero). Errors occur before draws.
+/// For example, pass `|| rng.random::<f32>()` to use a caller-owned `rand` generator.
 ///
-/// The draws are uploaded and the class is chosen on the device, so sampling reads nothing
-/// back. On Flex the cumulative sum adds each row's probabilities in class order from zero,
-/// the order of the host loop this replaced, so samples match it bit for bit; another
-/// backend's cumulative sum may round a draw that lies within an ulp of a class boundary to
-/// the neighbouring class.
+/// Draws are uploaded and sampled on-device without readback. Flex sums probabilities in class
+/// order, matching its scalar inverse-CDF result bit for bit. Other backends may round draws
+/// within one ulp of a class boundary into a neighboring class.
 ///
 /// # Errors
 ///
@@ -48,11 +42,7 @@ pub fn straight_through_unimix(
     Ok(straight_through_from_draws(probs, draws, device))
 }
 
-/// [`straight_through_unimix`] for callers on an asynchronous path.
-///
-/// Sampling no longer reads probabilities back, so this returns the synchronous result, with
-/// the same `uniform` call order; it remains for backends and callers written against the
-/// asynchronous readback it used to need.
+/// Asynchronous wrapper for [`straight_through_unimix`]. Returns the same result and draw order.
 ///
 /// # Errors
 ///
@@ -153,16 +143,12 @@ pub(crate) fn sample_categorical(probs: Tensor<3>, draws: Tensor<1>) -> Tensor<3
         .float()
 }
 
-/// Balanced KL between posteriors and priors with logits shaped
-/// `[batch, groups, classes]`. The caller must provide matching shapes and
-/// validate finite, nonnegative `free_bits` and finite `balance` in `[0, 1]`;
-/// this function does not validate these inputs. Burn may broadcast compatible
-/// tensor axes during elementwise operations, while incompatible shapes or an
-/// expanded result that cannot be reshaped to `[batch]` may panic. For each
-/// lane, this sums class KLs and then group KLs, clamps the resulting lane total
-/// to `free_bits` independently for the dynamics and representation terms,
-/// then weights them by `balance` and `1.0 - balance`, respectively. Returns
-/// `[batch]` so callers can mask padded steps before reducing.
+/// Balanced KL for posterior and prior logits shaped `[batch, groups, classes]`. The caller must
+/// provide matching shapes, finite nonnegative `free_bits`, and finite `balance` in `[0, 1]`.
+/// The caller validates these inputs. Burn may broadcast compatible axes. Incompatible shapes or a
+/// result that cannot reshape to `[batch]` may panic. Per lane, it sums class then group KLs,
+/// clamps dynamics and representation totals independently to `free_bits`, and combines them
+/// with weights `balance` and `1 - balance`. Returns `[batch]` for masking before reduction.
 pub fn kl_balanced(
     post_logits: Tensor<3>,
     prior_logits: Tensor<3>,
@@ -174,15 +160,12 @@ pub fn kl_balanced(
     })
 }
 
-/// Unimix variant of [`kl_balanced`]. The caller must provide matching logits shapes
-/// `[batch, groups, classes]` and validate finite, nonnegative `free_bits`, finite `balance` in
-/// `[0, 1]`, and finite `unimix` in `[0, 1)`; these inputs are not validated here. Burn may
-/// broadcast compatible axes during elementwise operations; incompatible shapes or an expanded
-/// result that cannot be reshaped to `[batch]` may panic. Each distribution is
-/// `(1-u)·softmax + u/classes`, matching the categoricals used by [`straight_through_unimix`] and
-/// `OneHot(logits, unimix)`. It uses the same per-lane class and group sums, separate `free_bits`
-/// clamps, and `balance` weighting as [`kl_balanced`]. Detaching happens on the logits, before
-/// mixing. `unimix <= 0.0` short-circuits to [`kl_balanced`] VERBATIM (byte-identical).
+/// Unimix variant of [`kl_balanced`], with each distribution `(1-u) * softmax + u/classes`.
+/// Requires matching `[batch, groups, classes]` logits, finite nonnegative `free_bits`, finite
+/// `balance` in `[0, 1]`, and finite `unimix` in `[0, 1)`. Callers must validate these inputs. Burn
+/// may broadcast compatible axes. Incompatible shapes or a result that cannot reshape to `[batch]`
+/// may panic. It uses the same sums, clamps, and weights as [`kl_balanced`]. Logits are detached
+/// before mixing. Values `unimix <= 0` delegate directly to [`kl_balanced`].
 pub fn kl_balanced_unimix(
     post_logits: Tensor<3>,
     prior_logits: Tensor<3>,
@@ -224,17 +207,14 @@ fn balanced_kl(
     (dynamics.mul_scalar(balance) + representation.mul_scalar(1.0 - balance)).reshape([b])
 }
 
-/// Numerically-stable BCE-with-logits, per lane `[batch]`. The rare terminal
-/// (target 0, "fall") class is upweighted by `pos_weight` so it isn't drowned by
-/// the many surviving steps.
+/// Stable BCE-with-logits, averaged over width to return `[batch]`. `pos_weight` scales the loss
+/// for target `0.0` (typically terminal steps). For soft targets, it scales the whole BCE term
+/// without per-class weighting.
 ///
-/// The caller must provide matching `[batch, width]` tensors with `width > 0` (an empty width
-/// averages over nothing and yields NaN), finite binary targets (`0.0` or
-/// `1.0`), and a finite nonnegative `pos_weight`; this function does not validate these inputs.
-/// Burn may broadcast compatible tensor axes during elementwise operations, while incompatible
-/// shapes or an expanded result that cannot be reshaped to `[batch]` may panic. The loss is
-/// averaged over the `width` axis, so each lane returns the mean over its continuation entries.
-/// The class weight scales the whole BCE term, so a soft target is not a per-class weighting.
+/// Caller supplies matching `[batch, width]` tensors with `width > 0`, finite binary targets, and
+/// finite nonnegative `pos_weight`. Callers must validate these inputs. Empty width yields NaN.
+/// Burn may broadcast compatible axes. Incompatible shapes or a result that cannot reshape to
+/// `[batch]` may panic.
 pub fn continue_bce(logit: Tensor<2>, target: Tensor<2>, pos_weight: f64) -> Tensor<1> {
     let [batch, _] = logit.dims();
     // bce = max(l,0) - l*t + log(1 + exp(-|l|))
@@ -410,8 +390,7 @@ mod soft_unimix_tests {
         }
     }
 
-    /// Fixed-input oracle: seeded draws through the uniform closure pin both samplers' draws and
-    /// samples, recorded from the host-sampling implementation before device sampling.
+    /// Seeded draws pin the sampler's draw order and output against the recorded oracle.
     #[test]
     fn straight_through_samplers_match_the_recorded_oracle() {
         fn fnv(hash: &mut u64, word: u32) {

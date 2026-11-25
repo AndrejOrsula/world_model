@@ -52,25 +52,23 @@ impl Model {
         }
     }
 
-    /// Return the token used to reject recurrent state created before the model's last update.
-    ///
-    /// Call [`Self::mark_updated`] after changing parameters outside the model's operations.
+    /// Revision used to reject state from before the last weight update. Call
+    /// [`Self::mark_updated`] after changing parameters externally.
     pub fn revision(&self) -> WeightRevision {
         self.revision
     }
-    /// Mark externally changed weights with a fresh revision, invalidating existing carries and
-    /// posteriors for this model.
+    /// Assign a fresh revision after external weight changes, invalidating existing state.
     pub fn mark_updated(&mut self) {
         self.revision = super::next_revision();
     }
-    /// Serialize the weights with a manifest recording the resolved configuration and the current
-    /// revision, which [`Self::load_checkpoint_trusted`] restores.
+    /// Serialize weights with a manifest of the resolved configuration and current revision.
+    /// [`Self::load_checkpoint_trusted`] restores that revision.
     ///
     /// # Errors
     ///
-    /// Returns [`SnapshotError::Store`] if weight serialization fails, [`SnapshotError::Limit`] if
-    /// the payload exceeds [`SnapshotLimits::default`], [`SnapshotError::Weights`] if a weight is
-    /// non-finite, or another [`SnapshotError`] if the manifest fails its own validation.
+    /// Returns [`SnapshotError::Store`] if serialization fails. Returns [`SnapshotError::Limit`]
+    /// if the payload exceeds [`SnapshotLimits::default`]. Returns [`SnapshotError::Weights`] for
+    /// non-finite weights and other [`SnapshotError`] variants for invalid manifests.
     #[cfg(feature = "checkpoint")]
     pub fn save_checkpoint(&self) -> Result<Checkpoint, SnapshotError> {
         let weights =
@@ -97,15 +95,16 @@ impl Model {
         )
     }
 
-    /// Load a checkpoint with [`SnapshotLimits::default`] and assign a fresh revision, so the
-    /// loaded model accepts no existing carry or posterior; see [`Self::load_checkpoint_trusted`].
+    /// Load with [`SnapshotLimits::default`] and assign a fresh revision. Existing carries and
+    /// posteriors are rejected. For trusted revision restore, see
+    /// [`Self::load_checkpoint_trusted`].
     ///
     /// # Errors
     ///
-    /// Returns [`SnapshotError::ConfigMismatch`] when `config` differs from the manifest's
-    /// configuration, [`SnapshotError::Weights`] when weight names or shapes do not match the
-    /// model, [`SnapshotError::Config`] when `device` is not configured for `f32`, or another
-    /// [`SnapshotError`] when the manifest or payload fails validation.
+    /// Returns [`SnapshotError::ConfigMismatch`] if configuration differs from the manifest.
+    /// Returns [`SnapshotError::Weights`] if weight names or shapes differ from the model, or
+    /// [`SnapshotError::Config`] if `device` is not configured for `f32`. Other
+    /// [`SnapshotError`] variants report invalid manifests or payloads.
     #[cfg(feature = "checkpoint")]
     pub fn load_checkpoint(
         config: &ResolvedConfig,
@@ -115,7 +114,7 @@ impl Model {
         Self::load_checkpoint_impl(config, device, checkpoint, SnapshotLimits::default(), false)
     }
 
-    /// Load a checkpoint with explicit resource limits and assign a fresh revision.
+    /// Load with explicit resource limits and assign a fresh revision.
     #[cfg(feature = "checkpoint")]
     pub fn load_checkpoint_with_limits(
         config: &ResolvedConfig,
@@ -126,12 +125,9 @@ impl Model {
         Self::load_checkpoint_impl(config, device, checkpoint, limits, false)
     }
 
-    /// Restore a trusted snapshot, including its recorded weight revision.
-    ///
-    /// A matching saved carry can therefore be reused. The checkpoint digest covers only
-    /// serialized weight bytes; it does not authenticate the manifest or file provenance.
-    /// The caller vouches for the file, provenance, and saved session state before using
-    /// this method.
+    /// Restore the recorded weight revision so matching saved carries can be reused. The digest
+    /// covers only weight bytes. It does not authenticate the manifest or provenance. The caller
+    /// vouches for the file, provenance and saved session state.
     #[cfg(feature = "checkpoint")]
     pub fn load_checkpoint_trusted(
         config: &ResolvedConfig,
@@ -184,12 +180,12 @@ impl Model {
 }
 
 impl ResolvedConfig {
-    /// Build a model with the backend's seeded compatibility initializers.
+    /// Build with the backend's seeded compatibility initializers.
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError::Invalid`] when `device` is not
-    /// configured for `f32` floats, the only precision dynamics model v1 supports.
+    /// Returns [`ConfigError::Invalid`] unless `device` uses `f32`, dynamics model v1's only
+    /// precision.
     pub fn build_model(&self, device: &Device) -> Result<Model, ConfigError> {
         Model::build(self, device)
     }

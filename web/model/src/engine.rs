@@ -379,7 +379,6 @@ pub fn validate_request(request: &ForecastRequest) -> Result<(), &'static str> {
     validate_gantry_bounds(request)
 }
 
-/// Schema, horizon and finiteness: what any forecast request must satisfy.
 fn validate_request_form(request: &ForecastRequest) -> Result<(), &'static str> {
     if request.schema != PROTOCOL_SCHEMA {
         return Err("unsupported forecast schema");
@@ -396,7 +395,6 @@ fn validate_request_form(request: &ForecastRequest) -> Result<(), &'static str> 
     Ok(())
 }
 
-/// The physical envelope of the gantry: travel, speed, motor command and payload.
 fn validate_gantry_bounds(request: &ForecastRequest) -> Result<(), &'static str> {
     if request.start[0].abs() > AXES[0].travel || request.start[1].abs() > AXES[1].travel {
         return Err("position is outside the gantry travel");
@@ -477,7 +475,6 @@ fn actions_to_tensor(actions: &[[f32; 2]], device: &Device) -> Tensor<3> {
     Tensor::from_data(TensorData::new(values, [2, horizon, 1]), device)
 }
 
-/// Splits the `[x, y, vx, vy]` wire state into per-axis states in [`AXES`] order.
 fn start_states(start: [f32; 4]) -> [AxisState; 2] {
     [0, 1].map(|axis| AxisState {
         position: start[axis],

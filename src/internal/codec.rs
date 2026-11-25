@@ -243,8 +243,8 @@ pub(crate) fn validate_manifest_size(text: &str) -> Result<(), SnapshotError> {
     Ok(())
 }
 
-/// Parse and check a `SafeTensors` payload: size limits, header and data offsets, tensor shapes,
-/// and finite F32 values. Returns its tensor specifications in payload order, any dtype.
+/// Validate `SafeTensors` size, offsets, shapes, and finite F32 values. Returns tensor specs in
+/// payload order, including each dtype.
 #[cfg(feature = "checkpoint")]
 pub(crate) fn validate_weights(
     bytes: &[u8],
@@ -319,10 +319,8 @@ thread_local! {
     pub(crate) static WEIGHT_PARSES: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Rejects a tensor data offset past the payload before `safetensors` reads the header:
-/// safetensors 0.8 adds the header length to the last end offset without an overflow check,
-/// which panics where overflow checks are on. A header that does not parse is left to
-/// `safetensors`, which reports it.
+/// Reject offsets beyond the payload before parsing. Safetensors 0.8 can overflow when adding the
+/// header length to the final data offset. Safetensors reports malformed headers.
 #[cfg(feature = "checkpoint")]
 fn validate_data_offsets(header: &[u8], payload_len: usize) -> Result<(), SnapshotError> {
     let Ok(Value::Object(entries)) = serde_json::from_slice(header) else {
@@ -429,8 +427,8 @@ mod tests {
     use super::{MAX_TENSOR_ELEMENTS, validate_tensor_shape};
     use crate::error::SnapshotError;
 
-    /// the per-tensor element cap admits exactly 256 Mi elements, whatever the rank; the
-    /// payload byte limit, not an element count, bounds the total (`SnapshotLimits`).
+    /// The per-tensor cap admits exactly 256 Mi elements at any rank. `SnapshotLimits` bounds the
+    /// total payload bytes.
     #[test]
     fn tensor_element_cap_is_inclusive() {
         let side = 16 * 1024;

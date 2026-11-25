@@ -1,6 +1,5 @@
-//! Open-loop forecasts from a posterior under a given action sequence: mean-field latent
-//! probabilities ([`Forecast`]) or sampled particles ([`SampledForecast`]), bounded by
-//! [`ForecastLimits`].
+//! Bounded open-loop forecasts from a posterior. It returns mean-field probabilities ([`Forecast`])
+//! or sampled particles ([`SampledForecast`]), limited by [`ForecastLimits`].
 
 use std::mem::size_of;
 use std::num::NonZeroUsize;
@@ -13,7 +12,7 @@ use super::noise::{Noise, NoisePurpose};
 use crate::distributions;
 use crate::error::ModelError;
 
-/// Caller-supplied admission limits for forecast outputs.
+/// Caller-supplied forecast limits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 #[allow(
@@ -27,7 +26,7 @@ pub struct ForecastLimits {
 }
 
 impl ForecastLimits {
-    /// Creates limits for the forecast horizon, particle count, and combined output size in bytes.
+    /// Set horizon, particle and combined output-byte limits.
     ///
     /// # Errors
     ///
@@ -47,10 +46,9 @@ impl ForecastLimits {
         })
     }
 
-    /// The limits the forecast methods without `_with_limits` use: any horizon and particle
-    /// count, and outputs up to `isize::MAX` bytes, the largest allocation Rust can address. These
-    /// bound representability, not a workload; a caller that admits untrusted requests passes its
-    /// own budget to a `_with_limits` method.
+    /// Methods without `_with_limits` allow any horizon or particle count and cap outputs at
+    /// `isize::MAX` bytes. This checks addressability. Use `_with_limits` to set workload budgets
+    /// for untrusted requests.
     #[must_use]
     pub const fn addressable() -> Self {
         Self {
@@ -61,25 +59,25 @@ impl ForecastLimits {
     }
 }
 
-/// Mean-field forecast outputs, with dimensions `[batch, horizon, width]`.
+/// Mean-field outputs shaped `[batch, horizon, width]`.
 #[must_use]
 #[non_exhaustive]
 #[derive(Debug)]
 pub struct Forecast {
-    /// Predicted observations, where `width` is the model observation size.
+    /// Predicted observations. `width` is the model observation size.
     pub future_observations: Tensor<3>,
-    /// Flattened latent probabilities, where `width` is `groups * classes`.
+    /// Flattened latent probabilities. `width = groups * classes`.
     pub future_latents: Tensor<3>,
 }
 
-/// Sampled forecast outputs, with dimensions `[batch, particles, horizon, width]`.
+/// Sampled outputs shaped `[batch, particles, horizon, width]`.
 #[must_use]
 #[non_exhaustive]
 #[derive(Debug)]
 pub struct SampledForecast {
-    /// Predicted observations, where `width` is the model observation size.
+    /// Predicted observations. `width` is the model observation size.
     pub future_observations: Tensor<4>,
-    /// Flattened one-hot latent samples, where `width` is `groups * classes`.
+    /// Flattened one-hot latents. `width = groups * classes`.
     pub future_latents: Tensor<4>,
 }
 
@@ -161,8 +159,7 @@ pub(super) fn forecast_sampled(
                 "forecast random lane count overflow",
             ))?;
     forecast_step(from.step, horizon)?;
-    // Particles fold into the batch, particle-major: row `particle * batch + lane` rolls lane
-    // `lane` of particle `particle`, so every network runs once per horizon step.
+    // Rows use particle-major order with index `particle * batch + lane`.
     let rows = batch * particle_count;
     let latent = shape.groups * shape.classes;
     let draws = forecast_draws(
@@ -225,12 +222,10 @@ pub(super) fn forecast_sampled(
     })
 }
 
-/// The forecast's categorical draws, one `[draws_per_step]` (`particles * lanes_per_particle`)
-/// tensor per horizon step in particle-major order. Keyed draws address lane
-/// `particle * lanes_per_particle + lane` at step `from_step + t + 1`; compatibility draws keep the
-/// device-RNG call sequence of a particle-by-particle rollout (`particles * horizon` calls of
-/// `lanes_per_particle` values, particle outermost), so a stateful backend stream yields the same
-/// values in the same places.
+/// Draw one `[draws_per_step]` tensor per horizon step in particle-major order. Keyed draws
+/// address lane `particle * lanes_per_particle + lane` at step `from_step + t + 1`. Compatibility
+/// draws preserve particle-major device-RNG order, with `particles * horizon` calls of
+/// `lanes_per_particle` values.
 fn forecast_draws(
     noise: Noise,
     lanes_per_particle: usize,
@@ -295,9 +290,8 @@ fn check_actions(
     Ok(dims)
 }
 
-/// Reject tensor shapes whose byte size cannot be represented by a host allocation.
-/// This is a representability bound, not a workload budget; consumers still own
-/// practical batch, particle, horizon and memory admission limits.
+/// Reject tensor shapes larger than host-addressable memory. Consumers set practical batch,
+/// particle, horizon and memory limits.
 fn check_forecast_capacity(shape: &[usize]) -> Result<usize, ModelError> {
     let elements = shape
         .iter()
@@ -313,7 +307,7 @@ fn check_forecast_capacity(shape: &[usize]) -> Result<usize, ModelError> {
     Ok(bytes)
 }
 
-/// Check bounds in admission order. A mean-field forecast has one particle.
+/// Check bounds in admission order. Mean-field uses one particle.
 fn check_limits(
     limits: ForecastLimits,
     shape: &ModelShape,
@@ -339,7 +333,7 @@ fn forecast_step(from_step: u64, offset: usize) -> Result<u64, ModelError> {
         })
 }
 
-/// Rejects `value` above `limit`, naming the bound `what`.
+/// Reject `value` above `limit` with bound name `what`.
 const fn within(value: usize, limit: usize, what: &'static str) -> Result<(), ModelError> {
     if value > limit {
         return Err(ModelError::Limit { what });

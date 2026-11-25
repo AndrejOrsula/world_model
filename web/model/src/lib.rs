@@ -1,4 +1,4 @@
-//! Rust/WASM model boundary and reproducible synthetic gantry-robot engine.
+//! Browser-worker model API and synthetic gantry simulator.
 
 #[cfg(not(target_arch = "wasm32"))]
 mod block_on;

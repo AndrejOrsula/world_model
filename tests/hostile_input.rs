@@ -11,18 +11,10 @@ use std::ops::Range;
 use std::panic;
 use std::panic::AssertUnwindSafe;
 
+#[cfg(all(feature = "flex", feature = "training", feature = "checkpoint"))]
+use burn::store::burn_pack::{Bytes, Reader, Scalar, Tensor, Writer};
 #[cfg(all(feature = "checkpoint", feature = "flex"))]
 use burn::tensor::Device;
-#[cfg(all(feature = "flex", feature = "training", feature = "checkpoint"))]
-use burn_pack::Bytes;
-#[cfg(all(feature = "flex", feature = "training", feature = "checkpoint"))]
-use burn_pack::Reader;
-#[cfg(all(feature = "flex", feature = "training", feature = "checkpoint"))]
-use burn_pack::Scalar;
-#[cfg(all(feature = "flex", feature = "training", feature = "checkpoint"))]
-use burn_pack::Tensor;
-#[cfg(all(feature = "flex", feature = "training", feature = "checkpoint"))]
-use burn_pack::Writer;
 #[cfg(all(feature = "checkpoint", feature = "flex"))]
 use safetensors::SafeTensors;
 #[cfg(all(feature = "checkpoint", feature = "flex"))]
@@ -2058,7 +2050,6 @@ fn replace_scalar(optimizer: &[u8], key: &str, value: Scalar) -> Vec<u8> {
 #[cfg(all(feature = "flex", feature = "training", feature = "checkpoint"))]
 #[test]
 fn trainer_optimizer_with_inconsistent_rank_scalar_yields_a_typed_error() {
-    use burn_pack::Scalar;
     let fixture = trainer_fixture(8);
     let original: Value =
         serde_json::from_str(fixture.trainer.manifest_json()).expect("fixture JSON is valid");

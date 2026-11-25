@@ -1,4 +1,4 @@
-//! model-specific snapshot DTOs, strict codecs, and checkpoint validation.
+//! Dynamics model inference and trainer snapshot validation.
 
 #[cfg(all(feature = "training", feature = "checkpoint"))]
 use std::collections::BTreeSet;
@@ -60,29 +60,30 @@ impl Checkpoint {
     pub(crate) fn into_weights(self) -> Vec<u8> {
         self.weights
     }
-    /// The JSON manifest: format, weight revision, resolved architecture, observation and
-    /// action schemas, weight tensor specs, the weights' SHA-256 and the producer.
+    /// JSON manifest with model configuration, tensor specs, digest, and producer provenance.
     pub fn manifest_json(&self) -> &str {
         &self.manifest
     }
-    /// The `SafeTensors` weights payload whose tensor metadata and SHA-256 the manifest records.
+    /// `SafeTensors` weights payload described by the manifest.
     pub fn weights(&self) -> &[u8] {
         &self.weights
     }
-    /// Validates and constructs an inference checkpoint using [`SnapshotLimits::default`].
+    /// Validate manifest and weights using [`SnapshotLimits::default`].
     ///
-    /// Validation checks the manifest, `SafeTensors` payload, tensor metadata, and payload digest.
-    /// Returns [`SnapshotError`] for malformed or unsupported data, mismatched metadata or digest,
-    /// and configured or format safety limits, including the default weights byte limit.
+    /// Returns [`SnapshotError`] for malformed or unsupported data, metadata or digest mismatch,
+    /// or format and payload limits (including the default weights limit).
+    /// SHA-256 checks payload integrity against the manifest digest. A trusted source is required
+    /// to establish authenticity.
     pub fn from_parts(manifest: String, weights: Vec<u8>) -> Result<Self, SnapshotError> {
         Self::from_parts_with_limits(manifest, weights, SnapshotLimits::default())
     }
-    /// Validates and constructs an inference checkpoint with caller-supplied limits.
+    /// Validate manifest and weights with caller-supplied limits.
     ///
-    /// Validation checks the manifest, `SafeTensors` payload, tensor metadata, and payload digest.
-    /// Returns [`SnapshotError`] for malformed or unsupported data, mismatched metadata or digest,
-    /// and configured or format safety limits. `limits.max_weights_bytes` bounds the weights
-    /// payload; the manifest and tensor structure also have format-defined limits.
+    /// Returns [`SnapshotError`] for malformed or unsupported data, metadata or digest mismatch,
+    /// or format and payload limits. `limits.max_weights_bytes` bounds weights. Manifest and tensor
+    /// structure retain format-defined limits.
+    /// SHA-256 checks payload integrity against the manifest digest. A trusted source is required
+    /// to establish authenticity.
     pub fn from_parts_with_limits(
         manifest: String,
         weights: Vec<u8>,
@@ -95,25 +96,24 @@ impl Checkpoint {
 
 #[cfg(all(feature = "training", feature = "checkpoint"))]
 impl TrainerCheckpoint {
-    /// The JSON manifest, bound to its inference checkpoint by that manifest's SHA-256 and the
-    /// weight revision; it also records the recipe, optimizer payload metadata, fit steps and
-    /// optional keyed RNG state.
+    /// JSON manifest bound to inference weights by manifest digest and model revision. It records
+    /// the recipe, optimizer metadata, fit steps, and optional keyed RNG state.
     pub fn manifest_json(&self) -> &str {
         &self.manifest
     }
-    /// The serialized optimizer record, whose length and SHA-256 the manifest records.
+    /// Serialized optimizer record described by the manifest.
     pub fn optimizer_bytes(&self) -> &[u8] {
         &self.optimizer
     }
     pub(crate) fn into_parts(self) -> (String, Vec<u8>) {
         (self.manifest, self.optimizer)
     }
-    /// Validates and constructs a trainer checkpoint using the supplied limits.
+    /// Validate trainer manifest and optimizer payload with supplied limits.
     ///
-    /// Validation checks the manifest, optimizer payload length and digest, and supported trainer
-    /// format metadata. Returns [`SnapshotError`] for malformed or unsupported data, a payload
-    /// mismatch, or a configured safety limit. `limits.max_optimizer_bytes` bounds the optimizer
-    /// payload; the manifest also has a format-defined size limit.
+    /// Returns [`SnapshotError`] for malformed or unsupported data, payload mismatch, or limits.
+    /// `limits.max_optimizer_bytes` bounds the payload. Manifest size has a format-defined limit.
+    /// SHA-256 checks payload integrity against the manifest digest. A trusted source is required
+    /// to establish authenticity.
     pub fn from_parts(
         manifest: String,
         optimizer: Vec<u8>,
@@ -337,7 +337,7 @@ impl RngStreamV1 {
 
 #[cfg(all(feature = "training", feature = "checkpoint"))]
 impl RngSnapshot {
-    /// Pair `key` with the cursors of the streams drawn from it, keeping their order.
+    /// Pair a key with its stream cursors, preserving their order.
     ///
     /// # Errors
     ///
@@ -353,11 +353,11 @@ impl RngSnapshot {
         }
         Ok(Self { key, streams })
     }
-    /// The key shared by every stream; the manifest stores its seed as 16 hex digits.
+    /// Key shared by every stream. The manifest stores its seed as 16 hexadecimal digits.
     pub const fn key(&self) -> NoiseKey {
         self.key
     }
-    /// The cursors in the order given to [`Self::try_new`], each naming a distinct stream.
+    /// Distinct stream cursors in the order passed to [`Self::try_new`].
     pub fn streams(&self) -> &[StreamCursor] {
         &self.streams
     }
@@ -365,7 +365,7 @@ impl RngSnapshot {
 
 #[cfg(all(feature = "training", feature = "checkpoint"))]
 impl StreamCursor {
-    /// Unvalidated; [`RngSnapshot::try_new`] rejects two cursors for the same `stream`.
+    /// Create a cursor. [`RngSnapshot::try_new`] rejects duplicate streams.
     pub const fn new(stream: TrainerStream, id: StreamId, next_counter: u64) -> Self {
         Self {
             stream,
@@ -373,7 +373,7 @@ impl StreamCursor {
             next_counter,
         }
     }
-    /// The trainer stream this cursor positions, unique within one [`RngSnapshot`].
+    /// Stream positioned by this cursor.
     pub const fn stream(&self) -> TrainerStream {
         self.stream
     }

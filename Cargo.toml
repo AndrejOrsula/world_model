@@ -4,67 +4,53 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0 OR MIT"
-description = "Reusable action-conditioned dynamics models in Rust"
+description = "Action-conditioned world models for Rust"
 readme = "README.md"
 repository = "https://github.com/AndrejOrsula/world_model"
 keywords = ["world-model", "model-based-rl", "machine-learning", "burn"]
 categories = ["science", "algorithms"]
 include = [
     "/Cargo.toml",
-    # Anchored: an unanchored pattern also matches nested files such as
-    # `web/node_modules/playwright-core/NOTICE`, even when Git ignores them.
+    # Anchor package roots so nested copies cannot enter the archive.
     "/README.md",
     "/LICENSE-APACHE",
     "/LICENSE-MIT",
     "/NOTICE",
     "src/**",
-    # Nothing under `tests/`: integration tests, recorded oracles and their fixtures stay in the
+    # Keep integration tests, recorded oracles and fixtures out of the archive.
 ]
 
-# `document-features` renders the `##` comments below into the crate documentation.
 [features]
 default = ["flex"]
-## Single-threaded CPU backend for the default inference path (enabled by default).
 flex = ["burn/flex"]
-## Enables Burn autodiff and optimizers, including the standalone dynamics model fitter.
 training = ["burn/autodiff", "burn/optim"]
-## Adds serialization for configuration inputs and action schemas.
 serde = ["dep:serde"]
-## Adds versioned inference snapshots and, together with `training`, resumable trainer checkpoints;
-## implies `serde`.
 checkpoint = [
     "serde",
     "dep:serde_json",
-    "dep:burn-store",
-    "dep:burn-pack",
     "dep:safetensors",
     "dep:serde_path_to_error",
     "dep:sha2",
     "burn/safetensors",
 ]
-## Enables SIMD Flex kernels; numerical comparisons use the declared tolerances.
 simd = ["flex", "burn/simd"]
-## Enables parallel Flex kernels; numerical comparisons use the declared tolerances.
 rayon = ["flex", "burn/rayon"]
-## Enables the WGPU backend; callers choose the device at runtime.
 wgpu = ["burn/wgpu"]
 
 [dependencies]
 burn = { version = "=0.22.1", default-features = false, features = ["std"] }
-rand = "0.10.3"
+rand = "0.10.4"
 thiserror = "2.0.21"
 serde = { version = "1.0.229", features = ["derive"], optional = true }
 serde_json = { version = "1.0.154", features = ["float_roundtrip"], optional = true }
-burn-store = { version = "=0.22.1", default-features = false, features = ["std", "safetensors"], optional = true }
-burn-pack = { version = "=0.22.1", optional = true }
 safetensors = { version = "=0.8.0", optional = true }
 serde_path_to_error = { version = "0.1.20", optional = true }
 sha2 = { version = "0.11.1", optional = true }
-document-features = "0.2.12"
 
 [workspace]
 resolver = "3"
 
+# Shared lint baseline with local entries.
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_debug_implementations = "warn"
@@ -77,40 +63,32 @@ todo = "warn"
 unimplemented = "warn"
 unwrap_used = "warn"
 use_self = "warn"
-# Local carve-outs from `pedantic`, each kept at priority 0 below the baseline's own lints.
-# Adding `#[must_use]` to public functions and methods is an API decision this crate has not made.
+# Local pedantic exceptions (priority 0).
 must_use_candidate = "allow"
 return_self_not_must_use = "allow"
-# Changing a public parameter from a value to a reference breaks callers.
+# Preserve public by-value signatures.
 needless_pass_by_value = "allow"
-# Not every fallible or panicking public function has its own `# Errors` or `# Panics` section
-# yet; writing them is a documentation task, not a mechanical lint fix.
+# Error and panic sections remain a documentation task.
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
-# The numeric code converts between float and integer widths on purpose, and rewriting a cast
-# risks the bit-exact goldens.
+# Intentional numeric conversions preserve golden results.
 cast_possible_truncation = "allow"
 cast_possible_wrap = "allow"
 cast_precision_loss = "allow"
 cast_sign_loss = "allow"
-# Tests and goldens compare exact float values on purpose.
+# Tests and goldens compare exact floats.
 float_cmp = "allow"
-# Splitting long functions is a refactor, not a lint fix.
+# Function splitting is a separate refactor.
 too_many_lines = "allow"
-# The model code keeps the mathematical names of its sources.
+# Preserve mathematical source names.
 many_single_char_names = "allow"
 similar_names = "allow"
-# The `write!` alternative needs an unwrap of an infallible result, which `unwrap_used` reports.
+# `write!` collection requires an infallible unwrap.
 format_collect = "allow"
 format_push_string = "allow"
 
-# burn-flex enables `gemm/f16`. gemm-f16 0.19 calls gemm-common's `#[inline]` half-precision NEON
-# asm helpers (`vfmaq_laneq_f16` and three siblings), which lack `#[target_feature(enable =
-# "fp16")]`. At opt-level 0 they are emitted out of line, where aarch64-unknown-linux-gnu has no
-# `fullfp16` and the assembler rejects them; optimized, they inline into gemm-f16's fp16 kernels
-# in every build tested so far. Release builds already optimize; this keeps `cargo test` building
-# on aarch64 Linux. A workspace that depends on world_model needs the same override in its own
-# root manifest.
+# Optimize gemm-f16's NEON helpers for aarch64 Linux dev builds.
+# Dependent workspaces need this override in their root manifest too.
 [profile.dev.package.gemm-f16]
 opt-level = 3
 

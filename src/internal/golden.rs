@@ -1,9 +1,8 @@
 //! Exact Flex goldens keyed by floating-point class (test support).
 //!
-//! Flex runs matrix products through `gemm`, which picks its micro-kernel when first called: FMA on
-//! an `x86_64` host that has it, NEON on `aarch64`, scalar code otherwise; the C library picks its
-//! `sin`/`exp` variants the same way. Each kernel rounds differently, so reports compare only
-//! within a floating-point class. A different class needs its own reviewed golden.
+//! Flex selects FMA on capable `x86_64`, NEON on `aarch64`, and scalar kernels otherwise. Math
+//! library variants also differ. Rounding varies by host class, so reports match only within the
+//! recorded class. Unknown classes and mismatches fail with the full report.
 #[cfg(feature = "flex")]
 use burn::Tensor;
 

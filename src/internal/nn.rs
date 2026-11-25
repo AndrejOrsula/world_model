@@ -68,11 +68,10 @@ impl Mlp {
         self.fc2.forward(activation::relu(self.fc1.forward(x)))
     }
 
-    /// Polyak (EMA) blend toward `live`, per parameter: `self <- tau*self + (1-tau)*live`.
+    /// Polyak blend each parameter toward `live` using `self <- tau*self + (1-tau)*live`.
     ///
-    /// `tau == 0` copies `live`; `tau == 1` keeps `self`. The result is detached, so a
-    /// target network takes no gradient through `live`. Draws no RNG. The caller
-    /// chooses the target, `tau` and the update cadence.
+    /// `tau == 0` copies `live`. `tau == 1` keeps `self`. The result is detached and draws no RNG.
+    /// The caller chooses the target and update cadence.
     ///
     /// # Errors
     ///
@@ -130,9 +129,9 @@ fn blend_param<const D: usize>(
     target.map(|value| (value.mul_scalar(tau) + live.mul_scalar(1.0 - tau)).detach())
 }
 
-/// A small convolutional encoder for IMAGE observations: two stride-2 conv layers
-/// (channels 16 then 32, 3×3, "same" padding → each halves the spatial size) followed
-/// by a linear projection to the latent. Input is `[batch, channels, height, width]`.
+/// Convolutional image encoder with two stride-2, 3×3 same-padded layers, using 16 then 32
+/// channels, followed by a linear projection to the latent. Input shape is
+/// `[batch, channels, height, width]`.
 #[derive(Module, Debug)]
 pub struct ConvEncoder {
     conv1: Conv2d,
@@ -274,7 +273,7 @@ impl ConvEncoder {
     }
 }
 
-/// Vector, pixel, or ordered mixed encoder used by dynamics model.
+/// Vector, pixel, or ordered mixed encoder.
 #[derive(Module, Debug)]
 #[allow(clippy::large_enum_variant)]
 pub enum LatentEncoder {
@@ -309,9 +308,8 @@ impl LatentEncoder {
     }
 }
 
-/// Ordered, neutral description of one component in a flat mixed observation.
-/// Offsets are checked against the declaration-order packed payload by
-/// [`MixedEncoder::try_new_compat`].
+/// Description of one component in a flat mixed observation. The compatibility constructor
+/// checks offsets against the declaration-order packed payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MixedComponentDescriptor {
     State {
@@ -751,8 +749,8 @@ impl MixedEncoder {
     }
 }
 
-/// Minimal GRU cell (Burn's public `Gru::forward` only returns the hidden
-/// sequence, not the final state, so we own a single-step cell).
+/// Single-step GRU cell. Burn's `Gru::forward` returns the hidden sequence and omits the final
+/// state.
 #[derive(Module, Debug)]
 pub struct GruCell {
     update: Linear,

@@ -232,6 +232,49 @@ fn keyed_model(config: &ResolvedConfig, device: &Device, key: u64) -> Model {
         .unwrap()
 }
 
+fn record_horizon_errors(
+    out: &mut String,
+    name: &str,
+    lanes: usize,
+    rolled: &[f32],
+    frozen: &[f32],
+) {
+    let label = format!("{name} B={lanes} horizon");
+    let values = rolled
+        .iter()
+        .chain(frozen)
+        .map(|value| format!("{:08x}", value.to_bits()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if lanes != 2 {
+        out.push_str(&format!("{label} {values}\n"));
+        return;
+    }
+
+    println!("{label} {values}");
+    let expected = match name {
+        "vector" => [0x3e98_ba07, 0x3ef3_2530, 0x3e94_f614, 0x3ef5_b36b],
+        "pixel" => [0x3e85_b461, 0x3efa_8cfc, 0x3e88_9fce, 0x3ef8_9c2b],
+        _ => panic!("no batched horizon golden for {name}"),
+    };
+    assert_eq!(
+        (rolled.len(), frozen.len()),
+        (2, 2),
+        "{name} horizon lengths"
+    );
+
+    // The x86 SIMD mean sums its lanes in pairs. These scalar reference values are positive.
+    let max_ulps = u32::from(cfg!(all(target_arch = "x86_64", feature = "simd")));
+    for (index, (value, reference)) in rolled.iter().chain(frozen).zip(expected).enumerate() {
+        let bits = value.to_bits();
+        assert!(
+            bits.abs_diff(reference) <= max_ulps,
+            "{label}[{index}] got {bits:08x}, expected {reference:08x} within {max_ulps} ULP"
+        );
+    }
+    out.push_str(&format!("{label}\n"));
+}
+
 /// The oracle report for `device`; with an autodiff device it also digests gradients.
 fn report(device: &Device) -> String {
     let mut out = String::new();
@@ -338,12 +381,7 @@ fn report(device: &Device) -> String {
                 device,
             )
             .unwrap();
-            let curves = rolled
-                .iter()
-                .chain(&frozen)
-                .map(|value| format!("{:08x}", value.to_bits()))
-                .collect::<Vec<_>>();
-            out.push_str(&format!("{name} B={lanes} horizon {}\n", curves.join(" ")));
+            record_horizon_errors(&mut out, name, lanes, &rolled, &frozen);
         }
         for (lanes, particles) in [(1, 1), (1, 3), (2, 1), (2, 3)] {
             let horizon = 3;
@@ -422,7 +460,7 @@ fn inference_paths_match_the_recorded_oracle() {
                  vector B=1 run_sequence 3eee31da 3f7ee532 3dccccce 3ec50672 3f563937 draws=9\n\
                  vector B=1 horizon 3e133d96 3f20370c 3e0ef393 3f251a89\n\
                  vector B=2 run_sequence 3ee1fcee 3f55b3e2 3dccccce 3ec5ef9b 3f5a8f08 draws=18\n\
-                 vector B=2 horizon 3e98ba07 3ef32530 3e94f614 3ef5b36b\n\
+                 vector B=2 horizon\n\
                  vector B=1 P=1 keyed obs=8bc5139bbe9f6b79 latents=fa583015d16d3a08\n\
                  vector B=1 P=1 compat obs=9cd2cab2e5ea9e6c latents=27ab54e4f92cfac8\n\
                  vector B=1 P=3 keyed obs=6e02c656f50c7612 latents=0ecb978cf1f70dc8\n\
@@ -443,7 +481,7 @@ fn inference_paths_match_the_recorded_oracle() {
                  pixel B=1 run_sequence 3ed0c0da 3f996a3b 3dccccce 3ed3513b 3f67560a draws=6\n\
                  pixel B=1 horizon 3de31898 3f36ee28 3df069cd 3f30f50c\n\
                  pixel B=2 run_sequence 3edbcd44 3f6004e0 3dccccce 3ec020af 3f647068 draws=12\n\
-                 pixel B=2 horizon 3e85b461 3efa8cfc 3e889fce 3ef89c2b\n\
+                 pixel B=2 horizon\n\
                  pixel B=1 P=1 keyed obs=ac255b5f0a3046c9 latents=3c7aa856a382a1a5\n\
                  pixel B=1 P=1 compat obs=88c02232e291bb2f latents=325e0f1bb813bb95\n\
                  pixel B=1 P=3 keyed obs=61332f646df533ce latents=565199579c5d6e65\n\
@@ -468,7 +506,7 @@ fn inference_paths_match_the_recorded_oracle() {
                  vector B=1 run_sequence 3eee31da 3f7ee533 3dccccce 3ec50672 3f563937 draws=9\n\
                  vector B=1 horizon 3e133d96 3f20370c 3e0ef393 3f251a89\n\
                  vector B=2 run_sequence 3ee1fcee 3f55b3e2 3dccccce 3ec5ef9b 3f5a8f08 draws=18\n\
-                 vector B=2 horizon 3e98ba07 3ef32530 3e94f614 3ef5b36b\n\
+                 vector B=2 horizon\n\
                  vector B=1 P=1 keyed obs=c27d53f0cddc930a latents=fa583015d16d3a08\n\
                  vector B=1 P=1 compat obs=15b7a0971c8060a5 latents=27ab54e4f92cfac8\n\
                  vector B=1 P=3 keyed obs=6e02c656f50c7612 latents=0ecb978cf1f70dc8\n\
@@ -489,7 +527,7 @@ fn inference_paths_match_the_recorded_oracle() {
                  pixel B=1 run_sequence 3ed0c0da 3f996a3c 3dccccce 3ed3513b 3f67560a draws=6\n\
                  pixel B=1 horizon 3de31897 3f36ee28 3df069cd 3f30f50c\n\
                  pixel B=2 run_sequence 3edbcd44 3f6004e0 3dccccce 3ec020af 3f647068 draws=12\n\
-                 pixel B=2 horizon 3e85b461 3efa8cfc 3e889fce 3ef89c2b\n\
+                 pixel B=2 horizon\n\
                  pixel B=1 P=1 keyed obs=7cd4dc73328e7a06 latents=3c7aa856a382a1a5\n\
                  pixel B=1 P=1 compat obs=42e99a5996e0d67e latents=325e0f1bb813bb95\n\
                  pixel B=1 P=3 keyed obs=61332f646df533ce latents=565199579c5d6e65\n\

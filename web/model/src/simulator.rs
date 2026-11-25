@@ -1,10 +1,7 @@
-//! Deterministic XY Cartesian gantry (pick-and-place robot) simulator.
+//! Deterministic XY Cartesian gantry simulator.
 //!
-//! The two belt-driven axes are mechanically decoupled, so each advances independently. An
-//! axis integrates a DC-motor force proportional to the normalized command, linear damping
-//! (back-EMF plus viscous friction), Coulomb friction with stiction, and rigid end-stops at
-//! its travel limit. The x axis carries the y beam, so it moves more mass; both carry the
-//! payload held by the tool head.
+//! Axes move independently under commanded motor force, linear damping, Coulomb friction and
+//! stiction, with rigid end-stops. The x axis carries the y beam. Both axes carry the payload.
 
 /// Control period in seconds (20 Hz servo loop).
 pub const DT: f32 = 0.05;

@@ -1,16 +1,11 @@
-//! Dynamics model objective coefficients ([`Objective`]) and the loss terms that loss computations
-//! return.
+//! Dynamics model objective coefficients and returned loss terms.
 
 use burn::tensor::Tensor;
 
 use crate::error::ObjectiveError;
 
-/// KL shaping coefficients for one dynamics model training objective.
-///
-/// [`Objective::new`] accepts nonnegative `free_bits` and `kl_scale` values and a
-/// `kl_balance` value in `0..=1`. Every coefficient must be finite and representable as `f32`:
-/// conversion must remain finite, and a nonzero value must not underflow to zero. Zero is valid
-/// for all three coefficients. The default coefficients are `free_bits = 0.1`,
+/// KL shaping coefficients. Values must be finite and representable as `f32`. `free_bits` and
+/// `kl_scale` are nonnegative. `kl_balance` is in `0..=1`. Defaults are `free_bits = 0.1`,
 /// `kl_balance = 0.8`, and `kl_scale = 0.2`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
@@ -20,8 +15,7 @@ pub struct Objective {
     kl_scale: f64,
 }
 
-/// Whether `value` survives the `f32` conversion the loss tensors use: finite, and a nonzero
-/// value does not underflow to zero (which would silently remove its term).
+/// Whether conversion to `f32` remains finite and preserves nonzero values.
 fn representable_as_f32(value: f64) -> bool {
     let narrowed = value as f32;
     value.is_finite() && narrowed.is_finite() && (value == 0.0 || narrowed != 0.0)
@@ -30,9 +24,8 @@ fn representable_as_f32(value: f64) -> bool {
 impl Objective {
     /// Create an objective from KL shaping coefficients.
     ///
-    /// `free_bits` and `kl_scale` must be finite, nonnegative, and representable as `f32`.
-    /// `kl_balance` must be finite, in `0..=1`, and representable as `f32`. A nonzero value that
-    /// converts to zero as `f32`, or a value that converts to infinity, is rejected.
+    /// Values must be finite and representable as `f32`. `free_bits` and `kl_scale` must be
+    /// nonnegative. `kl_balance` must be in `0..=1`.
     pub fn new(free_bits: f64, kl_balance: f64, kl_scale: f64) -> Result<Self, ObjectiveError> {
         if !representable_as_f32(free_bits) || free_bits < 0.0 {
             return Err(ObjectiveError::Invalid {
@@ -58,15 +51,15 @@ impl Objective {
             kl_scale,
         })
     }
-    /// Return the nonnegative KL free-bits floor, representable as `f32`.
+    /// Return the free-bits floor.
     pub fn free_bits(self) -> f64 {
         self.free_bits
     }
-    /// Return the KL balance coefficient in `0..=1`, representable as `f32`.
+    /// Return the KL balance coefficient.
     pub fn kl_balance(self) -> f64 {
         self.kl_balance
     }
-    /// Return the nonnegative KL scale, representable as `f32`.
+    /// Return the KL scale.
     pub fn kl_scale(self) -> f64 {
         self.kl_scale
     }
@@ -85,10 +78,7 @@ impl Default for Objective {
 #[must_use]
 #[non_exhaustive]
 #[derive(Debug)]
-/// Reconstruction and KL terms returned by a dynamics model loss computation.
-///
-/// Each field is a rank-1 tensor containing that term's aggregate value. Use
-/// [`DynamicsLosses::weighted_total`] to combine them with a KL scale.
+/// Aggregate reconstruction and shaped KL terms, each a rank-1 tensor.
 pub struct DynamicsLosses {
     /// Aggregate reconstruction loss.
     pub reconstruction: Tensor<1>,
@@ -96,35 +86,30 @@ pub struct DynamicsLosses {
     pub kl: Tensor<1>,
 }
 
-/// Normalized terms from the full dynamics model sequence objective.
-///
-/// Each field is a one-element tensor attached to the model's graph. Reconstruction, reward,
-/// KL, and continuation are normalized by the mask sum (at least one); open-loop reconstruction
-/// is normalized by the mask sum over predicted steps (at least one).
+/// Normalized terms from the full sequence objective. Each is a one-element tensor on the model's
+/// graph. Reconstruction, reward, KL, and continuation divide by `max(mask_sum, 1)`. Open-loop
+/// reconstruction divides by `max(predicted_mask_sum, 1)`.
 #[must_use]
 #[non_exhaustive]
 #[derive(Debug)]
 pub struct SequenceObjectiveLosses {
-    /// Feature-mean squared reconstruction error, divided by the mask sum (at least one).
+    /// Feature-mean squared reconstruction error, normalized by `max(mask_sum, 1)`.
     pub reconstruction: Tensor<1>,
-    /// Reward loss over `[h_t, z_t, a_t]`: squared error for the scalar head, symlog two-hot
-    /// cross-entropy for the categorical head; normalized like `reconstruction`.
+    /// Reward loss over `[h_t, z_t, a_t]`. It uses scalar-head squared error or categorical-head
+    /// symlog two-hot cross-entropy and is normalized like `reconstruction`.
     pub reward: Tensor<1>,
-    /// Balanced posterior-prior KL with the summed free-bits floor; normalized like
-    /// `reconstruction`.
+    /// Balanced posterior-prior KL with summed free-bits floor. Normalized like `reconstruction`.
     pub kl: Tensor<1>,
-    /// Free-running (latent-overshooting) reconstruction: warmup on the posterior, then roll
-    /// the prior and reconstruct against truth; normalized by predicted valid rows.
+    /// Reconstruction after posterior warmup and prior rollout. Normalized by predicted valid rows.
     pub open_loop: Tensor<1>,
-    /// Continuation binary-cross-entropy (predict survival vs. the fall), the control signal;
-    /// normalized like `reconstruction`.
+    /// Continuation binary cross-entropy, normalized like `reconstruction`.
     pub continuation: Tensor<1>,
 }
 
 impl DynamicsLosses {
     /// Combine reconstruction and KL terms as `reconstruction + kl * kl_scale`.
     ///
-    /// Consumes the loss terms and returns their weighted total as a rank-1 tensor.
+    /// Consume the terms and return their weighted total as a rank-1 tensor.
     pub fn weighted_total(self, kl_scale: f32) -> Tensor<1> {
         self.reconstruction + self.kl.mul_scalar(kl_scale)
     }

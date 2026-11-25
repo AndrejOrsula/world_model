@@ -58,7 +58,11 @@ test("starter loader rejects failed HTTP responses", async () => {
 test("every worker status after the WASM model loads carries its protocol schema", () => {
   const statusSource = workerSource.match(/function status\(state, message, error\) \{[\s\S]*?\n\}/)?.[0];
   assert.ok(statusSource, "worker exposes its status implementation");
-  assert.match(workerSource, /protocolSchema = wasm\.protocol_schema\(\);[\s\S]*status\("ready", "Starter model ready"\)/,
+  const createLab = workerSource.match(/async function createLab\b[\s\S]*?\n\}/)?.[0];
+  assert.ok(createLab, "worker exposes its model initializer");
+  const firstReady = createLab.indexOf('status("ready",');
+  assert.ok(firstReady >= 0, "worker reports the initialized model as ready");
+  assert.match(createLab.slice(0, firstReady), /protocolSchema = wasm\.protocol_schema\(\);/,
     "worker records the WASM protocol schema before its first ready status");
   const posted = [];
   const context = { scope: { postMessage: (message) => posted.push(message) }, SCHEMA: 1, trained: true, updates: 3,

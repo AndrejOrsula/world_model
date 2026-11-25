@@ -57,7 +57,7 @@ async function starterBytes() {
 }
 
 async function createLab(loadStarter = true) {
-  status("loading", "Loading the browser model");
+  status("loading", "Loading model…");
   const wasm = await import("./pkg/world_model_web.js");
   if (typeof wasm.default === "function") {
     await wasm.default(new URL("./pkg/world_model_web_bg.wasm", import.meta.url));
@@ -76,7 +76,7 @@ async function createLab(loadStarter = true) {
   lab = next;
   trained = Boolean(description.trained);
   updates = Number.isInteger(description.updates) ? description.updates : 0;
-  status("ready", "Starter model ready");
+  status("ready", "Model ready.");
 }
 
 function sendCanceled(message, reason = "canceled") {
@@ -119,7 +119,7 @@ async function runTrain(message, steps) {
   queuedTeach = null;
   current = task;
   const completed = [];
-  status("training", "Teaching the model");
+  status("training", "Training…");
   try {
     for (let step = 0; step < steps; step += 1) {
       if (task.cancelled) break;
@@ -139,10 +139,10 @@ async function runTrain(message, steps) {
     }
     if (task.cancelled) sendCanceled(task, `Teaching canceled after ${completed.length} updates`);
     else reply(task, { ok: true, result: { updates, completed } });
-    status("ready", task.cancelled ? "Teaching canceled" : "Teaching complete");
+    status("ready", task.cancelled ? "Training canceled." : "Training complete.");
   } catch (error) {
     errorReply(task, error);
-    status("error", "Teaching failed", { code: error?.code || "training_error", message: String(error?.message || error) });
+    status("error", "Training failed.", { code: error?.code || "training_error", message: String(error?.message || error) });
   } finally {
     current = null;
     activeTeach = false;
@@ -180,7 +180,7 @@ async function runReset(message) {
     reply(message, { ok: true, result: { trained, updates } });
   } catch (error) {
     errorReply(message, error);
-    status("error", "Model reset failed", { code: error?.code || "load_error", message: String(error?.message || error) });
+    status("error", "Reset failed.", { code: error?.code || "load_error", message: String(error?.message || error) });
   } finally {
     current = null;
     resetQueued = false;
@@ -226,4 +226,4 @@ function onMessage(event) {
 }
 
 scope.addEventListener("message", onMessage);
-void createLab().catch((error) => status("error", "Could not load the starter model", { code: "load_error", message: String(error?.message || error) }));
+void createLab().catch((error) => status("error", "Could not load model.", { code: "load_error", message: String(error?.message || error) }));

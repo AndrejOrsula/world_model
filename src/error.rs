@@ -1,12 +1,9 @@
-//! Error types returned by configuration, data, model, objective, recipe, snapshot and fit
-//! operations.
+//! Errors returned by configuration, data, model, objective, recipe, snapshot and fit APIs.
 
 #[cfg(feature = "training")]
 use burn::backend::ExecutionError;
 #[cfg(feature = "checkpoint")]
-use burn::store::RecordError;
-#[cfg(feature = "checkpoint")]
-use burn_store::SafetensorsStoreError;
+use burn::store::{RecordError, SafetensorsStoreError};
 #[cfg(feature = "checkpoint")]
 use safetensors::SafeTensorError;
 use thiserror::Error;
@@ -14,7 +11,7 @@ use thiserror::Error;
 #[cfg(all(feature = "checkpoint", feature = "training"))]
 use crate::snapshot::TrainerStream;
 
-/// Errors raised while validating or resolving model configuration.
+/// Model configuration validation or resolution errors.
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ConfigError {
@@ -29,7 +26,7 @@ pub enum ConfigError {
     ClearRequired { field: &'static str },
 }
 
-/// Errors raised while validating objective configuration or computing its terms.
+/// Objective configuration or term-computation errors.
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ObjectiveError {
@@ -41,7 +38,7 @@ pub enum ObjectiveError {
 }
 
 #[cfg(feature = "training")]
-/// Errors raised while validating a training recipe.
+/// Training recipe validation errors.
 #[derive(Debug, Error, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub enum RecipeError {
@@ -51,7 +48,7 @@ pub enum RecipeError {
     InvalidLearningRate,
 }
 
-/// Errors raised while validating input data and tensor readbacks.
+/// Input data validation and tensor readback errors.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DataError {
@@ -73,22 +70,22 @@ pub enum DataError {
     TensorReadback { field: &'static str },
 }
 
-/// Errors raised by model operations, including incompatible inputs and recurrent state.
+/// Model operation errors, including incompatible inputs and recurrent state.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ModelError {
-    /// A carry or posterior was created before the model's weights changed.
+    /// Carry or posterior predates a weight change.
     #[error("carry belongs to a different model weight revision")]
     StaleCarry,
-    /// A carry or posterior's configuration digest differs from the current model's digest.
+    /// Carry or posterior configuration digest differs from the model.
     #[error(
         "state configuration digest {actual:#034x} does not match model configuration {expected:#034x}"
     )]
     ConfigMismatch { expected: u128, actual: u128 },
-    /// A carry or posterior's semantic configuration identity differs from the model's.
+    /// Carry or posterior semantic identity differs from the model.
     #[error("state configuration identity does not match the model configuration")]
     SemanticIdentityMismatch,
-    /// An input tensor or recurrent state is on a different device or autodiff mode.
+    /// Input tensor or recurrent state uses a different device or autodiff mode.
     #[error("tensor or state belongs to a different device or autodiff mode")]
     DeviceMismatch,
     #[error("invalid model input: {0}")]
@@ -106,7 +103,7 @@ pub enum ModelError {
 }
 
 #[cfg(feature = "checkpoint")]
-/// Errors raised while reading, validating, or writing model and trainer checkpoints.
+/// Model or trainer checkpoint read, validation or write errors.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum SnapshotError {
@@ -138,7 +135,7 @@ pub enum SnapshotError {
     Optimizer { reason: String },
     #[error("trainer checkpoint is missing optimizer state for parameter {path:?}")]
     MissingOptimizerState { path: String },
-    /// The optimizer record's presence disagrees with whether any fit steps were completed.
+    /// Optimizer record presence disagrees with completed fit steps.
     #[error("optimizer state has {state_tensors} tensors at fit step {fit_steps}")]
     OptimizerProgressMismatch {
         fit_steps: u64,
@@ -146,10 +143,10 @@ pub enum SnapshotError {
     },
     #[error("duplicate trainer RNG stream {stream:?}")]
     #[cfg(feature = "training")]
-    /// An RNG snapshot contains more than one cursor for the same trainer stream.
+    /// RNG snapshot has multiple cursors for one trainer stream.
     DuplicateRngStream { stream: TrainerStream },
     #[error("optimizer record codec failed")]
-    BurnPack(#[source] burn_pack::Error),
+    BurnPack(#[source] burn::store::burn_pack::Error),
     #[error("Burn optimizer record failed")]
     BurnRecord(#[source] RecordError),
     #[error("checkpoint store operation failed")]
@@ -161,7 +158,7 @@ pub enum SnapshotError {
 }
 
 #[cfg(feature = "training")]
-/// Errors raised while validating or applying a training step.
+/// Training step validation or application errors.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum FitError {

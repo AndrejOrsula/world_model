@@ -52,15 +52,15 @@ SITE_FILES = (
     ("demo-kit/MANIFEST.json", "demo-kit/MANIFEST.json"),
 )
 WASM_TARGET = "wasm32-unknown-unknown"
-WASM_BINDGEN_VERSION = "0.2.129"
-WASM_BINDGEN_ARCHIVE_SHA256 = "82d12bb940e2d4e72e0d5605387fc1b8ca179044e012b620f0ce4e7440e8320e"
-WASM_BINDGEN_BINARY_SHA256 = "fb59da714982a04273e9e4b09a85e523e5dd04de35b1a4a8b1641785ee7a71cf"
-WASM_BINDGEN_ARCHIVE_BYTES = 11_695_824
+WASM_BINDGEN_VERSION = "0.2.130"
+WASM_BINDGEN_ARCHIVE_SHA256 = "9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f"
+WASM_BINDGEN_BINARY_SHA256 = "ca4df773020dae87d92b9eadb2b85412bea7a9cf6318ab9999dd119fd9f46931"
+WASM_BINDGEN_ARCHIVE_BYTES = 11_860_397
 WASM_BINDGEN_URL = (
-    "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.129/"
-    "wasm-bindgen-0.2.129-x86_64-unknown-linux-musl.tar.gz"
+    "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/"
+    "wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz"
 )
-WASM_BINDGEN_MEMBER = "wasm-bindgen-0.2.129-x86_64-unknown-linux-musl/wasm-bindgen"
+WASM_BINDGEN_MEMBER = "wasm-bindgen-0.2.130-x86_64-unknown-linux-musl/wasm-bindgen"
 
 
 class BuildError(RuntimeError):
@@ -426,7 +426,7 @@ def _wasm_bindgen_candidates() -> list[Path]:
                            / f"wasm-bindgen-{WASM_BINDGEN_VERSION}-x86_64-unknown-linux-musl/wasm-bindgen")
     home = Path.home()
     candidates.extend((
-        home / ".cache/trunk/wasm-bindgen-0.2.129/wasm-bindgen",
+        home / f".cache/trunk/wasm-bindgen-{WASM_BINDGEN_VERSION}/wasm-bindgen",
     ))
     return candidates
 
@@ -744,7 +744,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check", action="store_true",
                         help="validate an existing distribution without compiling")
     parser.add_argument("--wasm-bindgen", type=Path,
-                        help="path to the exact pinned wasm-bindgen 0.2.129 executable")
+                        help=f"path to the exact pinned wasm-bindgen {WASM_BINDGEN_VERSION} executable")
     parser.add_argument("--no-download", action="store_true",
                         help="fail when the pinned wasm-bindgen executable is not cached")
     args = parser.parse_args(argv)

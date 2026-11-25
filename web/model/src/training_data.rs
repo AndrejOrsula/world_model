@@ -1,9 +1,8 @@
-//! Reproducible, newly generated gantry trajectories for the starter and in-browser training.
+//! Seeded gantry trajectories for starter generation and browser training.
 //!
-//! Each batch row is one axis of the XY gantry over one episode. Rows alternate between the x
-//! and y axes; each draws a payload and a start state, then follows a pick-and-place servo
-//! policy (proportional-derivative moves between random waypoints plus exploration) or, in
-//! every sixth row, a jog that drives into an end-stop.
+//! Each episode trains one alternating x or y axis with a sampled payload and start state. The
+//! policy tracks random waypoints with PD control and exploration. Every sixth episode uses a
+//! jog that drives into an end-stop.
 
 use burn::tensor::Device;
 use rand::rngs::StdRng;
@@ -21,10 +20,9 @@ use crate::simulator::{
 
 pub const EPISODES: usize = 24;
 pub const TRANSITIONS: usize = 24;
-/// Per-axis observation: displacement from the episode's measured start (dm), velocity (m/s),
-/// inverse moving mass (1/kg), travel (m) and the start position as a fraction of travel. The
-/// model predicts displacement, which is exactly zero at the first observation; the constant
-/// start position tells it where the end-stops lie.
+/// Each per-axis observation contains displacement from start (dm), velocity (m/s), inverse
+/// moving mass (1/kg), travel (m), and start position as a fraction of travel. Displacement
+/// starts at zero. Start position conditions the model on the end-stop locations.
 pub const OBS_DIM: usize = 5;
 pub const ACTION_DIM: usize = 1;
 
@@ -41,15 +39,13 @@ pub fn action_schema() -> ActionSchema {
     }
 }
 
-/// Displacement observation units per metre (decimetres). A 50 ms control step moves the tool
-/// a few centimetres; in decimetres that motion sits well above the decoder's resolution.
+/// Displacement observation units per metre (decimetres).
 pub const DISPLACEMENT_SCALE: f32 = 10.0;
 
 pub fn training_config() -> Result<ResolvedConfig, Box<dyn std::error::Error>> {
     let mut layer = ConfigInput::new(OBS_DIM, ACTION_DIM);
-    // One observation must carry displacement, velocity, mass, axis and start position
-    // through the posterior, so the categorical latent is 8 groups of 16 classes (latent
-    // width 128), wider than the library default of 8 x 8.
+    // The 8-by-16 categorical latent represents the five observation features. The library
+    // default is 8-by-8.
     layer.hidden = Field::Set(48);
     layer.groups = Field::Set(8);
     layer.classes = Field::Set(16);

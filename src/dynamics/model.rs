@@ -1,5 +1,4 @@
-//! The opaque dynamics model [`Model`]: construction, checkpoints, observation, forecasting and
-//! loss evaluation.
+//! Dynamics model [`Model`] construction, checkpoints, inference and loss evaluation.
 
 use std::num::NonZeroUsize;
 use std::sync::OnceLock;
@@ -41,15 +40,14 @@ fn checked_next_counter(counter: &AtomicU64) -> Option<u64> {
     }
 }
 
-/// Opaque predictive dynamics model. Parameters stay hidden behind the library boundary.
+/// Opaque predictive dynamics model with private parameters.
 ///
 /// # Input validation
 ///
-/// Methods that take tensors directly (`observe*`, [`Model::encode`], [`Model::advance`],
-/// `forecast_*`, [`Model::transition_outputs`]) check metadata only: shape, dtype, device,
-/// autodiff mode and the carry or posterior identity. They never scan values, so the caller owns
-/// finiteness, value ranges and the observation, feature and action schema before upload.
-/// [`ValidatedBatch`] is the checked path for training data.
+/// Tensor methods (`observe*`, [`Model::encode`], [`Model::advance`], `forecast_*`,
+/// [`Model::transition_outputs`]) check metadata and state identity. They do not scan values.
+/// Callers must validate finiteness, ranges and observation, feature and action schemas before
+/// upload. [`ValidatedBatch`] validates training data.
 #[derive(Module, Debug)]
 pub struct Model {
     inner: Dynamics,
@@ -59,27 +57,24 @@ pub struct Model {
     shape: ModelShape,
 }
 
-/// Action-conditioned outputs from one posterior state. Both tensors retain their
-/// batch axis: reward is `[B, reward_head_width]`, continuation logit is `[B, 1]`.
+/// Action-conditioned predictions from one posterior. Reward has shape `[B, reward_head_width]`
+/// and the continuation logit has shape `[B, 1]`.
 #[must_use]
 #[non_exhaustive]
 #[derive(Debug)]
 pub struct TransitionOutputs {
-    /// Raw reward prediction `[B, 1]` for the scalar head, or `[B, reward_bins]` logits over the
-    /// symlog two-hot grid for the categorical head.
+    /// Raw reward has shape `[B, 1]` for scalar heads or `[B, reward_bins]` for symlog two-hot
+    /// logits.
     pub reward: Tensor<2>,
-    /// Logit whose sigmoid is the probability that the episode continues after this transition.
+    /// Logit whose sigmoid gives the probability the episode continues after this transition.
     pub continuation_logit: Tensor<2>,
 }
 
 pub use crate::config::Init;
 
-/// A validated transition batch uploaded once to a model's device, for repeated loss evaluation or
-/// fitting (for example the same minibatch in every epoch) without re-uploading it. Invalid rows
-/// are zeroed and the valid-row mask and reset boundaries are device tensors, exactly as
-/// [`Model::losses_transitions`] prepares them on every call. Any model with the same
-/// observation and action widths and the same action-schema identity, on the same device,
-/// accepts it.
+/// Validated transitions uploaded once for repeated loss evaluation or fitting. Invalid rows are
+/// zeroed. Validity masks and reset boundaries are device tensors. Models accept it when
+/// observation and action widths, action-schema identity and device match.
 #[derive(Clone, Debug)]
 #[must_use]
 pub struct PreparedTransitions {
@@ -88,7 +83,7 @@ pub struct PreparedTransitions {
     mask: Tensor<2>,
     reset: Tensor<2>,
     valid_rows: usize,
-    /// [`crate::data::ActionSchema::semantic_identity_material`] of the batch's schema.
+    /// Batch schema's [`crate::data::ActionSchema::semantic_identity_material`].
     action_schema: String,
 }
 

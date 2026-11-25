@@ -9,22 +9,22 @@ use crate::distributions;
 use crate::dynamics::noise::NoisePurpose;
 
 impl Model {
-    /// Allocate an initial carry for `batch` lanes.
+    /// Allocate a zero initial carry for `batch` lanes.
     ///
     /// # Errors
     ///
-    /// Returns [`ModelError::InvalidInput`] when the state tensor size is not addressable.
+    /// Returns [`ModelError::InvalidInput`] if the state tensor size is not addressable.
     pub fn initial_carry(&self, batch: NonZeroUsize) -> Result<Carry, ModelError> {
         self.initial_carry_with_limit(batch, isize::MAX as usize)
     }
 
-    /// Allocate an initial carry only when its state tensor fits the caller's byte budget.
+    /// Allocate an initial carry if its state fits the byte budget.
     ///
     /// # Errors
     ///
-    /// Returns [`ModelError::InvalidInput`] when `max_state_bytes` is zero or the state tensor
-    /// size is not addressable, and [`ModelError::Limit`] when the state needs more than
-    /// `max_state_bytes`; nothing is allocated then.
+    /// Returns [`ModelError::InvalidInput`] if `max_state_bytes` is zero or the state size is not
+    /// addressable. Returns [`ModelError::Limit`] if the state exceeds the budget. Errors allocate
+    /// nothing.
     pub fn initial_carry_with_limit(
         &self,
         batch: NonZeroUsize,
@@ -55,17 +55,16 @@ impl Model {
     }
     /// Encode and assimilate `[B, obs_dim]` observations into a sampled posterior.
     ///
-    /// `carry` must belong to this model revision, configuration, and device. `observations` must
-    /// be an f32 tensor on the model's device and autodiff mode with shape `[B, obs_dim]`.
-    /// Synchronous checks inspect tensor metadata only; they do not scan observation values.
-    /// Validate caller-owned observation finiteness, value ranges, and schema before upload.
+    /// `carry` must match this model's revision, configuration and device. `observations` must use
+    /// f32 on the model's device and autodiff mode with shape `[B, obs_dim]`. Checks inspect
+    /// metadata only. Validate observation finiteness, ranges and schema before upload.
     ///
     /// # Errors
     ///
     /// Returns [`ModelError::StaleCarry`], [`ModelError::SemanticIdentityMismatch`],
-    /// [`ModelError::ConfigMismatch`], or [`ModelError::DeviceMismatch`] for an incompatible
-    /// carry, and [`ModelError::Shape`], [`ModelError::InvalidInput`], or
-    /// [`ModelError::DeviceMismatch`] for an incompatible observation tensor.
+    /// [`ModelError::ConfigMismatch`] or [`ModelError::DeviceMismatch`] for an incompatible carry.
+    /// Returns [`ModelError::Shape`], [`ModelError::InvalidInput`] or
+    /// [`ModelError::DeviceMismatch`] for an incompatible observation.
     pub fn observe(
         &self,
         carry: &Carry,
@@ -76,8 +75,8 @@ impl Model {
         self.observe_features(carry, features, noise)
     }
 
-    /// Assimilate an observation with a probability-weighted posterior latent.
-    /// This path is deterministic and does not draw from the device or keyed RNG.
+    /// Assimilate an observation using the probability-weighted posterior latent, without RNG
+    /// draws.
     pub fn observe_mean_field(
         &self,
         carry: &Carry,
@@ -97,9 +96,8 @@ impl Model {
 
     /// Encode observations with the built-in encoder: `[B, obs_dim] -> [B, feature_dim]`.
     ///
-    /// Synchronous checks validate tensor metadata (shape, dtype, device, and autodiff mode) only;
-    /// they do not scan observation values. Validate caller-owned observation finiteness, value
-    /// ranges, and schema before upload.
+    /// Checks inspect only shape, dtype, device and autodiff mode. Validate observation finiteness,
+    /// ranges and schema before upload.
     pub fn encode(&self, observations: Tensor<2>) -> Result<Tensor<2>, ModelError> {
         self.check_input(
             "observations",
@@ -111,10 +109,9 @@ impl Model {
 
     /// Assimilate caller-produced features with the model posterior.
     ///
-    /// `features` must be an f32 tensor on the model's device and autodiff mode with shape
-    /// `[B, feature_dim]`, where `B` matches `carry`. Synchronous checks inspect tensor metadata
-    /// only; they do not scan feature values. Validate caller-produced feature finiteness, value
-    /// ranges, and schema before upload.
+    /// `features` must use f32 on the model's device and autodiff mode. Its shape must be
+    /// `[B, feature_dim]`, with `B` matching `carry`. Checks inspect metadata only. Validate
+    /// feature finiteness, ranges and schema before upload.
     pub fn observe_features(
         &self,
         carry: &Carry,
@@ -141,8 +138,7 @@ impl Model {
         ))
     }
 
-    /// Assimilate caller-produced features with the unimixed posterior
-    /// probabilities as the latent value, without sampling.
+    /// Assimilate features using unimixed posterior probabilities as the latent, without sampling.
     pub fn observe_features_mean_field(
         &self,
         carry: &Carry,
@@ -175,18 +171,19 @@ impl Model {
             .reshape([batch, self.shape.groups, self.shape.classes]);
         Ok(distributions::categorical_probs(logits, self.shape.unimix))
     }
-    /// Apply actions `[B, action_dim]` to a posterior and advance its recurrent state by one step.
+    /// Apply `[B, action_dim]` actions and advance the posterior by one step.
     ///
-    /// The posterior and actions must match this model's revision, configuration, device, and
-    /// autodiff mode. A zero-width action dimension is valid for action-free models.
+    /// Posterior and actions must match this model's revision, configuration, device and autodiff
+    /// mode. Action-free models accept zero-width actions.
     ///
     /// # Errors
     ///
     /// Returns [`ModelError::StaleCarry`], [`ModelError::SemanticIdentityMismatch`],
-    /// [`ModelError::ConfigMismatch`], or [`ModelError::DeviceMismatch`] for an incompatible
-    /// posterior; [`ModelError::Shape`], [`ModelError::InvalidInput`], or
-    /// [`ModelError::DeviceMismatch`] for an invalid action tensor; or [`ModelError::Limit`] when
-    /// the step counter is exhausted.
+    /// Returns [`ModelError::StaleCarry`], [`ModelError::SemanticIdentityMismatch`],
+    /// [`ModelError::ConfigMismatch`] or [`ModelError::DeviceMismatch`] for an incompatible
+    /// posterior. Returns [`ModelError::Shape`], [`ModelError::InvalidInput`] or
+    /// [`ModelError::DeviceMismatch`] for invalid actions. Returns [`ModelError::Limit`] if the
+    /// step counter is exhausted.
     pub fn advance(&self, posterior: &Posterior, actions: Tensor<2>) -> Result<Carry, ModelError> {
         self.check_posterior(posterior)?;
         self.check_input(
@@ -204,13 +201,13 @@ impl Model {
         );
         Ok(Carry::new(h, self.binding(&device), step))
     }
-    /// Decode a posterior to `[B, obs_dim]` without advancing its state.
+    /// Decode a posterior to `[B, obs_dim]` without advancing state.
     ///
     /// # Errors
     ///
     /// Returns [`ModelError::StaleCarry`], [`ModelError::SemanticIdentityMismatch`],
-    /// [`ModelError::ConfigMismatch`], or [`ModelError::DeviceMismatch`] when `posterior` does not
-    /// belong to this model's revision, configuration, and device.
+    /// [`ModelError::ConfigMismatch`] or [`ModelError::DeviceMismatch`] for an incompatible
+    /// posterior.
     pub fn reconstruct(&self, posterior: &Posterior) -> Result<Tensor<2>, ModelError> {
         self.check_posterior(posterior)?;
         let [batch, _] = posterior.h.dims();
@@ -234,7 +231,7 @@ impl Model {
         self.forecast_mean_field_with_limits(posterior, actions, ForecastLimits::addressable())
     }
 
-    /// Forecast probability-weighted future latents within explicit resource limits.
+    /// Forecast probability-weighted latents within explicit resource limits.
     ///
     /// # Errors
     ///
@@ -273,7 +270,7 @@ impl Model {
         )
     }
 
-    /// Forecast sampled future latents using explicit step, particle, and output-byte limits.
+    /// Forecast sampled latents within explicit step, particle and output-byte limits.
     ///
     /// # Errors
     ///
@@ -299,8 +296,8 @@ impl Model {
         )
     }
 
-    /// Predict outputs for `[h_t, z_t, a_t]` without advancing state or drawing randomness.
-    /// `reward` is `[B, reward_head_width]`; `continuation_logit` is `[B, 1]`.
+    /// Predict from `[h_t, z_t, a_t]` without advancing state or drawing randomness. `reward` has
+    /// shape `[B, reward_head_width]`. `continuation_logit` has shape `[B, 1]`.
     pub fn transition_outputs(
         &self,
         posterior: &Posterior,

@@ -1,14 +1,7 @@
-//! Model-semantic identity of a dynamics model: the fields a model's meaning depends on, named
-//! once, and the two version-1 encodings of them that carries and inference manifests were written
-//! with.
-//!
-//! Training-recipe coefficients (free bits, KL balance and scale) are excluded: they change the
-//! objective, not what the weights mean. Both encodings are frozen. The carry digest is compared in
-//! memory against every carry and posterior a model produced, and the manifest digest is stored in
-//! every saved inference manifest, so editing either encoding would invalidate values that already
-//! exist; a new encoding is a new version beside these. The optional `mixed` member appears only
-//! for models with a mixed encoder. No earlier version could build one, so existing identities
-//! retain their bytes.
+//! Fields that define model semantics and their frozen v1 carry and manifest encodings. Recipe
+//! coefficients define the objective. Model semantics come from fields in these encodings. Add
+//! future encodings as new versions. Changing v1 would invalidate saved identities. The optional
+//! `mixed` member appears only for mixed encoders, preserving existing identity bytes.
 
 use crate::config::ObservationPart;
 use crate::data::ActionSchema;
@@ -30,8 +23,8 @@ pub(crate) struct SemanticFields<'a> {
 }
 
 impl SemanticFields<'_> {
-    /// Carry identity JSON, version 1. The reward head is `"scalar"` below two bins, whatever
-    /// its unused range, and `"categorical:{bins}:{range f32 bits}"` from two bins on.
+    /// v1 carry identity JSON. Reward is `"scalar"` below two bins and
+    /// `"categorical:{bins}:{range f32 bits}"`.
     pub(crate) fn carry_json_v1(&self) -> String {
         let reward = if self.reward_bins >= 2 {
             format!(
@@ -45,9 +38,8 @@ impl SemanticFields<'_> {
         format!("{{{},\"reward\":\"{reward}\"}}", self.shared_json_fields())
     }
 
-    /// Two independent FNV-1a lanes over [`carry_json_v1`](Self::carry_json_v1): a stable,
-    /// non-cryptographic fingerprint that keeps the default inference build free of checkpoint
-    /// dependencies, with two lanes to make accidental collisions unlikely.
+    /// Two-lane, non-cryptographic FNV-1a fingerprint of [`carry_json_v1`](Self::carry_json_v1).
+    /// This avoids checkpoint dependencies in default builds.
     pub(crate) fn carry_digest_v1(&self) -> u128 {
         let identity = self.carry_json_v1();
         let mut a = 0xcbf2_9ce4_8422_2325u64;
@@ -59,8 +51,8 @@ impl SemanticFields<'_> {
         (u128::from(a) << 64) | u128::from(b)
     }
 
-    /// Inference-manifest identity JSON, version 1: the reward bins and range as plain numbers.
-    /// A manifest stores the SHA-256 of these bytes as `architecture.semantic_identity`.
+    /// v1 manifest identity JSON with reward bins and range as numbers. Manifests store its
+    /// SHA-256 as `architecture.semantic_identity`.
     #[cfg(feature = "checkpoint")]
     pub(crate) fn manifest_json_v1(&self) -> String {
         format!(
@@ -71,8 +63,8 @@ impl SemanticFields<'_> {
         )
     }
 
-    /// The members both encodings spell identically, in their shared order. `mixed` follows
-    /// `unimix` only when set, as `[{"state":D},{"pixels":[C,H,W]}, …]` in packing order.
+    /// Shared members appear in the same order in both encodings. Optional `mixed` follows `unimix`
+    /// in packing order as `[{"state":D},{"pixels":[C,H,W]}, …]`.
     fn shared_json_fields(&self) -> String {
         let pixel = match self.pixel {
             Some((channels, height, width)) => format!("[{channels},{height},{width}]"),

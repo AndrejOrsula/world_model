@@ -1,16 +1,10 @@
 //! Serialization of Burn's process-global Flex RNG for the unit tests (test support).
 //!
-//! Flex keeps one random stream per process. `Device::seed` replaces it, and every
-//! `Tensor::random` draw advances it: compatibility initialization (`Init::Compat`,
-//! `build_model`, `build_predictor`, `Fitter::new`, `Dynamics::new`, the `try_new_compat`
-//! constructors, and the model build inside `Model::load_checkpoint` and `Fitter::restore`) and
-//! `Noise::Compat` in `observe`, `forecast_sampled` and the transition losses. A unit test whose
-//! assertion depends on those draws holds [`FlexRngGuard`] from its reseed to its last dependent
-//! draw, and so does every other unit test that still draws from the stream, so that a run with
-//! `--test-threads` above one cannot interleave them. A test that does not exercise compatibility
-//! behaviour uses keyed initialization and keyed noise instead, which never touch the stream.
-//! Integration test binaries are separate processes with their own stream and their own guard
-//! (`tests/common/mod.rs`).
+//! Flex has one process-global random stream. `Device::seed` resets it, and `Tensor::random`
+//! advances it. Tests depending on compatibility initialization or `Noise::Compat` draws must hold
+//! [`FlexRngGuard`] across the full draw sequence. Every other test using that stream must also
+//! hold it to prevent interleaving. Keyed initialization and noise leave this stream untouched.
+//! Integration test binaries have separate streams and guards (`tests/common/mod.rs`).
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 

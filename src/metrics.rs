@@ -1,17 +1,11 @@
-//! Host-side metrics for paired forecast values.
-//!
-//! These primitives score finite prediction/target pairs. Dataset splitting,
-//! normalization, horizon aggregation, and acceptance policy belong to callers.
+//! Host-side metrics for finite prediction/target pairs. Dataset splitting, normalization,
+//! horizon aggregation and acceptance policy belong to callers.
 
 use std::error::Error;
 use std::fmt;
 use std::fmt::{Display, Formatter};
 
-/// Failure while accumulating or reporting paired squared errors.
-///
-/// Accumulation can fail for non-finite inputs or overflow. Reporting a mean
-/// can fail for an empty accumulator, and slice-based metrics can also fail
-/// when their inputs have different lengths.
+/// Error accumulating or reporting paired squared errors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SquaredErrorError {
@@ -41,10 +35,8 @@ impl Display for SquaredErrorError {
 
 impl Error for SquaredErrorError {}
 
-/// Streaming sum of squared errors for finite paired values.
-///
-/// If [`update`](Self::update) or [`merge`](Self::merge) fails, both the count
-/// and the sum keep their previous values.
+/// Streaming sum of squared errors. Failed [`update`](Self::update) or
+/// [`merge`](Self::merge) leaves the accumulator unchanged.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SquaredError {
     count: u64,
@@ -52,21 +44,19 @@ pub struct SquaredError {
 }
 
 impl SquaredError {
-    /// Creates an empty accumulator.
+    /// Create an empty accumulator.
     pub const fn new() -> Self {
         Self { count: 0, sum: 0.0 }
     }
 
-    /// Number of successfully accumulated pairs.
+    /// Number of accumulated pairs.
     pub const fn count(&self) -> u64 {
         self.count
     }
 
-    /// Adds one finite `(predicted, target)` pair.
-    ///
-    /// Returns [`SquaredErrorError::NonFiniteInput`] for non-finite values or
-    /// [`SquaredErrorError::Overflow`] if subtraction, squaring, summation, or
-    /// the pair count overflows. On error, the accumulator remains unchanged.
+    /// Add one finite `(predicted, target)` pair. Returns [`SquaredErrorError::NonFiniteInput`]
+    /// for non-finite values or [`SquaredErrorError::Overflow`] for arithmetic or count overflow.
+    /// On error, the accumulator is unchanged.
     pub fn update(&mut self, predicted: f64, target: f64) -> Result<(), SquaredErrorError> {
         if !predicted.is_finite() || !target.is_finite() {
             return Err(SquaredErrorError::NonFiniteInput);
@@ -79,12 +69,9 @@ impl SquaredError {
         })
     }
 
-    /// Adds every pair from equally sized slices.
-    ///
-    /// Returns [`SquaredErrorError::LengthMismatch`] if the slice lengths
-    /// differ. Non-finite values or arithmetic overflow return the matching
-    /// error from [`Self::update`]. If an error occurs after earlier pairs
-    /// were added, those earlier updates remain applied.
+    /// Add pairs from equally sized slices. Returns [`SquaredErrorError::LengthMismatch`] for
+    /// unequal lengths. Non-finite values and arithmetic overflow return the matching
+    /// [`Self::update`] error. Earlier pairs remain added if a later pair fails.
     pub fn update_slices(
         &mut self,
         predicted: &[f64],
@@ -102,10 +89,8 @@ impl SquaredError {
         Ok(())
     }
 
-    /// Merges another accumulator.
-    ///
-    /// Returns [`SquaredErrorError::Overflow`] if the combined count or sum
-    /// overflows. On error, `self` remains unchanged.
+    /// Merge another accumulator. Returns [`SquaredErrorError::Overflow`] if count or sum
+    /// overflows. `self` is unchanged on error.
     pub fn merge(&mut self, other: Self) -> Result<(), SquaredErrorError> {
         let count = self
             .count
@@ -120,8 +105,7 @@ impl SquaredError {
         Ok(())
     }
 
-    /// Returns the mean squared error, or [`SquaredErrorError::Empty`] when
-    /// no pairs were added.
+    /// Return mean squared error, or [`SquaredErrorError::Empty`] if no pairs were added.
     pub fn mse(&self) -> Result<f64, SquaredErrorError> {
         if self.count == 0 {
             return Err(SquaredErrorError::Empty);
@@ -131,29 +115,22 @@ impl SquaredError {
         Ok(self.sum / self.count as f64)
     }
 
-    /// Returns the root mean squared error, or [`SquaredErrorError::Empty`]
-    /// when no pairs were added.
+    /// Return root mean squared error, or [`SquaredErrorError::Empty`] if no pairs were added.
     pub fn rmse(&self) -> Result<f64, SquaredErrorError> {
         self.mse().map(f64::sqrt)
     }
 }
 
-/// Computes mean squared error for equally sized finite slices.
-///
-/// Returns [`SquaredErrorError::LengthMismatch`] for different slice lengths,
-/// [`SquaredErrorError::NonFiniteInput`] for non-finite values,
-/// [`SquaredErrorError::Overflow`] for arithmetic overflow, or
-/// [`SquaredErrorError::Empty`] when both slices are empty.
+/// Compute mean squared error for equally sized finite slices. Returns
+/// [`SquaredErrorError::LengthMismatch`], [`SquaredErrorError::NonFiniteInput`],
+/// [`SquaredErrorError::Overflow`], or [`SquaredErrorError::Empty`] when both slices are empty.
 pub fn mean_squared_error(predicted: &[f64], target: &[f64]) -> Result<f64, SquaredErrorError> {
     squared_errors(predicted, target)?.mse()
 }
 
-/// Computes root mean squared error for equally sized finite slices.
-///
-/// Returns [`SquaredErrorError::LengthMismatch`] for different slice lengths,
-/// [`SquaredErrorError::NonFiniteInput`] for non-finite values,
-/// [`SquaredErrorError::Overflow`] for arithmetic overflow, or
-/// [`SquaredErrorError::Empty`] when both slices are empty.
+/// Compute root mean squared error for equally sized finite slices. Returns
+/// [`SquaredErrorError::LengthMismatch`], [`SquaredErrorError::NonFiniteInput`],
+/// [`SquaredErrorError::Overflow`], or [`SquaredErrorError::Empty`] when both slices are empty.
 pub fn root_mean_squared_error(
     predicted: &[f64],
     target: &[f64],
