@@ -35,8 +35,8 @@ impl Display for SquaredErrorError {
 
 impl Error for SquaredErrorError {}
 
-/// Streaming sum of squared errors. [`update`](Self::update) and [`merge`](Self::merge) leave
-/// the accumulator unchanged on error.
+/// Streaming squared-error sum. [`update`](Self::update) and [`merge`](Self::merge) preserve the
+/// previous sum and count on error.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SquaredError {
     count: u64,
@@ -54,9 +54,8 @@ impl SquaredError {
         self.count
     }
 
-    /// Add one finite `(predicted, target)` pair. Returns [`SquaredErrorError::NonFiniteInput`]
-    /// for non-finite values or [`SquaredErrorError::Overflow`] for arithmetic or count overflow.
-    /// On error, the accumulator is unchanged.
+    /// Add one finite pair. Returns [`SquaredErrorError::NonFiniteInput`] or
+    /// [`SquaredErrorError::Overflow`] without changing the accumulator on error.
     pub fn update(&mut self, predicted: f64, target: f64) -> Result<(), SquaredErrorError> {
         if !predicted.is_finite() || !target.is_finite() {
             return Err(SquaredErrorError::NonFiniteInput);
@@ -69,9 +68,8 @@ impl SquaredError {
         })
     }
 
-    /// Add pairs from equally sized slices. Returns [`SquaredErrorError::LengthMismatch`] for
-    /// unequal lengths. Non-finite values and arithmetic overflow return the matching
-    /// [`Self::update`] error. Earlier pairs remain added if a later pair fails.
+    /// Add equally sized slices. Unequal lengths return [`SquaredErrorError::LengthMismatch`].
+    /// Other errors come from [`Self::update`]. Earlier pairs remain added if a later update fails.
     pub fn update_slices(
         &mut self,
         predicted: &[f64],
@@ -89,8 +87,7 @@ impl SquaredError {
         Ok(())
     }
 
-    /// Merge another accumulator. Returns [`SquaredErrorError::Overflow`] if count or sum
-    /// overflows. `self` is unchanged on error.
+    /// Merge another accumulator. [`SquaredErrorError::Overflow`] leaves `self` unchanged.
     pub fn merge(&mut self, other: Self) -> Result<(), SquaredErrorError> {
         let count = self
             .count
@@ -119,16 +116,14 @@ impl SquaredError {
     }
 }
 
-/// Compute mean squared error for equally sized finite slices. Returns
-/// [`SquaredErrorError::LengthMismatch`], [`SquaredErrorError::NonFiniteInput`],
-/// [`SquaredErrorError::Overflow`], or [`SquaredErrorError::Empty`] when both slices are empty.
+/// Mean squared error for paired finite slices. Returns [`SquaredErrorError::LengthMismatch`],
+/// [`SquaredErrorError::NonFiniteInput`] or [`SquaredErrorError::Overflow`] for invalid input
+/// or arithmetic overflow. Two empty slices return [`SquaredErrorError::Empty`].
 pub fn mean_squared_error(predicted: &[f64], target: &[f64]) -> Result<f64, SquaredErrorError> {
     squared_errors(predicted, target)?.mse()
 }
 
-/// Compute root mean squared error for equally sized finite slices. Returns
-/// [`SquaredErrorError::LengthMismatch`], [`SquaredErrorError::NonFiniteInput`],
-/// [`SquaredErrorError::Overflow`], or [`SquaredErrorError::Empty`] when both slices are empty.
+/// Square root of [`mean_squared_error`], with the same input requirements and errors.
 pub fn root_mean_squared_error(
     predicted: &[f64],
     target: &[f64],

@@ -43,8 +43,7 @@ pub const DISPLACEMENT_SCALE: f32 = 10.0;
 
 pub fn training_config() -> Result<ResolvedConfig, Box<dyn std::error::Error>> {
     let mut layer = ConfigInput::new(OBS_DIM, ACTION_DIM);
-    // The 8-by-16 categorical latent represents the five observation features. The library
-    // default is 8-by-8.
+    // Match the 8-by-16 categorical latent to the five observation features.
     layer.hidden = Field::Set(48);
     layer.groups = Field::Set(8);
     layer.classes = Field::Set(16);

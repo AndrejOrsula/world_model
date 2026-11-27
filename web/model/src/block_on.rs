@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
 
-/// Wakes the thread that is blocked in [`block_on`].
 struct ThreadWake(Thread);
 
 impl Wake for ThreadWake {

@@ -138,14 +138,15 @@ pub(crate) fn inference_uniforms(
     }
 }
 
-/// Selects compatibility randomness or a stateless keyed stream.
+/// Randomness for dynamics model inference and losses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Noise {
-    /// Inference and transition losses draw on the device. Legacy sequence losses use a
-    /// host generator seeded from entropy.
+    /// Inference and transition losses draw on the device. Legacy sequence losses draw from an
+    /// entropy-seeded host generator.
     Compat,
-    /// Use host-generated Philox values, indexed by step and lane during inference.
+    /// Host Philox draws. Within a keyed stream, inference indexes by step, lane and purpose.
+    /// Legacy sequence losses draw in consumption order.
     Keyed { key: NoiseKey, stream: StreamId },
 }
 

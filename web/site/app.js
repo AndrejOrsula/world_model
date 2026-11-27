@@ -106,7 +106,7 @@ function statusFromWorker(status) {
   if (status.state === "loading") setStatus("loading", status.message || "Loading model…");
   else if (status.state === "ready") setStatus("ready", status.message || "Model ready.");
   else if (status.state === "training") setStatus("training", status.message || "Training…");
-  else if (status.state === "error") setStatus("error", status.message || "Model unavailable. Retry.");
+  else if (status.state === "error") setStatus("error", status.message || "Model unavailable.");
   if (["ready", "training"].includes(status.state) && typeof status.trained === "boolean") {
     setModelStatus(status.trained, Number.isSafeInteger(status.updates) ? status.updates : null);
   }
@@ -175,9 +175,9 @@ function render() {
     el.persistence.textContent = format(baseline, 3);
     el.errorSummary.textContent = errors ? `${forecastResult.horizon} steps` : "No error data";
     chartDescription.textContent = errors
-      ? `Mean Euclidean error over three paths, using position (m) and velocity (m/s). At step ${forecastResult.horizon} the model scores ${format(errors.model.at(-1), 3)} and fixed-start persistence scores ${format(errors.persistence.at(-1), 3)}.`
+      ? `Mean Euclidean error across three paths, using position (m) and velocity (m/s). Step ${forecastResult.horizon}, model ${format(errors.model.at(-1), 3)}, fixed-start persistence ${format(errors.persistence.at(-1), 3)}.`
       : "No usable state-error data.";
-    el.metricFootnote.textContent = forecastResult.trained ? "" : "Fresh weights. This error is for an untrained model.";
+    el.metricFootnote.textContent = forecastResult.trained ? "" : "Untrained model with fresh weights.";
     setModelStatus(forecastResult.trained, forecastResult.updates);
     setReady(Boolean(client) && el.status.dataset.state !== "error");
   } else {
@@ -230,8 +230,8 @@ async function connect() {
   } catch (error) {
     if (myGeneration !== generation) return;
     console.error("world_model worker initialization failed", error);
-    setStatus("error", "Model unavailable. Check files and retry.");
-    el.arenaEmpty.lastElementChild.textContent = "Model unavailable. Retry.";
+    setStatus("error", "Model unavailable.");
+    el.arenaEmpty.lastElementChild.textContent = "Model unavailable.";
     el.arenaEmpty.hidden = false;
     setReady(false);
   }
@@ -267,8 +267,8 @@ async function requestForecast() {
     forecastResult = null;
     render();
     el.arenaEmpty.hidden = false;
-    el.arenaEmpty.lastElementChild.textContent = "Forecast failed. Retry.";
-    setStatus("error", "Forecast failed. Retry.");
+    el.arenaEmpty.lastElementChild.textContent = "Forecast failed.";
+    setStatus("error", "Forecast failed.");
     el.errorSummary.textContent = "Forecast unavailable";
     setReady(false);
   } finally {
@@ -427,7 +427,7 @@ async function copyShare() {
     el.runHint.textContent = "Scenario link copied.";
   } catch {
     history.replaceState(null, "", url);
-    el.runHint.textContent = "Link in address bar. Copy to share.";
+    el.runHint.textContent = "Copy the address bar link.";
   }
 }
 

@@ -1,19 +1,16 @@
-//! Experimental [Burn](https://burn.dev) models that predict the effects of actions. The latent
-//! dynamics model ([`dynamics`]) forecasts observations and supports sequence losses and fitting.
+//! Experimental [Burn](https://burn.dev) models for action-conditioned forecasts. [`dynamics`]
+//! predicts observations and supports sequence losses and fitting.
 //!
 //! [Checked inputs](data) · [Layered configuration](config) · [Metrics](metrics) ·
 //! [Checkpoint formats](snapshot)
 //!
 //! # Features
 //!
-//! | Feature | Meaning |
-//! | --- | --- |
-//! | `flex` | Default single-threaded CPU backend. |
-//! | `training` | Burn autodiff, optimizers and standalone dynamics model fitting. |
-//! | `serde` | Configuration and action-schema serialization. |
-//! | `checkpoint` | Versioned inference snapshots. With `training`, also resumable trainer checkpoints. Implies `serde`. |
-//! | `simd`, `rayon` | SIMD and parallel Flex kernels. Numerical comparisons use declared tolerances. |
-//! | `wgpu` | WGPU backend. Callers select the runtime device. |
+//! The default backend is single-threaded Flex. `simd` vectorizes kernels, `rayon` adds
+//! parallelism, and `wgpu` enables device selection.
+//!
+//! `training` enables dynamics model fitting. `checkpoint` adds inference snapshots and includes `serde`.
+//! Enable both to resume fitting. [Feature reference](https://docs.rs/crate/world_model/0.1.0#features)
 
 pub mod config;
 pub mod data;
@@ -24,17 +21,14 @@ mod internal;
 pub mod metrics;
 pub mod snapshot;
 
-/// Shared layers, encoders, samplers, losses, two-hot transforms and dynamics model sequence
-/// objectives. This experimental API may change in any release.
+/// Experimental shared layers, encoders, samplers, losses, two-hot transforms and dynamics model
+/// objectives.
 ///
-/// The `try_new_compat` constructors check dimensions and F32 allocation sizes. You set the
-/// resource budget.
-///
-/// Supply tensors with expected shapes on matching devices.
-/// [`run_sequence`](crate::unstable::run_sequence),
+/// Compatibility constructors check dimensions and F32 parameter sizes. Callers set resource
+/// budgets. Tensor shapes and devices must match. [`run_sequence`](crate::unstable::run_sequence),
 /// [`run_sequence_async`](crate::unstable::run_sequence_async), and
-/// [`model_horizon_error`](crate::unstable::model_horizon_error) validate shapes from metadata.
-/// Their docs describe value readbacks.
+/// [`model_horizon_error`](crate::unstable::model_horizon_error) check shapes from metadata and
+/// document their value readbacks.
 pub mod unstable {
     pub use crate::distributions::{
         continue_bce, soft_latent_unimix, straight_through_unimix, straight_through_unimix_async,

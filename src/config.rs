@@ -7,8 +7,8 @@ use crate::internal::random::NoiseKey;
 #[derive(Clone, Debug, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
-/// Operation on a field in one configuration layer. Layers apply in slice order.
-/// `Inherit` keeps the current value and provenance. Other variants replace both.
+/// Operation on a field in one layer. Layers apply in slice order. `Inherit` keeps the current
+/// value and provenance.
 pub enum Field<T> {
     /// Keep the value and provenance established by defaults or earlier layers.
     #[default]
@@ -21,9 +21,9 @@ pub enum Field<T> {
     Clear,
 }
 
-/// State and flattened CHW pixel parts pack in order, with widths summing to the observation
-/// width. Each has an encoder branch, and the branches fuse into one latent vector. Mixed parts
-/// add `mixed` to semantic identity. Without them, identity is unchanged.
+/// Ordered state and flattened CHW pixel parts fill the observation width. Each gets an encoder
+/// branch. Branches fuse into one latent vector. Mixed parts add `mixed` to semantic identity.
+/// Configurations without mixed parts keep their identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(
     feature = "serde",
@@ -58,19 +58,18 @@ pub enum Init {
     Keyed(NoiseKey),
 }
 
-/// Source of the final resolution operation. `Default` means all layers inherited. `Layer` gives
-/// the zero-based index of the last non-inherited operation.
+/// Source of the final resolution operation. `Layer` gives the zero-based index of the last
+/// non-inherited operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ConfigOrigin {
-    /// The field's resolver-defined starting value remains in effect.
+    /// The resolver's starting value remains in effect.
     Default,
-    /// A non-inherited operation from this zero-based configuration layer supplied the result.
+    /// A non-inherited operation from this zero-based layer supplied the result.
     Layer(usize),
 }
 
-/// Final operation on a resolved field. `Default` means all layers inherited. Resets and clears
-/// remain recorded when they leave the value unset.
+/// Final operation on a resolved field. Resets and clears remain recorded when they leave it unset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FieldOperation {
@@ -127,8 +126,7 @@ impl ResolutionEntry {
     }
 }
 
-/// Provenance for successfully resolved fields in declaration order. Entries record operations,
-/// including for unset fields.
+/// Provenance for successfully resolved fields in declaration order, including unset fields.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ResolutionReport {
@@ -174,9 +172,9 @@ enum Outcome<T> {
     Reject,
 }
 
-/// Resolves fields in declaration order across configuration layers in slice order. Each
+/// Resolves fields in declaration order across layers in slice order. Each
 /// non-[`Field::Inherit`] operation replaces the value and provenance. An empty slice keeps the
-/// resolver defaults. The first rejected operation determines the error.
+/// resolver defaults. The first rejected operation returns the error.
 pub(crate) struct LayeredResolution<'a, L> {
     layers: &'a [L],
     entries: Vec<ResolutionEntry>,
@@ -251,7 +249,6 @@ impl<'a, L> LayeredResolution<'a, L> {
         let mut value = start;
         let mut entry = ResolutionEntry::new(field, FieldOperation::Default, ConfigOrigin::Default);
         for (index, layer) in self.layers.iter().enumerate() {
-            // Exhaustive inside the defining crate: a new `Field` variant fails to compile here.
             let (next, operation) = match select(layer) {
                 Field::Inherit => continue,
                 Field::Set(set) => (Some(set.clone()), FieldOperation::Set),

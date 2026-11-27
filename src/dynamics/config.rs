@@ -8,15 +8,14 @@ use crate::dynamics::losses::Objective;
 use crate::error::{ConfigError, DataError};
 use crate::internal::nn::{MixedComponentDescriptor, MixedEncoder};
 
-// Bound total resolution allocations to the inference snapshot resource limit (1 GiB).
 const MAX_MODEL_PARAMETER_ELEMENTS: usize = 256 * 1024 * 1024;
 const MAX_RESOLUTION_ALLOCATION_BYTES: usize = 1024 * 1024 * 1024;
 
 /// Built-in defaults version recorded in resolution reports. Change it when defaults change.
 pub const DYNAMICS_DEFAULTS_VERSION: &str = "dynamics-defaults-v1";
 
-/// Sparse dynamics model configuration layer. Use [`ConfigInput::new`] or `default()` and assign
-/// fields. The non-exhaustive type cannot use external struct literals.
+/// Sparse dynamics model layer. Use [`ConfigInput::new`] or `default()` and assign fields.
+/// The non-exhaustive type cannot use external struct literals.
 #[derive(Clone, Debug, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
@@ -64,10 +63,8 @@ pub(crate) struct RequestedConfig {
 
 /// A validated dynamics model configuration ready for model construction.
 ///
-/// Dimensions are positive and derived widths representable. Resolution allows at most 256 Mi
-/// model parameters and 1 GiB total allocations. Encoder and reward settings are valid, and the
-/// action schema matches `n_actions`. `latent_dim` is checked `groups * classes`. The report
-/// records field sources and defaults version.
+/// Contains validated dimensions, encoder and reward settings, and an action schema matching
+/// `n_actions`. The report records field sources and defaults version.
 #[derive(Clone, Debug)]
 pub struct ResolvedConfig {
     pub(crate) raw: DynamicsConfig,
@@ -77,7 +74,7 @@ pub struct ResolvedConfig {
 }
 
 impl ConfigInput {
-    /// Layer setting environment-derived `obs_dim` and `n_actions`, inheriting other fields.
+    /// Layer setting `obs_dim` and `n_actions`, inheriting other fields.
     pub fn new(obs_dim: usize, n_actions: usize) -> Self {
         Self {
             hidden: Field::Inherit,
@@ -106,8 +103,8 @@ impl ConfigInput {
     /// outside `[0, 1)`, pixel shapes whose product differs from `obs_dim`, empty or zero-width
     /// mixed parts, mixed widths that do not sum to `obs_dim`, mixed parts with `pixel`, invalid
     /// reward settings or an invalid action schema. Returns
-    /// [`ConfigError::DimensionOverflow`] when a derived size is unrepresentable or resolution
-    /// allocations exceed 256 Mi elements or 1 GiB.
+    /// [`ConfigError::DimensionOverflow`] when a derived size is unrepresentable, model parameters
+    /// exceed 256 Mi elements, or resolution allocations exceed 1 GiB.
     pub fn resolve_layers(layers: &[Self]) -> Result<ResolvedConfig, ConfigError> {
         let defaults = DynamicsConfig::default();
         let mut layered = LayeredResolution::new(layers);
@@ -487,12 +484,11 @@ impl ResolvedConfig {
     pub fn obs_dim(&self) -> usize {
         self.raw.obs_dim
     }
-    /// The resolved `n_actions`, which batches and model inputs must match; zero for an
-    /// action-free model.
+    /// Resolved action width. Zero selects an action-free model.
     pub fn action_dim(&self) -> usize {
         self.raw.n_actions
     }
-    /// Encoder output width, the resolved `feature`.
+    /// Resolved encoder output width.
     pub fn feature_dim(&self) -> usize {
         self.raw.feature
     }

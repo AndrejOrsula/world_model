@@ -1,4 +1,4 @@
-//! Latent dynamics model configuration, inference, forecasts, losses and training.
+//! Dynamics model configuration, inference, forecasts, losses and training.
 
 pub mod carry;
 pub mod config;

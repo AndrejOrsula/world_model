@@ -15,8 +15,7 @@ pub struct Mlp {
 }
 
 impl Mlp {
-    /// Check dimensions and F32 parameter sizes before allocating the MLP. You set the memory
-    /// budget.
+    /// Check dimensions and F32 parameter sizes before allocation. Callers set the memory budget.
     pub fn try_new_compat(
         d_in: usize,
         hidden: usize,
@@ -138,8 +137,8 @@ pub struct ConvEncoder {
 }
 
 impl ConvEncoder {
-    /// Check dimensions, convolution widths and F32 parameter sizes before allocation.
-    /// You set any memory budget below `isize::MAX`.
+    /// Check dimensions, convolution widths and F32 parameter sizes before allocation. The caller
+    /// sets any budget below `isize::MAX`.
     pub fn try_new_compat(
         channels: usize,
         height: usize,
@@ -195,7 +194,7 @@ impl ConvEncoder {
         latent: usize,
         device: &Device,
     ) -> Self {
-        // Two stride-2 "same"-padding convs halve the spatial dims each (ceil).
+        // Same padding rounds each stride-2 layer's output dimensions up.
         let h = height.div_ceil(2).div_ceil(2);
         let w = width.div_ceil(2).div_ceil(2);
         let conv = |c_in: usize, c_out: usize| {
@@ -274,12 +273,9 @@ pub enum LatentEncoder {
     Mixed(MixedEncoder),
 }
 impl LatentEncoder {
-    /// Encodes `obs:[batch, input_width]` to `[batch, latent]`.
-    ///
-    /// `input_width` is the configured MLP width for `Vector`, the configured
-    /// `channels * height * width` for `Pixel`, or the packed flat width for
-    /// `Mixed`. This method does not validate tensor dimensions; incompatible
-    /// shapes may panic in Burn's tensor operations.
+    /// Encodes `obs:[batch, input_width]` to `[batch, latent]`. Width is the configured vector
+    /// width, `channels * height * width`, or packed mixed width. Burn may panic on incompatible
+    /// shapes.
     pub fn forward(&self, obs: Tensor<2>) -> Tensor<2> {
         match self {
             Self::Vector(mlp) => mlp.forward(obs),
@@ -288,9 +284,7 @@ impl LatentEncoder {
         }
     }
 
-    /// The device of the encoder's parameters, read from one weight instead of collecting every
-    /// parameter's device. A module's parameters share one device, and `to_device` and `fork`
-    /// move them together, so this follows the module wherever it is moved.
+    /// Reads one parameter's device. Module operations move all parameters together.
     pub(crate) fn device(&self) -> Device {
         match self {
             Self::Vector(mlp) => mlp.fc1.weight.device(),
@@ -321,8 +315,8 @@ pub enum MixedComponentDescriptor {
 }
 
 impl MixedComponentDescriptor {
-    /// Checks configured mixed `parts` against the flat observation width `flat_dim`, reporting
-    /// errors under the configuration field `mixed`. Nothing is allocated.
+    /// Check nonempty positive `parts` whose widths sum to `flat_dim`. Errors use field `mixed`.
+    /// This allocates nothing.
     pub(crate) fn check_parts(
         parts: &[ObservationPart],
         flat_dim: usize,
@@ -345,8 +339,7 @@ impl MixedComponentDescriptor {
         Ok(())
     }
 
-    /// The flat width of one configured `part`: its overflow check, then its positivity check,
-    /// both reported under the configuration field `mixed`.
+    /// Returns one part's flat width, checking overflow before positivity under `mixed`.
     fn part_len(part: &ObservationPart) -> Result<usize, ConfigError> {
         let (len, positive) = match *part {
             ObservationPart::State { dim } => (dim, dim > 0),
@@ -365,8 +358,8 @@ impl MixedComponentDescriptor {
         Ok(len)
     }
 
-    /// The descriptors of `parts` packed end to end from offset zero. The caller has checked
-    /// `parts` with [`Self::check_parts`], so no offset overflows.
+    /// Packs checked `parts` contiguously from offset zero. [`Self::check_parts`] ensures offsets
+    /// cannot overflow.
     pub(crate) fn packed(parts: &[ObservationPart]) -> Vec<Self> {
         let mut offset = 0;
         parts
@@ -403,9 +396,8 @@ impl MixedComponentDescriptor {
         }
     }
 
-    /// Checks this component's own dimensions for a mixed encoder with the given `hidden` and
-    /// `latent` widths and returns `(offset, len, parameter_count)` for its branch. The offset
-    /// is returned unchecked; [`MixedEncoder::check`] checks the range.
+    /// Checks branch dimensions and returns `(offset, len, parameter_count)`. The caller checks
+    /// the offset and range with [`MixedEncoder::check`].
     fn check_branch(
         self,
         hidden: usize,
@@ -436,8 +428,7 @@ fn state_branch_parameters(dim: usize, hidden: usize, latent: usize) -> Result<u
     checked_sum(&[first, second], "mixed parameter count")
 }
 
-/// `(len, parameter_count)` of a mixed encoder's pixel branch: the flat width of a positive
-/// `channels x height x width` image and the parameters of its [`ConvEncoder`].
+/// Returns `(flat_width, parameter_count)` for a positive CHW image branch and its [`ConvEncoder`].
 fn pixel_branch(
     channels: usize,
     height: usize,
@@ -480,8 +471,7 @@ fn fuse_parameters(branches: usize, latent: usize) -> Result<usize, ConfigError>
     linear_parameters(fuse_width, latent, "mixed parameter count")
 }
 
-/// The end of a component at `offset` spanning `len` columns, given that the components before
-/// it end at `cursor`: the component must start there and end within `flat_dim`.
+/// Requires `offset == cursor` and a checked range end within `flat_dim`.
 fn component_end(
     cursor: usize,
     offset: usize,
@@ -550,9 +540,8 @@ pub struct MixedEncoder {
 }
 
 impl MixedEncoder {
-    /// Checked constructor for a declaration-ordered flat payload. Validates descriptors, derived
-    /// widths, and aggregate parameter bytes before allocation. The checks do not impose a
-    /// resource budget.
+    /// Validates ordered descriptors, derived widths, and aggregate parameter bytes before
+    /// allocation. This does not impose a resource budget.
     pub fn try_new_compat(
         parts: &[MixedComponentDescriptor],
         flat_dim: usize,
@@ -564,7 +553,7 @@ impl MixedEncoder {
         Ok(Self::new(parts, hidden, latent, device))
     }
 
-    /// Check descriptors and parameter size without allocating. Returns the parameter count.
+    /// Checks descriptors and parameter sizes without allocation, returning the total count.
     pub(crate) fn check(
         parts: &[MixedComponentDescriptor],
         flat_dim: usize,
@@ -581,9 +570,8 @@ impl MixedEncoder {
         checked_sum(&parameters, "mixed parameter bytes")
     }
 
-    /// The parameter count of each branch in `parts` order, after checking each component and
-    /// that their ranges tile `0..flat_dim` in declaration order. The vector has room for the
-    /// fuse layer's count.
+    /// Returns branch parameter counts in declaration order after checking ranges tile
+    /// `0..flat_dim`. The final slot is reserved for the fuse layer.
     fn check_branches(
         parts: &[MixedComponentDescriptor],
         flat_dim: usize,
@@ -606,8 +594,8 @@ impl MixedEncoder {
         Ok(parameters)
     }
 
-    /// Builds the branches in `parts` order and then the fuse layer with Burn's initializers.
-    /// The caller has validated `parts` with [`Self::check`].
+    /// Builds branches in `parts` order, then fuse. The caller must validate `parts` with
+    /// [`Self::check`].
     pub(crate) fn new(
         parts: &[MixedComponentDescriptor],
         hidden: usize,
@@ -709,13 +697,9 @@ impl MixedEncoder {
         }
     }
 
-    /// Encodes the packed observation `obs:[batch, flat_dim]` to `[batch, latent]`.
-    ///
-    /// Components occupy contiguous ranges in `parts` order. The compatibility
-    /// constructor validates those ranges; callers constructing an encoder
-    /// directly must preserve them. This method does not validate the runtime
-    /// observation width, and incompatible shapes may panic in Burn's slicing or
-    /// tensor operations.
+    /// Encodes `obs:[batch, flat_dim]` to `[batch, latent]`. Branches read contiguous ranges in
+    /// `parts` order. Compatibility constructors validate the ranges. Direct construction must
+    /// preserve them. Burn may panic if slicing or tensor dimensions are invalid.
     pub fn forward(&self, obs: Tensor<2>) -> Tensor<2> {
         let batch = obs.dims()[0];
         let features = self
@@ -734,8 +718,7 @@ impl MixedEncoder {
     }
 }
 
-/// Single-step GRU cell. Burn's `Gru::forward` returns the hidden sequence and omits the final
-/// state.
+/// Single-step GRU cell. Burn's `Gru::forward` returns a sequence without the final state.
 #[derive(Module, Debug)]
 pub struct GruCell {
     update: Linear,
@@ -744,9 +727,8 @@ pub struct GruCell {
 }
 
 impl GruCell {
-    /// Fallible compatibility constructor for downstream composition.
-    /// Checks positive dimensions, derived input width, and total F32 parameter
-    /// bytes before creating any Burn parameters.
+    /// Fallible compatibility constructor for downstream composition. Checks dimensions, derived
+    /// input width, and F32 parameter bytes before allocating parameters.
     pub fn try_new_compat(
         d_in: usize,
         d_hidden: usize,
@@ -946,10 +928,9 @@ fn keyed_tensor<const D: usize>(
     Tensor::from_data(TensorData::new(values, dims), device)
 }
 
-/// Pins every refusal of [`MixedEncoder::check`] and [`MixedComponentDescriptor::check_parts`]:
-/// the error value and the order the checks run in. Neither check creates a parameter, so no
-/// device is needed. The overflow cases derive their sizes from `usize::MAX`, so they hold on
-/// every pointer width.
+/// Checks refusal values and ordering for [`MixedEncoder::check`] and
+/// [`MixedComponentDescriptor::check_parts`] without allocating parameters. Overflow inputs derive
+/// from `usize::MAX` and cover every pointer width.
 #[cfg(test)]
 mod mixed_check_tests {
     use super::{MixedComponentDescriptor, MixedEncoder, invalid};
@@ -1063,8 +1044,7 @@ mod mixed_check_tests {
                 "component ranges must cover flat width",
             ))
         );
-        // Both components and their parameter counts are representable; only the end of the
-        // second range overflows.
+        // Both component widths fit. The second range end overflows.
         assert_eq!(
             MixedEncoder::check(&[state(0, MAX - 4), state(MAX - 4, 5)], MAX, 1, 1),
             overflow("mixed observation width")

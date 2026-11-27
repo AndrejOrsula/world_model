@@ -4,7 +4,8 @@ use burn::tensor::Tensor;
 
 use crate::error::ObjectiveError;
 
-/// KL shaping coefficients. Defaults: `free_bits = 0.1`, `kl_balance = 0.8`, `kl_scale = 0.2`.
+/// KL shaping coefficients. Defaults are `free_bits = 0.1`, `kl_balance = 0.8`, and
+/// `kl_scale = 0.2`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Objective {
@@ -20,8 +21,6 @@ fn representable_as_f32(value: f64) -> bool {
 }
 
 impl Objective {
-    /// Create an objective from KL shaping coefficients.
-    ///
     /// Values must be finite and representable as `f32`. `free_bits` and `kl_scale` must be
     /// nonnegative, and `kl_balance` must be in `0..=1`.
     pub fn new(free_bits: f64, kl_balance: f64, kl_scale: f64) -> Result<Self, ObjectiveError> {
@@ -49,15 +48,12 @@ impl Objective {
             kl_scale,
         })
     }
-    /// Return the free-bits floor.
     pub fn free_bits(self) -> f64 {
         self.free_bits
     }
-    /// Return the KL balance coefficient.
     pub fn kl_balance(self) -> f64 {
         self.kl_balance
     }
-    /// Return the KL scale.
     pub fn kl_scale(self) -> f64 {
         self.kl_scale
     }
@@ -76,7 +72,7 @@ impl Default for Objective {
 #[must_use]
 #[non_exhaustive]
 #[derive(Debug)]
-/// Aggregate reconstruction and shaped KL terms, each a rank-1 tensor.
+/// Aggregate reconstruction and shaped KL losses as rank-1 tensors.
 pub struct DynamicsLosses {
     /// Aggregate reconstruction loss.
     pub reconstruction: Tensor<1>,
@@ -84,16 +80,16 @@ pub struct DynamicsLosses {
     pub kl: Tensor<1>,
 }
 
-/// Full sequence objective terms, each a one-element tensor on the model graph. Reconstruction,
-/// reward, KL, and continuation divide by `max(mask_sum, 1)`. Open-loop reconstruction divides by
-/// `max(predicted_mask_sum, 1)`.
+/// Five masked sequence losses as one-element tensors on the model graph. The four teacher-forced
+/// terms divide by `max(mask_sum, 1)`. Open-loop uses the predicted-row mask sum with the same
+/// floor.
 #[must_use]
 #[non_exhaustive]
 #[derive(Debug)]
 pub struct SequenceObjectiveLosses {
     /// Feature-mean squared reconstruction error.
     pub reconstruction: Tensor<1>,
-    /// Reward loss over `[h_t, z_t, a_t]`. It uses scalar-head squared error or categorical-head
+    /// Reward loss over `[h_t, z_t, a_t]`. Scalar heads use squared error. Categorical heads use
     /// symlog two-hot cross-entropy.
     pub reward: Tensor<1>,
     /// Balanced posterior-prior KL with summed free-bits floor.
@@ -105,9 +101,7 @@ pub struct SequenceObjectiveLosses {
 }
 
 impl DynamicsLosses {
-    /// Combine reconstruction and KL terms as `reconstruction + kl * kl_scale`.
-    ///
-    /// Return their weighted total as a rank-1 tensor.
+    /// Return `reconstruction + kl * kl_scale` as a rank-1 tensor.
     pub fn weighted_total(self, kl_scale: f32) -> Tensor<1> {
         self.reconstruction + self.kl.mul_scalar(kl_scale)
     }

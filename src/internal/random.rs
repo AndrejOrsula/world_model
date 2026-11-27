@@ -8,12 +8,10 @@ pub struct NoiseKey {
 }
 
 impl NoiseKey {
-    /// Create a reproducible key from a seed.
     pub const fn new(seed: u64) -> Self {
         Self { seed }
     }
 
-    /// Return the seed value.
     pub const fn seed(self) -> u64 {
         self.seed
     }
@@ -69,12 +67,10 @@ impl NoiseKey {
 pub struct StreamId(u64);
 
 impl StreamId {
-    /// Create a caller-assigned stream name.
     pub const fn new(value: u64) -> Self {
         Self(value)
     }
 
-    /// Return this stream's numeric name.
     pub const fn get(self) -> u64 {
         self.0
     }

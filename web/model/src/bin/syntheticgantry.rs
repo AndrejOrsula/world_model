@@ -1228,7 +1228,6 @@ mod generator_tests {
             assert_eq!(written["artifacts"][index]["path"], name);
             assert_eq!(written["artifacts"][index]["bytes"], artifact.len());
         }
-        // Only the weights survive a restore and save byte for byte.
         assert_eq!(written["artifacts"][1], committed["artifacts"][1]);
         scratch.remove();
     }

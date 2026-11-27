@@ -76,16 +76,15 @@ pub(crate) fn validate_grid(bins: usize, range: f32) -> Result<(), TwohotError> 
 }
 
 impl Twohot {
-    /// Construct a codec with `2..=2^24` bins on a positive, finite `f32` range. Grid coordinates
-    /// must be finite and strictly increasing. The upper endpoint must have a finite inverse
-    /// symlog. [`symexp`] saturates above `88.0`. Accepted ranges above `88.0`, up to about
-    /// `88.72`, decode to `symexp(88.0)`.
+    /// Construct a codec with `2..=2^24` bins on a positive, finite `f32` range. Coordinates must
+    /// be finite and strictly increasing, and the upper endpoint must have a finite inverse symlog.
+    /// [`symexp`] saturates above `88.0`, so accepted ranges up to about `88.72` decode to
+    /// `symexp(88.0)`.
     ///
     /// # Errors
     ///
-    /// Returns [`TwohotError::InvalidBins`] when `bins` is outside `2..=2^24`.
-    /// Returns [`TwohotError::UnrepresentableGrid`] when the range or grid cannot be represented
-    /// by the codec's `f32` arithmetic.
+    /// Returns [`TwohotError::InvalidBins`] outside `2..=2^24`, or
+    /// [`TwohotError::UnrepresentableGrid`] when the range or grid cannot be represented in `f32`.
     pub fn try_new(bins: usize, range: f32) -> Result<Self, TwohotError> {
         validate_grid(bins, range)?;
         let lo = -range;
@@ -95,30 +94,26 @@ impl Twohot {
         Ok(Self { coords, lo, step })
     }
 
-    /// Construct a codec over a representable, strictly increasing `f32` grid.
+    /// Build a strictly increasing `f32` grid. Use [`Twohot::try_new`] for fallible construction.
     ///
     /// # Panics
     ///
-    /// Panics if `bins` is outside `2..=2^24`, or if `range` or the resulting
-    /// grid cannot be represented by the codec's `f32` arithmetic. See
-    /// [`Twohot::try_new`] for the fallible constructor.
+    /// Panics for bin counts outside `2..=2^24` or a range or grid unrepresentable in `f32`.
     pub fn new(bins: usize, range: f32) -> Self {
         Self::try_new(bins, range).expect("two-hot grid must be representable")
     }
 
-    /// Return the number of bins in this codec's grid.
     pub fn bins(&self) -> usize {
         self.coords.len()
     }
 
-    /// Encode a raw target into a vector of length `bins` whose values sum to one over the bins
-    /// straddling `symlog(target)`. `out` must be pre-zeroed. Targets outside the grid clamp to an
-    /// edge bin.
+    /// Encode a raw target into a pre-zeroed `bins`-length `out`. The weights sum to one on the
+    /// bins around `symlog(target)`. Targets outside the grid clamp to an edge bin.
     ///
     /// # Errors
     ///
     /// Returns [`TwohotError::NonFiniteTarget`] for non-finite targets or
-    /// [`TwohotError::OutputLength`] when `out` is not `bins` long. On error, `out` is untouched.
+    /// [`TwohotError::OutputLength`] for a wrong `out` length. Errors leave `out` untouched.
     pub fn encode_into(&self, target: f32, out: &mut [f32]) -> Result<(), TwohotError> {
         let n = self.coords.len();
         if out.len() != n {
@@ -143,9 +138,9 @@ impl Twohot {
         Ok(())
     }
 
-    /// Decode a probability vector (softmax of the critic logits, length `bins`)
-    /// back to a raw scalar value: `symexp(Σ p_i · coord_i)`. `probs` must be finite, have length
-    /// `bins`, and sum to one. This method does not validate finiteness or normalization.
+    /// Decode a length-`bins` probability vector (the critic logits' softmax) as
+    /// `symexp(Σ p_i · coord_i)`. `probs` must be finite and sum to one. This method checks only
+    /// its length.
     ///
     /// # Panics
     ///

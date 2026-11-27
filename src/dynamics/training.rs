@@ -38,7 +38,7 @@ const OPTIMIZER_ID: &str = "burn_adam";
 #[cfg(feature = "checkpoint")]
 const OPTIMIZER_VERSION: u32 = 1;
 
-/// Recipe choices include a versioned [`Objective`], reconstruction weight, and learning rate.
+/// Versioned [`Objective`], reconstruction weight and learning rate.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Recipe {
@@ -56,13 +56,11 @@ impl Recipe {
             learning_rate: 0.001,
         }
     }
-    /// Create the version 1 controlled reconstruction and KL recipe for trainer checkpoints.
+    /// Create the checkpoint-compatible version 1 reconstruction/KL recipe.
     pub fn controlled_reconstruction_kl_v1(objective: Objective) -> Self {
         Self::new(objective)
     }
-    /// Set the reconstruction loss multiplier.
-    ///
-    /// Zero disables reconstruction. The value must be finite and nonnegative.
+    /// Set the reconstruction loss multiplier. Zero disables reconstruction.
     ///
     /// # Errors
     ///
@@ -79,11 +77,11 @@ impl Recipe {
         self.reconstruction_weight = reconstruction_weight;
         Ok(self)
     }
-    /// Set the finite, strictly positive optimizer learning rate.
+    /// Set the optimizer learning rate.
     ///
     /// # Errors
     ///
-    /// Returns [`RecipeError::InvalidLearningRate`] if the value is zero, negative, or non-finite.
+    /// Returns [`RecipeError::InvalidLearningRate`] for nonpositive or non-finite values.
     pub fn with_learning_rate(mut self, learning_rate: f64) -> Result<Self, RecipeError> {
         if !learning_rate.is_finite() || learning_rate <= 0.0 {
             return Err(RecipeError::InvalidLearningRate);
@@ -153,9 +151,9 @@ impl Default for Recipe {
     }
 }
 
-/// Fits a dynamics model on an autodiff device. Its [`Recipe`] and objective are separate from
-/// model identity. [`Self::model`] borrows the model. [`Self::fit_steps`] counts successful
-/// updates. [`Self::into_parts`] returns the model and opaque optimizer state.
+/// Fits a dynamics model on an autodiff device. The recipe is separate from model identity.
+/// `fit_steps` counts successful updates. [`Self::into_parts`] returns the model and opaque
+/// optimizer state.
 pub struct Fitter {
     model: Model,
     recipe: Recipe,
@@ -169,7 +167,7 @@ impl Debug for Fitter {
     }
 }
 
-/// Unweighted pre-update losses and the updated model revision.
+/// Pre-update losses and the model revision after the update.
 #[must_use]
 #[non_exhaustive]
 pub struct FitOutcome {
@@ -185,7 +183,7 @@ impl Debug for FitOutcome {
     }
 }
 
-/// Finite scalar losses from one completed fit step, before recipe weighting.
+/// Finite scalar losses from a completed fit step, before recipe weighting.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FitLossReport {
     /// Reconstruction loss before recipe weighting.
@@ -195,9 +193,8 @@ pub struct FitLossReport {
 }
 
 impl FitOutcome {
-    /// Read both losses asynchronously. Malformed or non-finite values return errors.
-    ///
-    /// Readback failures return [`FitError::Readback`]. Malformed data returns [`FitError::Data`].
+    /// Read both scalar losses asynchronously. Readback failures return [`FitError::Readback`].
+    /// Malformed or non-finite values return [`FitError::Data`].
     pub async fn loss_report(&self) -> Result<FitLossReport, FitError> {
         async fn read_tensor_loss(field: &'static str, tensor: Tensor<1>) -> Result<f32, FitError> {
             read_loss_data(field, tensor.into_data_async()).await
@@ -312,12 +309,11 @@ impl Fitter {
         self.step_checked(batch, noise)
     }
 
-    /// Check the weighted total before backward or optimizer mutation.
-    ///
-    /// [`FitError::NonFiniteTotal`], [`FitError::Readback`], and [`FitError::Data`] leave
-    /// parameters, optimizer, step count, and revision unchanged. Panics propagate. After backward
-    /// starts, failures may change parameters or optimizer state. Gradients and updated weights can
-    /// be non-finite even after a finite loss. Requires synchronous backend readback.
+    /// Synchronously read and validate the weighted total before backward or optimizer mutation.
+    /// [`FitError::NonFiniteTotal`], [`FitError::Readback`] and [`FitError::Data`] preserve
+    /// parameters, optimizer, step count and revision. Panics propagate. Once backward starts,
+    /// failures can change state, and finite losses can still yield non-finite gradients or
+    /// weights.
     pub fn step_checked(
         &mut self,
         batch: &ValidatedTransitionBatch,
@@ -341,14 +337,10 @@ impl Fitter {
         Ok(self.apply_step(losses, total, next_fit_steps))
     }
 
-    /// Checked update for backends with asynchronous-only weighted-total readback, such as WebGPU.
-    ///
-    /// WebGPU tests cover inference and readbacks; optimizer updates are untested there.
-    /// The Web demo trains on Flex. Dropping before polling or while readback is pending
-    /// leaves fitter state unchanged. Dispatched device work and RNG draws remain consumed. After
-    /// finite readback, backward, optimizer execution, and step publication run without another
-    /// await. Failures may partially change state. Errors otherwise follow [`Self::step_checked`].
-    /// [`FitOutcome::loss_report`] reads individual losses separately.
+    /// Async [`Self::step_checked`] for backends such as WebGPU. Dropping before polling or
+    /// during readback preserves fitter state. Dispatched work and RNG draws stay consumed.
+    /// After finite readback, the update runs without awaiting and can fail partway.
+    /// WebGPU tests cover inference and readbacks only. The demo trains on Flex.
     pub async fn step_checked_async(
         &mut self,
         batch: &ValidatedTransitionBatch,
@@ -358,8 +350,7 @@ impl Fitter {
         self.step_prepared_checked_async(&batch, noise).await
     }
 
-    /// Run [`Self::step_checked_async`] over an uploaded batch with the same cancellation and
-    /// failure guarantees.
+    /// Run [`Self::step_checked_async`] over an uploaded batch with the same guarantees.
     pub async fn step_prepared_checked_async(
         &mut self,
         batch: &PreparedTransitions,
@@ -441,7 +432,8 @@ impl Fitter {
         )
     }
 
-    /// Save inference weights and trainer state as separate artifacts.
+    /// Save inference weights and trainer state as separate artifacts, optionally including keyed
+    /// RNG state.
     #[cfg(feature = "checkpoint")]
     pub fn save_trainer(
         &self,
@@ -472,7 +464,9 @@ impl Fitter {
         Ok((inference, trainer))
     }
 
-    /// Restore inference parameters, optimizer state, step count, and optional keyed RNG state.
+    /// Validate the paired manifests, optimizer payload and recipe before restoring inference
+    /// weights and optimizer state. Returns the fitter with its recorded step count and the
+    /// optional keyed RNG state.
     #[cfg(feature = "checkpoint")]
     pub fn restore(
         config: ResolvedConfig,

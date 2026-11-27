@@ -1,6 +1,4 @@
-//! Five-term dynamics model sequence objective over [`super::core`], exposed through
-//! [`super::model::Model::sequence_objective_losses`] and [`crate::unstable::run_sequence`]. The
-//! open-loop diagnostic is [`crate::unstable::model_horizon_error`].
+//! Five-term dynamics model sequence objective and open-loop diagnostic.
 
 use std::task::{Context, Poll, Waker};
 
@@ -15,33 +13,33 @@ use crate::twohot::{Twohot, TwohotError};
 /// Upweight the rare terminal ("fall") class in the continuation BCE.
 const CONTINUE_POS_WEIGHT: f64 = 15.0;
 
-/// Single-episode `[batch, steps, ·]` inputs to [`run_sequence`], all on one device. The mask
-/// weights losses only. Masked rows still compute and advance state. A zero continuation marks a
-/// terminal transition, so later steps in that row must have zero mask.
+/// Single-episode `[batch, steps, ·]` inputs to [`run_sequence`], on one device. The mask weights
+/// losses but does not stop state updates. After a zero continuation, only zero-weight rows may
+/// follow within that sample.
 #[derive(Clone, Copy, Debug)]
 pub struct SequenceInputs<'a> {
     /// `[batch, steps, obs_dim]` observations.
     pub observations: &'a Tensor<3>,
-    /// `[batch, steps, n_actions]` actions in the family's encoding (one-hot for discrete), taken
-    /// from each row's state.
+    /// `[batch, steps, n_actions]` actions in the family's encoding, one-hot for discrete actions,
+    /// taken from each row's state.
     pub actions: &'a Tensor<3>,
     /// `[batch, steps, 1]` raw transition rewards.
     pub rewards: &'a Tensor<3>,
     /// `[batch, steps, 1]` continuation targets: `0` at episode end, `1` otherwise.
     pub continues: &'a Tensor<3>,
-    /// `[batch, steps]` binary loss weights. Zero-weight rows still advance recurrent state.
+    /// `[batch, steps]` binary loss weights.
     pub mask: &'a Tensor<2>,
 }
 
-/// Masked sequence losses, each a one-element tensor on the model graph. Reconstruction, reward,
-/// KL, and continuation divide by `max(mask_sum, 1)`. Open-loop divides by the predicted-row mask
-/// sum with the same floor.
+/// Five masked sequence losses as one-element tensors on the model graph. The four teacher-forced
+/// terms divide by `max(mask_sum, 1)`. Open-loop uses the predicted-row mask sum with the same
+/// floor.
 #[derive(Debug)]
 pub struct SeqLosses {
     /// Feature-mean squared reconstruction error.
     pub recon: Tensor<1>,
-    /// Reward loss over `[h_t, z_t, a_t]`: squared error for the scalar head, symlog two-hot
-    /// cross-entropy for the categorical head.
+    /// Reward loss over `[h_t, z_t, a_t]`. Scalar heads use squared error and categorical heads
+    /// use symlog two-hot cross-entropy.
     pub reward: Tensor<1>,
     /// Balanced posterior-prior KL with the summed free-bits floor.
     pub kl: Tensor<1>,
@@ -51,20 +49,18 @@ pub struct SeqLosses {
     pub continue_loss: Tensor<1>,
 }
 
-/// Compute masked losses for single-episode sequences. The teacher-forced pass computes
-/// reconstruction, reward and KL. Overshoot warms up on posterior latents, then rolls the prior.
-/// Both start at `h_0 = 0`. Each nonfinal step advances the GRU after the posterior. Without
-/// precomputed features, observations are encoded in step order.
+/// Compute masked losses for single-episode sequences. Teacher forcing computes reconstruction,
+/// reward and KL. Overshoot warms up on posterior latents, then rolls the prior. Both start at
+/// `h_0 = 0`. At step `t`, posterior `z_t` uses `h_t` and observation `o_t`. Action `a_t` advances
+/// the GRU to `h_{t+1}`, except after the final step. Without supplied features, observations are
+/// encoded in step order.
 ///
-/// `uniform` supplies `[0, 1)` draws once per row and latent group at every teacher-forced step,
+/// `uniform` supplies `[0, 1)` draws once per row and latent group at each teacher-forced step,
 /// including masked rows, in [`straight_through_unimix`](crate::unstable::straight_through_unimix)
-/// order. Overshoot draws nothing. The mask weights losses only. All rows are computed, sampled and
-/// advanced. A zero continuation marks a terminal transition, so later rows must have zero mask.
-/// A terminal at the final step is valid.
+/// order. Overshoot draws none. A terminal at the final step is valid.
 ///
 /// # Errors
 ///
-/// Returns:
 /// - [`ModelError::Shape`] for dimensions inconsistent with `config` or the observation batch and
 ///   step counts.
 /// - [`ModelError::InvalidInput`] if a window crosses an episode boundary before a later weighted
@@ -72,7 +68,7 @@ pub struct SeqLosses {
 /// - [`ModelError::Limit`] if two-hot targets exceed `usize`.
 /// - [`ModelError::TensorReadback`] if host readback fails.
 ///
-/// Shape, boundary and categorical target checks run before any draw.
+/// Shape, episode-boundary and categorical target checks run before any draw.
 pub fn run_sequence(
     model: &Dynamics,
     config: &DynamicsConfig,

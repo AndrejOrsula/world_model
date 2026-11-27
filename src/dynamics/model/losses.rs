@@ -7,20 +7,18 @@ use crate::dynamics::noise::UniformSource as _;
 use crate::dynamics::sequence_objective::SequenceInputs;
 
 impl Model {
-    /// Compute the five-term objective over an aligned legacy batch.
+    /// Compute the five-term objective over aligned single-episode rows.
     ///
-    /// The mask weights losses only. Masked rows still draw latents and advance recurrence. Each
-    /// row is one episode, so later masks must be zero after a zero continuation target.
-    /// Reconstruction, reward, KL and continuation divide by `max(mask sum, 1)`. Open-loop
-    /// reconstruction divides by the predicted-row mask sum with the same floor. Rollout starts
-    /// after `overshoot_warmup` posterior steps.
+    /// Masked rows still draw latents and advance recurrence. After a zero continuation target,
+    /// later masks must be zero. Rollout starts after `overshoot_warmup` posterior steps. See
+    /// [`SequenceObjectiveLosses`] for terms and normalizers.
     ///
     /// # Errors
     ///
-    /// Returns [`ModelError::Shape`] for width mismatches.
-    /// [`ModelError::InvalidInput`] means a window crosses an episode boundary before a later
-    /// weighted step or a categorical target is non-finite. [`ModelError::Limit`] means categorical
-    /// targets are unrepresentable. [`ModelError::TensorReadback`] means host readback failed.
+    /// Returns [`ModelError::Shape`] for width mismatches, [`ModelError::InvalidInput`] for a
+    /// window crossing an episode boundary before a weighted step or a non-finite categorical
+    /// target, [`ModelError::Limit`] for unrepresentable categorical targets, and
+    /// [`ModelError::TensorReadback`] when host readback fails.
     pub fn sequence_objective_losses(
         &self,
         batch: &ValidatedBatch,
@@ -73,9 +71,8 @@ impl Model {
 
     /// Compute reconstruction and KL losses for a validated sequence batch.
     ///
-    /// Masked steps still draw latents and advance recurrence. Widths must match this model.
-    /// `objective` supplies KL shaping. Terms divide by `max(valid mask count, 1)`. An all-zero
-    /// mask yields zero losses.
+    /// Masked steps still draw latents and advance recurrence. `objective` shapes KL. Terms divide
+    /// by `max(valid mask count, 1)`, so an all-zero mask yields zero losses.
     ///
     /// # Errors
     ///
@@ -94,8 +91,8 @@ impl Model {
 
     /// Compute losses with attached features `[B, T, feature_dim]`. Observations remain targets.
     ///
-    /// Every row feeds the posterior and advances state. Feature values are not checked, so
-    /// non-finite values, including in masked rows, may make losses non-finite.
+    /// Every row feeds the posterior and advances state. Feature values are unchecked. Non-finite
+    /// values, even in masked rows, may make losses non-finite.
     ///
     /// # Errors
     ///
@@ -159,9 +156,9 @@ impl Model {
         Ok(DynamicsLosses { reconstruction, kl })
     }
 
-    /// Compute the v1 reconstruction+KL objective over successor-aligned data. Sparse successor,
-    /// reward, and continuation labels are ignored. Valid prefixes and reset boundaries control
-    /// recurrence. Terms average over valid rows.
+    /// Compute v1 reconstruction+KL over successor-aligned data. Sparse successor, reward and
+    /// continuation labels are ignored. Valid prefixes and reset boundaries control recurrence.
+    /// Terms average over valid rows.
     ///
     /// # Errors
     ///
@@ -176,7 +173,7 @@ impl Model {
         self.losses_prepared(&self.prepare_transitions(batch)?, objective, noise)
     }
 
-    /// [`Model::losses_transitions`] on an uploaded batch, avoiding repeat host-to-device copies.
+    /// [`Model::losses_transitions`] on an uploaded batch, reusing device tensors.
     ///
     /// # Errors
     ///
@@ -216,8 +213,7 @@ impl Model {
     ///
     /// # Errors
     ///
-    /// Same checks as [`Model::losses_transitions`]: widths and action schema must match, and the
-    /// batch must contain a valid row.
+    /// See [`Self::losses_transitions`] for batch errors.
     pub fn prepare_transitions(
         &self,
         batch: &ValidatedTransitionBatch,

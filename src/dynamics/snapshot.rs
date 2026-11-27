@@ -66,17 +66,14 @@ impl Checkpoint {
     pub fn weights(&self) -> &[u8] {
         &self.weights
     }
-    /// Validate manifest and weights using [`SnapshotLimits::default`]. See
-    /// [`Self::from_parts_with_limits`] for validation errors and integrity details.
+    /// Apply [`Self::from_parts_with_limits`] with [`SnapshotLimits::default`].
     pub fn from_parts(manifest: String, weights: Vec<u8>) -> Result<Self, SnapshotError> {
         Self::from_parts_with_limits(manifest, weights, SnapshotLimits::default())
     }
-    /// Validate manifest and weights with caller-supplied limits.
-    ///
-    /// Returns [`SnapshotError`] for malformed or unsupported data, metadata or digest mismatch,
-    /// or limit violations. `limits.max_weights_bytes` bounds weights. Manifest and tensor
-    /// structure retain format limits. SHA-256 checks integrity. Use a trusted source for
-    /// authenticity.
+    /// Validate manifest and weights with caller-supplied limits. Returns [`SnapshotError`] for
+    /// malformed or unsupported data, metadata or digest mismatch, or limit violations.
+    /// `max_weights_bytes` bounds weights. Format limits cover the manifest and tensor structure.
+    /// SHA-256 detects corruption. Verify the producer separately.
     pub fn from_parts_with_limits(
         manifest: String,
         weights: Vec<u8>,
@@ -89,7 +86,7 @@ impl Checkpoint {
 
 #[cfg(all(feature = "training", feature = "checkpoint"))]
 impl TrainerCheckpoint {
-    /// JSON manifest bound to inference weights by digest and model revision, recording the recipe,
+    /// Trainer manifest bound to inference weights by digest and model revision. Records recipe,
     /// optimizer metadata, fit steps, and optional keyed RNG state.
     pub fn manifest_json(&self) -> &str {
         &self.manifest
@@ -100,11 +97,10 @@ impl TrainerCheckpoint {
     pub(crate) fn into_parts(self) -> (String, Vec<u8>) {
         (self.manifest, self.optimizer)
     }
-    /// Validate trainer manifest and optimizer payload with supplied limits.
-    ///
-    /// Returns [`SnapshotError`] for malformed or unsupported data, payload mismatch, or limit
-    /// violations. `limits.max_optimizer_bytes` bounds the payload. Manifest size has a format
-    /// limit. SHA-256 checks integrity. Use a trusted source for authenticity.
+    /// Check trainer metadata and optimizer payload length and digest. Returns [`SnapshotError`]
+    /// for invalid metadata, digest mismatch, or limit violation. `max_optimizer_bytes` bounds the
+    /// payload. Format limits cap the manifest. [`crate::dynamics::Fitter::restore`] checks
+    /// optimizer compatibility. Verify the producer separately.
     pub fn from_parts(
         manifest: String,
         optimizer: Vec<u8>,
@@ -328,7 +324,7 @@ impl RngStreamV1 {
 
 #[cfg(all(feature = "training", feature = "checkpoint"))]
 impl RngSnapshot {
-    /// Pair a key with its stream cursors, preserving their order.
+    /// Pair a key with distinct stream cursors, preserving their order.
     ///
     /// # Errors
     ///

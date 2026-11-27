@@ -17,6 +17,7 @@ include = [
     "/LICENSE-MIT",
     "/NOTICE",
     "src/**",
+    "examples/**",
 ]
 
 [features]
@@ -88,8 +89,18 @@ format_push_string = "allow"
 [profile.dev.package.gemm-f16]
 opt-level = 3
 
+[[example]]
+name = "cascaded_tanks"
+path = "examples/cascaded_tanks.rs"
+required-features = ["flex", "training", "checkpoint"]
+
 [lints]
 workspace = true
 
 [package.metadata.docs.rs]
 all-features = true
+
+[[example]]
+name = "controlled_position"
+path = "examples/controlled_position.rs"
+required-features = ["flex", "training", "checkpoint"]

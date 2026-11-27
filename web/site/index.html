@@ -26,7 +26,7 @@
     <section class="intro" aria-labelledby="page-title">
       <div class="intro-copy">
         <h1 id="page-title">Gantry <span>forecasts</span></h1>
-        <p class="intro-lede">Compare predicted and simulated paths as you change the controls.</p>
+        <p class="intro-lede">Change controls to compare paths.</p>
       </div>
     </section>
 
@@ -44,8 +44,8 @@
             <button type="button" class="quiet-button" id="reset-view">Reset view <span aria-hidden="true">↺</span></button>
           </div>
           <div class="arena-frame" id="arena-frame">
-            <canvas id="arena" aria-describedby="arena-description" aria-label="Dashed paths show predictions. Solid paths show the simulation.">Your browser does not support canvas.</canvas>
-            <p class="sr-only" id="arena-description">Compare positions at each step on the timeline.</p>
+            <canvas id="arena" aria-describedby="arena-description" aria-label="Dashed forecasts and solid simulated paths.">Your browser does not support canvas.</canvas>
+            <p class="sr-only" id="arena-description">Use the timeline to compare positions.</p>
             <div class="arena-empty" id="arena-empty"><span class="loader-mark" aria-hidden="true"></span><span>Preparing gantry…</span></div>
             <div class="arena-axis axis-x" aria-hidden="true">x</div><div class="arena-axis axis-y" aria-hidden="true">y</div>
             <div class="arena-stamp"><span class="stamp-pulse"></span><span id="arena-tick">T+0.00 s</span></div>
@@ -73,7 +73,7 @@
           </div>
           <div class="chart-wrap">
             <svg id="error-chart" viewBox="0 0 720 190" role="img" aria-labelledby="chart-title chart-description" preserveAspectRatio="none">
-              <title id="chart-title">State error by future step</title><desc id="chart-description">Mean Euclidean error over three paths, using position (m) and velocity (m/s). Persistence holds the start fixed.</desc>
+              <title id="chart-title">State error by step</title><desc id="chart-description">Mean Euclidean error over three paths, using position (m) and velocity (m/s). Persistence holds the start fixed.</desc>
               <g class="chart-grid" aria-hidden="true"><path d="M48 24H704M48 60H704M48 96H704M48 132H704M48 168H704"></path><path d="M48 24V168M212 24V168M376 24V168M540 24V168M704 24V168"></path></g>
               <g class="chart-labels" aria-hidden="true"><text x="8" y="28">error</text><text id="error-scale-max" x="45" y="40" text-anchor="end">—</text><text id="error-scale-zero" x="45" y="168" text-anchor="end">0</text><text x="43" y="186">1</text><text x="678" y="186">step</text></g>
               <path id="persistence-path" class="chart-series persistence-series" d=""></path><path id="model-path" class="chart-series model-series" d=""></path>
@@ -92,7 +92,7 @@
             <button type="button" class="preset-button" data-preset="heavy" aria-pressed="false">Heavy payload</button>
             <button type="button" class="preset-button" data-preset="end-stop" aria-pressed="false">End-stop</button>
           </div>
-          <div class="control-block seed-control"><label for="seed-input"><span>Seed</span><span class="value-pair"><input id="seed-input" type="number" inputmode="numeric" min="0" max="4294967295" step="1" value="17" aria-label="Starting-state seed"></span></label><p class="control-hint">Repeat a start with its seed, or set position and velocity.</p></div>
+          <div class="control-block seed-control"><label for="seed-input"><span>Seed</span><span class="value-pair"><input id="seed-input" type="number" inputmode="numeric" min="0" max="4294967295" step="1" value="17" aria-label="Starting-state seed"></span></label><p class="control-hint">Each seed generates a repeatable start.</p></div>
           <fieldset class="control-fieldset"><legend>Starting velocity <span class="legend-unit">m/s</span></legend>
             <div class="dual-range"><label for="velocity-x"><span>vx <output id="velocity-x-value">0.00</output></span><input id="velocity-x" type="range" min="-1.2" max="1.2" step="0.01" value="0"></label><label for="velocity-y"><span>vy <output id="velocity-y-value">0.00</output></span><input id="velocity-y" type="range" min="-1.2" max="1.2" step="0.01" value="0"></label></div>
           </fieldset>
@@ -112,7 +112,7 @@
         <section class="panel metrics-panel" aria-labelledby="readout-title"><div class="panel-heading compact-heading"><h2 id="readout-title">Model readout</h2><span class="readout-state" id="trained-badge">Loading</span></div>
           <div class="metric-grid"><div class="readout-item"><span>Backend</span><strong id="backend-value">—</strong></div><div class="readout-item"><span>Updates</span><strong id="updates-value">—</strong></div><div class="readout-item"><span>State RMSE</span><strong id="rmse-value">—</strong></div><div class="readout-item"><span>Persistence RMSE</span><strong id="persistence-value">—</strong></div></div>
           <p class="metric-footnote" id="metric-footnote"></p>
-          <details class="explain-details"><summary>Model and errors</summary><p>The dynamics model predicts position and velocity at 20 Hz. The simulator includes damping, friction and end stops. Heavier loads accelerate and stop more slowly. Friction slows coasting. Braking applies reverse force before coasting to rest.</p><p>State RMSE averages three branch scores, weighting position (m) and velocity (m/s) equally. Starter tests score only held-out positions.</p></details>
+          <details class="explain-details"><summary>Model and errors</summary><p>The dynamics model forecasts position and velocity at 20 Hz. The simulator includes damping, friction and end stops. Heavy loads accelerate and brake more slowly. Braking reverses motor force, then friction stops the gantry.</p><p>State RMSE averages three path RMSEs, weighting position (m) and velocity (m/s) equally. Starter tests score only held-out positions.</p></details>
         </section>
 
         <section class="panel teaching-panel" aria-labelledby="teaching-title"><h2 id="teaching-title">Train on simulated moves</h2>
@@ -124,7 +124,7 @@
     </section>
 
     <footer class="footer"><span>world_model</span><a class="demo-home" href="/demos/">More demos <span aria-hidden="true">↗</span></a></footer>
-    <noscript><p class="noscript-note">Enable JavaScript and reload to run the model.</p></noscript>
+    <noscript><p class="noscript-note">Enable JavaScript and reload.</p></noscript>
   </main>
 </body>
 </html>

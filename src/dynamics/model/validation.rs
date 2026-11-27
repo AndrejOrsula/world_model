@@ -59,7 +59,6 @@ impl Model {
     pub(super) fn check_posterior(&self, posterior: &Posterior) -> Result<(), ModelError> {
         self.check_binding(&posterior.binding)
     }
-    /// Check revision, semantic identity, config digest, device and autodiff mode, in order.
     fn check_binding(&self, binding: &Binding) -> Result<(), ModelError> {
         let Binding {
             revision,

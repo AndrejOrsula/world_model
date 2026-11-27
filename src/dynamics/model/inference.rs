@@ -23,8 +23,8 @@ impl Model {
     /// # Errors
     ///
     /// Returns [`ModelError::InvalidInput`] if `max_state_bytes` is zero or the state size is not
-    /// addressable. Returns [`ModelError::Limit`] if the state exceeds the budget. Errors allocate
-    /// nothing.
+    /// addressable. Returns [`ModelError::Limit`] if the state exceeds the budget. Rejections
+    /// allocate nothing.
     pub fn initial_carry_with_limit(
         &self,
         batch: NonZeroUsize,
@@ -55,9 +55,6 @@ impl Model {
     }
     /// Encode `[B, obs_dim]` observations and sample a posterior. `carry` must match this model.
     ///
-    /// Tensor checks cover metadata only. See [input validation](Model#input-validation) for value
-    /// requirements.
-    ///
     /// # Errors
     ///
     /// Returns [`ModelError::StaleCarry`], [`ModelError::SemanticIdentityMismatch`],
@@ -74,8 +71,7 @@ impl Model {
         self.observe_features(carry, features, noise)
     }
 
-    /// Assimilate an observation using the probability-weighted posterior latent, without RNG
-    /// draws.
+    /// Assimilate an observation with the probability-weighted posterior latent. No RNG draws.
     pub fn observe_mean_field(
         &self,
         carry: &Carry,
@@ -94,7 +90,6 @@ impl Model {
 
     /// Encode `[B, obs_dim]` observations as `[B, feature_dim]`.
     ///
-    /// See [input validation](Model#input-validation) for checked metadata and value requirements.
     pub fn encode(&self, observations: Tensor<2>) -> Result<Tensor<2>, ModelError> {
         self.check_input(
             "observations",
@@ -106,7 +101,6 @@ impl Model {
 
     /// Sample a posterior from caller-produced `[B, feature_dim]` features. `B` must match `carry`.
     ///
-    /// See [input validation](Model#input-validation) for checked metadata and value requirements.
     pub fn observe_features(
         &self,
         carry: &Carry,
@@ -133,7 +127,7 @@ impl Model {
         ))
     }
 
-    /// Assimilate features using unimixed posterior probabilities as the latent, without sampling.
+    /// Use the unimixed posterior probabilities as the latent without drawing noise.
     pub fn observe_features_mean_field(
         &self,
         carry: &Carry,
@@ -165,7 +159,7 @@ impl Model {
             .reshape([batch, self.shape.groups, self.shape.classes]);
         Ok(distributions::categorical_probs(logits, self.shape.unimix))
     }
-    /// Apply `[B, action_dim]` actions and advance the posterior by one step.
+    /// Apply `[B, action_dim]` actions and advance one step.
     ///
     /// Posterior and actions must match this model's revision, configuration, device and autodiff
     /// mode. Action-free models accept zero-width actions.
@@ -267,14 +261,9 @@ impl Model {
     ///
     /// # Errors
     ///
-    /// Returns [`ModelError::StaleCarry`], [`ModelError::SemanticIdentityMismatch`],
-    /// [`ModelError::ConfigMismatch`], or [`ModelError::DeviceMismatch`] for an incompatible
-    /// posterior; [`ModelError::Shape`], [`ModelError::InvalidInput`], or
-    /// [`ModelError::DeviceMismatch`] unless `actions` is f32 on the model's device and autodiff
-    /// mode with shape `[B, horizon, action_dim]` and nonzero horizon; [`ModelError::Limit`] when
-    /// a particle, step, or output-byte limit is exceeded or the posterior step counter would
-    /// overflow; or [`ModelError::InvalidInput`] when forecast sizes or random-lane counts overflow
-    /// or forecast outputs exceed addressable memory.
+    /// Returns the errors documented for [`Self::forecast_mean_field_with_limits`], plus
+    /// [`ModelError::Limit`] if the particle limit is exceeded and [`ModelError::InvalidInput`]
+    /// if random-lane counts overflow.
     pub fn forecast_sampled_with_limits(
         &self,
         posterior: &Posterior,

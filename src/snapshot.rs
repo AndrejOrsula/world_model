@@ -6,13 +6,12 @@ use crate::internal::random::StreamId;
 
 /// Burn version recorded in snapshot provenance.
 ///
-/// Dynamics model inference accepts this and [`ACCEPTED_INFERENCE_PRODUCERS`].
+/// Trainer v1 requires this exact version. Inference accepts [`ACCEPTED_INFERENCE_PRODUCERS`].
 pub const BURN_VERSION: &str = "0.22.1";
 
 /// Burn versions accepted as inference producers, matched by exact string.
 ///
-/// Each older version has a fixture whose single-thread Flex output matches its recorded values.
-/// Optimizer records have no cross-version guarantee.
+/// Each older version has a fixture matching recorded single-thread Flex outputs.
 pub const ACCEPTED_INFERENCE_PRODUCERS: &[&str] = &["0.22.0", BURN_VERSION];
 
 const DEFAULT_MAX_WEIGHTS_BYTES: usize = 1024 * 1024 * 1024;
@@ -43,14 +42,12 @@ pub struct SnapshotDescriptor {
 }
 
 impl SnapshotDescriptor {
-    /// Version 1 inference snapshot descriptor for the dynamics model family.
     pub const DYNAMICS_INFERENCE_V1: Self = Self {
         family: SnapshotFamily::Dynamics,
         kind: SnapshotKind::Inference,
         version: 1,
     };
 
-    /// Version 1 trainer snapshot descriptor for the dynamics model family.
     pub const DYNAMICS_TRAINER_V1: Self = Self {
         family: SnapshotFamily::Dynamics,
         kind: SnapshotKind::Trainer,
@@ -89,11 +86,9 @@ pub struct Checkpoint {
 
 #[derive(Clone, Debug)]
 #[cfg(all(feature = "training", feature = "checkpoint"))]
-/// Trainer manifest and `BurnPack` optimizer payload.
-///
-/// [`TrainerCheckpoint::from_parts`] validates the manifest, payload size, and SHA-256 digest.
-/// Restore also validates the optimizer record with Burn's codec and checks its state against the
-/// restored model. A digest provides integrity, not authenticity.
+/// Trainer manifest and `BurnPack` optimizer payload. Ingestion checks the manifest, payload size
+/// and SHA-256 digest. Restore checks the record against model parameters. The producer supplies
+/// the update count. Verify producer identity separately.
 pub struct TrainerCheckpoint {
     pub(crate) manifest: String,
     pub(crate) optimizer: Vec<u8>,
@@ -101,14 +96,10 @@ pub struct TrainerCheckpoint {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-/// Caller-configurable snapshot payload limits in bytes. Defaults are 1 GiB for weights and 3 GiB
-/// for optimizer data.
-///
-/// `max_weights_bytes` caps serialized inference weights. `max_optimizer_bytes` caps trainer data.
-/// Weights are F32. Each tensor has rank ≤8 and ≤256 Mi elements, with at most 100,000 tensors.
-/// The weights byte limit also bounds aggregate elements. Trainer restore rewrites optimizer
-/// parameter IDs while keeping the original record, so optimizer payload memory can reach twice
-/// `max_optimizer_bytes`. Model allocation and load overhead can use additional memory.
+/// Defaults to 1 GiB of inference weights and 3 GiB of optimizer data. Weights can contain up
+/// to 100,000 F32 tensors, each with rank ≤8 and ≤256 Mi elements. The byte limit also
+/// bounds their combined size. Trainer restore can use twice `max_optimizer_bytes` while it
+/// rewrites parameter IDs, plus model allocation and load overhead.
 pub struct SnapshotLimits {
     /// Maximum inference weights payload size, in bytes.
     pub max_weights_bytes: usize,
@@ -117,7 +108,6 @@ pub struct SnapshotLimits {
 }
 
 impl Default for SnapshotLimits {
-    /// Returns limits of 1 GiB for inference weights and 3 GiB for trainer optimizer data.
     fn default() -> Self {
         Self {
             max_weights_bytes: DEFAULT_MAX_WEIGHTS_BYTES,
@@ -127,14 +117,12 @@ impl Default for SnapshotLimits {
 }
 
 impl SnapshotLimits {
-    /// Sets the maximum inference weights payload size, in bytes.
     #[must_use]
     pub const fn with_max_weights_bytes(mut self, max_weights_bytes: usize) -> Self {
         self.max_weights_bytes = max_weights_bytes;
         self
     }
 
-    /// Sets the maximum trainer optimizer payload size, in bytes.
     #[must_use]
     pub const fn with_max_optimizer_bytes(mut self, max_optimizer_bytes: usize) -> Self {
         self.max_optimizer_bytes = max_optimizer_bytes;
@@ -153,8 +141,7 @@ pub struct RngSnapshot {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg(all(feature = "training", feature = "checkpoint"))]
-/// Position of a keyed random stream. The `stream` and `id` fields select the substream.
-/// `next_counter` gives its next draw counter.
+/// `stream` and `id` select the substream. `next_counter` identifies its next draw.
 pub struct StreamCursor {
     pub(crate) stream: TrainerStream,
     pub(crate) id: StreamId,

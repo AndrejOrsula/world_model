@@ -5,7 +5,7 @@ use burn::tensor::Tensor;
 use crate::error::DataError;
 use crate::internal::validate;
 
-/// Device tensors for asynchronous [`ValidatedBatch`] validation.
+/// Device columns for asynchronous [`ValidatedBatch`] validation.
 #[derive(Debug)]
 pub struct DeviceTransitionBatchInput {
     observations: Tensor<3>,
@@ -16,11 +16,10 @@ pub struct DeviceTransitionBatchInput {
 }
 
 impl DeviceTransitionBatchInput {
-    /// Store tensors for validation. Observations have shape `[batch, steps, obs_dim]`. Actions
-    /// have shape `[batch, steps, action_dim]`. Rewards and continuations have shape
-    /// `[batch, steps, 1]`. The mask has shape `[batch, steps]`. The
-    /// [`ValidatedBatch::try_from_device`] method checks dimensions before readback and values
-    /// afterward.
+    /// Store observations `[batch, steps, obs_dim]`, actions
+    /// `[batch, steps, action_dim]`, rewards and continuations `[batch, steps, 1]`, mask
+    /// `[batch, steps]`. [`ValidatedBatch::try_from_device`] checks dimensions before readback and
+    /// values afterward.
     pub fn new(
         observations: Tensor<3>,
         actions: Tensor<3>,
@@ -54,7 +53,7 @@ impl DeviceTransitionBatchInput {
     }
 }
 
-/// Dense batch dimensions, flattened batch-major then time-major.
+/// Dense batch dimensions. Rows flatten batch-major then time-major.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BatchShape {
     batch: usize,
@@ -63,8 +62,8 @@ pub struct BatchShape {
     action_dim: usize,
 }
 
-/// Payload limits default to `isize::MAX` elements and bytes. Checked arithmetic rejects overflow.
-/// Byte limits exclude allocator and backend workspace.
+/// Element and payload-byte limits default to `isize::MAX`. Payload bytes exclude allocator and
+/// backend workspace. Size arithmetic is checked for overflow.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct DataLimits {
@@ -73,7 +72,6 @@ pub struct DataLimits {
 }
 
 impl DataLimits {
-    /// Set element and byte limits.
     pub const fn new(max_elements: usize, max_bytes: usize) -> Self {
         Self {
             max_elements,
@@ -131,9 +129,9 @@ impl BatchShape {
     }
 }
 
-/// Host-owned columns. Observations and actions have `batch * steps * feature_width` values.
-/// Rewards, continuations and masks have `batch * steps`. Conversion to [`ValidatedBatch`] checks
-/// sizes, finite values, and binary continuations and masks.
+/// Host columns store `batch * steps * feature_width` observations and actions. Rewards,
+/// continuations and masks each have `batch * steps` values. Conversion to [`ValidatedBatch`]
+/// checks sizes, finite values and binary continuations and masks.
 #[derive(Clone, Debug)]
 pub struct TransitionBatchInput {
     shape: BatchShape,
@@ -145,7 +143,7 @@ pub struct TransitionBatchInput {
 }
 
 impl TransitionBatchInput {
-    /// Store columns for validation by [`ValidatedBatch::try_from`].
+    /// Store host columns for [`ValidatedBatch::try_from`].
     pub fn new(
         shape: BatchShape,
         observations: Vec<f32>,
@@ -164,7 +162,7 @@ impl TransitionBatchInput {
         }
     }
 
-    /// Caller-declared dimensions, checked by [`ValidatedBatch::try_from`].
+    /// Caller-declared dimensions.
     pub const fn shape(&self) -> BatchShape {
         self.shape
     }
@@ -185,14 +183,14 @@ impl TransitionBatchInput {
     }
 }
 
-/// Validated [`TransitionBatchInput`]. Invalid or overflowing inputs return [`DataError`].
-/// With empty columns, a zero batch or step count reports `batch/steps` (`expected [1]`). Row-count
-/// overflow reports `observations`. Each row has its own mask. Padding may occur anywhere.
+/// Checked [`TransitionBatchInput`]. Each row has its own mask. Padding may occur anywhere. Invalid
+/// or overflowing inputs return [`DataError`]. For empty columns, zero batch or steps report
+/// `batch/steps` (`expected [1]`). Row-count overflow reports `observations`.
 #[derive(Clone, Debug)]
 pub struct ValidatedBatch(TransitionBatchInput);
 impl ValidatedBatch {
-    /// Read tensors asynchronously, then apply host validation. Await on an executor that drives
-    /// backend readbacks. Dimension errors occur before readback. Value errors occur afterward.
+    /// Read tensors asynchronously, then validate on the host. The executor must drive backend
+    /// readbacks. Dimension errors occur before readback. Value errors occur afterward.
     pub async fn try_from_device(input: DeviceTransitionBatchInput) -> Result<Self, DataError> {
         let shape = batch_device_shape(&input)?;
         let observations = readback("observations", input.observations).await?;
@@ -404,8 +402,8 @@ impl ActionSchema {
         }
     }
 
-    /// Stable, versioned material for model-semantic identity. Continuous values
-    /// use exact f32 bit patterns, and strings use UTF-8 hex to avoid ambiguity.
+    /// Stable, versioned model identity. Continuous values use exact `f32` bits. Strings use UTF-8
+    /// hex.
     pub fn semantic_identity_material(&self) -> String {
         match self {
             Self::DiscreteOneHot { cardinality } => format!("discrete_one_hot:v1:{cardinality}"),
@@ -437,8 +435,8 @@ fn append_hex(out: &mut String, bytes: &[u8]) {
     }
 }
 
-/// Sparse labels at flattened positions `b * T + t`. Successors are producer-supplied
-/// `o_{t+1}` targets. Validation does not infer them from the next row or autoreset values.
+/// Sparse labels at flattened positions `b * T + t`. Successor targets `o_{t+1}` come from the
+/// producer. Validation does not infer them from the next row or autoreset values.
 #[derive(Clone, Debug)]
 pub struct PackedTargetBlock {
     indices: Vec<usize>,
@@ -447,8 +445,7 @@ pub struct PackedTargetBlock {
 }
 
 impl PackedTargetBlock {
-    /// Store sparse row-major values for validation by [`ValidatedTransitionBatch`]. Each index
-    /// names transition `b * steps + t`.
+    /// Store sparse rows without validation.
     pub fn new(indices: Vec<usize>, width: usize, values: Vec<f32>) -> Self {
         Self {
             indices,
@@ -457,8 +454,8 @@ impl PackedTargetBlock {
         }
     }
 
-    /// Flattened transition `b * steps + t` of each packed row; validation requires them
-    /// sorted, unique, below `batch * steps`, and on valid rows.
+    /// Flattened transition indices (`b * steps + t`). Valid indices are sorted, unique,
+    /// below `batch * steps` and on valid rows.
     pub fn indices(&self) -> &[usize] {
         &self.indices
     }
@@ -466,14 +463,14 @@ impl PackedTargetBlock {
     pub const fn width(&self) -> usize {
         self.width
     }
-    /// Row-major values, `width` per entry of [`Self::indices`] and in the same order.
+    /// Row-major values, `width` per index in [`Self::indices`] order.
     pub fn values(&self) -> &[f32] {
         &self.values
     }
 }
 
-/// Continuation meaning for the outgoing action. Termination disables bootstrap. Truncation
-/// either preserves it (`BootstrapAtTruncation`) or ends it (`EpisodeEndAtTruncation`).
+/// Continuation meaning for the outgoing action. Termination disables bootstrap.
+/// `BootstrapAtTruncation` preserves it at truncation. `EpisodeEndAtTruncation` ends it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
@@ -482,8 +479,8 @@ pub enum ContinuationConvention {
     EpisodeEndAtTruncation,
 }
 
-/// Episode fields must all be present or all absent. `dt` records elapsed time. V1 models do
-/// not learn time conditioning.
+/// Optional episode boundaries and elapsed time. Supply termination, truncation and reset flags
+/// together. V1 models accept independent `dt` metadata without learning time conditioning.
 #[derive(Clone, Debug, Default)]
 pub struct TransitionMetadata {
     terminated: Option<Vec<bool>>,
@@ -493,8 +490,7 @@ pub struct TransitionMetadata {
 }
 
 impl TransitionMetadata {
-    /// Store unchecked metadata. Each supplied column and optional `dt` must have `batch * steps`
-    /// entries. Validation checks boundaries and positive finite `dt` on valid rows.
+    /// Store unchecked metadata. Every supplied column must have `batch * steps` entries.
     pub fn new(
         terminated: Option<Vec<bool>>,
         truncated: Option<Vec<bool>>,
@@ -509,25 +505,19 @@ impl TransitionMetadata {
         }
     }
 
-    /// Per-row flag that the episode terminates with this row's transition, which forces a
-    /// packed continuation target of `0.0`. `None` when the episode group is omitted.
+    /// Terminated rows have continuation `0.0`.
     pub fn terminated(&self) -> Option<&[bool]> {
         self.terminated.as_deref()
     }
-    /// Per-row flag that the episode is truncated with this row's transition; the
-    /// [`ContinuationConvention`] sets its continuation target. `None` when the episode group
-    /// is omitted.
+    /// [`ContinuationConvention`] sets the target for truncated rows.
     pub fn truncated(&self) -> Option<&[bool]> {
         self.truncated.as_deref()
     }
-    /// Per-row flag that this row starts a new episode. Validation requires it on a valid row
-    /// whose previous step in the same sample is valid and terminated or truncated. `None` when
-    /// the episode group is omitted.
+    /// A valid row must reset after a terminated or truncated valid row in the same sample.
     pub fn reset_before_current(&self) -> Option<&[bool]> {
         self.reset_before_current.as_deref()
     }
-    /// Per-row elapsed time; validation requires positive finite values on valid rows. It is
-    /// independent of the episode group.
+    /// Per-row elapsed time. Valid rows require a positive, finite value.
     pub fn dt(&self) -> Option<&[f32]> {
         self.dt.as_deref()
     }
@@ -571,11 +561,10 @@ fn episode_boundaries(
     Ok(Some([terminated, truncated, reset]))
 }
 
-/// Host input in batch-major, then time-major order. Row `(b,t)` describes the reward and
-/// continuation under `a_t`. Optional successor labels use the actual `o_{t+1}` before any reset.
-/// Each sample uses right padding. All-padding input is valid, but fitting needs a valid
-/// observation row. Validation checks payload limits before finite values and returns [`DataError`]
-/// on failure.
+/// Host input in batch-major, then time-major order. Row `(b,t)` describes reward and continuation
+/// under `a_t`. Successor labels use actual `o_{t+1}` before reset. Samples use right padding.
+/// All-padding input is valid, though fitting needs a valid observation row. Validation checks
+/// payload limits before values and returns [`DataError`] on failure.
 #[derive(Clone, Debug)]
 pub struct TransitionDataInput {
     shape: BatchShape,
@@ -591,9 +580,9 @@ pub struct TransitionDataInput {
 }
 
 impl TransitionDataInput {
-    /// Store unchecked columns. Each of the `batch * steps` rows has `obs_dim` observation values,
-    /// `action_dim` action values and a validity flag. Supply an action schema and, for
-    /// continuation labels, a convention. Sparse labels are optional. Validate with
+    /// Store `batch * steps` unchecked rows, each with `obs_dim` observations, `action_dim` action
+    /// values and one validity flag. Validation requires an action schema. Sparse labels are
+    /// optional. Continuation labels require a convention. See
     /// [`ValidatedTransitionBatch::try_from_with_limits`].
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -623,7 +612,8 @@ impl TransitionDataInput {
     }
 }
 
-/// Transition data with checked schema, alignment, padding and episode boundaries.
+/// Transition data with checked schema, alignment, padding and episode boundaries. Optional targets
+/// index valid rows only.
 #[derive(Clone, Debug)]
 pub struct ValidatedTransitionBatch(TransitionDataInput);
 
@@ -641,50 +631,40 @@ impl ValidatedTransitionBatch {
     pub fn valid(&self) -> &[bool] {
         &self.0.valid
     }
-    /// Counts the non-padding rows on each call.
+    /// Count valid rows with an O(n) scan on each call.
     pub fn valid_rows(&self) -> usize {
         self.0.valid.iter().filter(|row| **row).count()
     }
-    /// Action schema, checked against `action_dim` and the actions of every valid row.
-    ///
-    /// # Panics
-    ///
-    /// Panics if no schema is stored, which cannot happen: validation rejects input without
-    /// one.
+    /// Action schema checked against `action_dim` and every valid action row.
     pub fn action_schema(&self) -> &ActionSchema {
         self.0
             .action_schema
             .as_ref()
             .expect("validated transition batch always has an action schema")
     }
-    /// Producer-supplied `o_{t+1}` targets, `obs_dim` wide, on valid rows; `None` when not
-    /// supplied.
+    /// Producer-supplied `o_{t+1}` targets, each `obs_dim` wide.
     pub fn successors(&self) -> Option<&PackedTargetBlock> {
         self.0.successors.as_ref()
     }
-    /// Reward of each indexed transition under its action, one value per index, on valid rows;
-    /// `None` when not supplied.
+    /// One reward per indexed transition under its action.
     pub fn rewards(&self) -> Option<&PackedTargetBlock> {
         self.0.rewards.as_ref()
     }
-    /// Binary continuation targets, one per index, on valid rows: `0.0` at terminated rows and
-    /// set by [`Self::continuation_convention`] at truncated rows. `None` when not supplied.
+    /// One binary target per index. Terminated rows have `0.0`.
+    /// [`Self::continuation_convention`] sets the value at truncation.
     pub fn continuations(&self) -> Option<&PackedTargetBlock> {
         self.0.continuations.as_ref()
     }
-    /// Truncation semantics for continuation targets; always `Some` when
-    /// [`Self::continuations`] is, and may be `Some` without them.
+    /// Required for [`Self::continuations`], optional without them.
     pub fn continuation_convention(&self) -> Option<ContinuationConvention> {
         self.0.continuation_convention
     }
-    /// Episode boundaries and step durations, with lengths, resets after valid boundaries and
-    /// valid-row `dt` values checked.
+    /// Validated boundary lengths, reset placement and positive finite `dt` values.
     pub fn metadata(&self) -> &TransitionMetadata {
         &self.0.metadata
     }
 
-    /// Read arbitrary device tensors asynchronously, then apply the exact host
-    /// validation path. No executor or runtime is created or hidden here.
+    /// Read device tensors on the caller's executor, then validate on the host.
     #[allow(
         clippy::large_futures,
         reason = "device readbacks are awaited sequentially"
@@ -727,9 +707,9 @@ impl ValidatedTransitionBatch {
     }
 }
 
-/// Asynchronous device input with host-side indices and metadata. Validation checks shapes,
-/// metadata, schema, packed indices and payload limits before readback. It checks values, padding,
-/// boundaries and target alignment afterward. Validity values must be exactly `0` or `1`.
+/// Device tensors with host-side indices and metadata. Check shapes, schema, indices and payload
+/// limits before readback. Check values, padding, boundaries and target alignment afterward.
+/// Validity values must be exactly `0` or `1`.
 #[derive(Debug)]
 pub struct DeviceTransitionDataInput {
     observations: Tensor<3>,
@@ -783,7 +763,6 @@ pub struct DevicePackedTargetBlock {
 }
 
 impl DevicePackedTargetBlock {
-    /// Store indices and values for asynchronous ingress validation.
     pub fn new(indices: Vec<usize>, width: usize, values: Tensor<2>) -> Self {
         Self {
             indices,
@@ -1181,9 +1160,9 @@ fn require_nonzero_dimensions(batch: usize, steps: usize, obs_dim: usize) -> Res
 impl ValidatedTransitionBatch {
     /// Validate host-owned transition data under explicit payload limits.
     ///
-    /// Nonzero dimensions and dense observation, action, and validity column shapes are checked
-    /// before payload limits. Finite-value checks follow limits; schema, metadata, padding, and
-    /// packed-target checks follow too and may also return shape errors.
+    /// Check nonzero dimensions and dense observation, action and validity shapes before payload
+    /// limits. Check finite values next. Then check schema, metadata, padding and packed targets.
+    /// These later checks may also return shape errors.
     pub fn try_from_with_limits(
         input: TransitionDataInput,
         limits: DataLimits,

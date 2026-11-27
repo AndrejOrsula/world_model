@@ -95,9 +95,8 @@ impl Model {
         )
     }
 
-    /// Load with [`SnapshotLimits::default`] and assign a fresh revision. Existing carries and
-    /// posteriors are rejected. For trusted revision restore, see
-    /// [`Self::load_checkpoint_trusted`].
+    /// Load with [`SnapshotLimits::default`] and assign a fresh revision, invalidating existing
+    /// carries and posteriors. For trusted revision restore, see [`Self::load_checkpoint_trusted`].
     ///
     /// # Errors
     ///
@@ -114,7 +113,7 @@ impl Model {
         Self::load_checkpoint_impl(config, device, checkpoint, SnapshotLimits::default(), false)
     }
 
-    /// Load with explicit resource limits and assign a fresh revision.
+    /// Load with explicit resource limits and a fresh revision.
     #[cfg(feature = "checkpoint")]
     pub fn load_checkpoint_with_limits(
         config: &ResolvedConfig,

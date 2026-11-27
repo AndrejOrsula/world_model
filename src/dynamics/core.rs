@@ -1,9 +1,9 @@
 //! Dynamics model network and shared teacher-forced loss passes.
 //!
 //! [`Dynamics`] combines a deterministic GRU state `h` with grouped-categorical latent `z`. The
-//! prior predicts from `h`, the posterior from `h` and encoded observations, and the heads from
+//! prior predicts from `h`, the posterior from `h` and encoded observations, and heads from
 //! `[h, z]` or `[h, z, a]`. [`teacher_forced`] computes sequence losses. [`reconstruction_kl`]
-//! handles transition batches with padding and episode resets.
+//! handles padded transitions and episode resets.
 //!
 //! Every dynamics model recursion starts at `h_0 = 0`. It reads the first posterior at zero, then
 //! advances `h_{t+1} = GRU(z_t, a_t; h_t)`. This applies to
@@ -26,8 +26,8 @@ use crate::twohot::{Twohot, TwohotError};
 
 /// Unvalidated hyperparameters of the [`Dynamics`] network and its loss passes.
 ///
-/// [`Dynamics::new`] checks the widths it builds from; the loss coefficients are not validated
-/// here. The stable API derives this from a resolved configuration and an `Objective`.
+/// [`Dynamics::new`] checks derived widths, not loss coefficients. The stable API derives this from
+/// resolved configuration and an `Objective`.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct DynamicsConfig {
@@ -40,37 +40,29 @@ pub struct DynamicsConfig {
     pub classes: usize,
     /// Encoder output width, concatenated with `h` as the posterior input.
     pub feature: usize,
-    /// Free-bits floor applied to the KL SUMMED over groups (a single budget for
-    /// the whole latent — not per group).
+    /// Free-bits floor on KL summed over groups (one budget for the whole latent).
     pub free_bits: f64,
-    /// Weight of the dynamics KL term (posterior detached, training the prior); the
-    /// representation term gets `1 - kl_balance`. Expected in `[0, 1]`.
+    /// Dynamics KL weight with detached posterior. Representation weight is `1 - kl_balance`.
+    /// Expected in `[0, 1]`.
     pub kl_balance: f64,
-    /// Weight of the KL term in a combined loss. The dynamics model loss passes return the
-    /// unweighted KL, so the caller applies it.
+    /// KL weight in a combined loss. Dynamics model loss passes return unweighted KL.
     pub kl_scale: f64,
-    /// Observation / action dimensionality. These are ENV-derived runtime shapes
-    /// (set from the env spec by the trainer, not hand-tuned); the defaults match
-    /// `CartPole` (4 / 2), so `DynamicsConfig::default()` followed by field assignment stays
-    /// convenient.
+    /// Observation and action widths. Defaults are `CartPole`'s 4 and 2.
     pub obs_dim: usize,
     /// Action width; `0` builds an action-free model whose action tensors have no columns.
     pub n_actions: usize,
-    /// `Some((C, H, W))` uses a Conv2d encoder over a flat stacked-image observation
-    /// (`obs_dim == C*H*W`); `None` (the default) uses the MLP vector encoder. The
-    /// decoder still reconstructs the flat `obs_dim` either way.
+    /// `Some((C, H, W))` uses a Conv2d encoder for flat images (`obs_dim == C*H*W`). `None` uses
+    /// the vector MLP. Both decode to flat `obs_dim`.
     pub pixel: Option<(usize, usize, usize)>,
-    /// `Some(parts)` uses a mixed encoder over a packed observation whose parts' widths sum to
-    /// `obs_dim`: one branch per part, fused to `feature` (see [`ObservationPart`]). Exclusive
-    /// with `pixel`; `None` (the default) leaves the encoder to `pixel`.
+    /// `Some(parts)` uses one encoder branch per packed part, fused to `feature`. Widths sum to
+    /// `obs_dim` (see [`ObservationPart`]). It cannot be combined with `pixel`. `None` selects
+    /// the vector or pixel encoder.
     pub mixed: Option<Vec<ObservationPart>>,
 
-    /// Unimix: mix this fraction of a uniform categorical into the latent's softmax
-    /// (`(1-u)·softmax + u/classes`), to keep the prior from collapsing.
-    /// `0.0` (default) = the original pure softmax (byte-identical).
+    /// Mix each latent softmax with uniform probability: `(1-u)·softmax + u/classes`.
+    /// Default `0.0` gives pure softmax.
     pub unimix: f32,
-    /// Reward head: `0`/`1` => scalar-MSE reward prediction (original). `>= 2` => a symlog +
-    /// two-hot categorical reward head with this many bins.
+    /// `0` or `1` selects scalar MSE. `>= 2` selects a symlog two-hot head with this many bins.
     pub reward_bins: usize,
     /// Symlog-space half-range for the two-hot reward bins (ignored for the scalar head).
     pub reward_symlog_range: f32,

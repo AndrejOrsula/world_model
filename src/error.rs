@@ -11,7 +11,7 @@ use thiserror::Error;
 #[cfg(all(feature = "checkpoint", feature = "training"))]
 use crate::snapshot::TrainerStream;
 
-/// Model configuration validation or resolution errors.
+/// Configuration validation and layer resolution failures.
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ConfigError {
@@ -26,7 +26,7 @@ pub enum ConfigError {
     ClearRequired { field: &'static str },
 }
 
-/// Objective configuration or term-computation errors.
+/// Objective configuration and loss computation failures.
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ObjectiveError {
@@ -38,7 +38,7 @@ pub enum ObjectiveError {
 }
 
 #[cfg(feature = "training")]
-/// Training recipe validation errors.
+/// Invalid training recipe values.
 #[derive(Debug, Error, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub enum RecipeError {
@@ -48,7 +48,7 @@ pub enum RecipeError {
     InvalidLearningRate,
 }
 
-/// Input data validation and tensor readback errors.
+/// Transition input validation and tensor readback failures.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DataError {
@@ -70,7 +70,7 @@ pub enum DataError {
     TensorReadback { field: &'static str },
 }
 
-/// Model operation errors, including incompatible inputs and recurrent state.
+/// Model input, state, and operation failures.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ModelError {
@@ -103,7 +103,7 @@ pub enum ModelError {
 }
 
 #[cfg(feature = "checkpoint")]
-/// Model or trainer checkpoint read, validation or write errors.
+/// Checkpoint format, validation, and storage failures.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum SnapshotError {
@@ -158,7 +158,7 @@ pub enum SnapshotError {
 }
 
 #[cfg(feature = "training")]
-/// Training step validation or application errors.
+/// Training step validation and application failures.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum FitError {

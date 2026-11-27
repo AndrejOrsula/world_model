@@ -40,13 +40,14 @@ fn checked_next_counter(counter: &AtomicU64) -> Option<u64> {
     }
 }
 
-/// Predictive dynamics model with private parameters and revision-bound recurrent state.
+/// Dynamics model with private parameters and revision-bound recurrent state.
 ///
 /// # Input validation
 ///
-/// Raw tensor inputs are checked for shape, dtype, device and autodiff mode. Carries and posteriors
-/// are checked against model identity. These checks do not inspect value finiteness, ranges or
-/// schema conformance. Validate values before upload. Use [`ValidatedBatch`] for training data.
+/// The model checks raw tensor shape, dtype, device and autodiff mode. Carries and posteriors are
+/// checked by revision, semantic identity, config digest, then device and autodiff mode.
+/// Check finiteness, ranges and schema conformance before upload.
+/// Use [`ValidatedBatch`] for training data.
 #[derive(Module, Debug)]
 pub struct Model {
     inner: Dynamics,
@@ -71,9 +72,9 @@ pub struct TransitionOutputs {
 
 pub use crate::config::Init;
 
-/// Validated transitions uploaded once for repeated loss evaluation or fitting. Invalid rows are
-/// zeroed. Validity masks and reset boundaries are device tensors. A model accepts the batch when
-/// observation and action widths, action-schema identity and device match.
+/// Uploaded transitions for loss evaluation or fitting. At least one row must be valid. Invalid
+/// rows are zeroed. Masks and reset boundaries are device tensors. Widths, action-schema identity
+/// and device must match the model.
 #[derive(Clone, Debug)]
 #[must_use]
 pub struct PreparedTransitions {
@@ -87,15 +88,12 @@ pub struct PreparedTransitions {
 }
 
 impl PreparedTransitions {
-    /// Lane count `B`.
     pub fn batch_size(&self) -> usize {
         self.mask.dims()[0]
     }
-    /// Step count `T`.
     pub fn steps(&self) -> usize {
         self.mask.dims()[1]
     }
-    /// Number of valid rows; at least one.
     pub fn valid_rows(&self) -> usize {
         self.valid_rows
     }

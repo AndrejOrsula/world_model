@@ -41,7 +41,7 @@ fn validated_transitions(
         None,
         metadata,
     ))
-    .unwrap()
+    .expect("transition test data should validate")
 }
 
 #[test]
@@ -1198,7 +1198,6 @@ fn dynamics_layered_resolution_rules_and_provenance_are_the_shared_ones() {
                 && entry.origin() == ConfigOrigin::Default)
     );
 
-    // `pixel` resets and clears to `None`, recording the operation and its layer.
     let mut pixel = ConfigInput::default();
     pixel.obs_dim = Field::Set(6);
     pixel.pixel = Field::Set(Some((1, 2, 3)));
