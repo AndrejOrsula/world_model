@@ -27,8 +27,7 @@ allow = [
 ]
 
 [bans]
-# Burn/CubeCL retain multiple transitive versions. The package lock and feature
-# closure checks track that graph; duplicate-version warnings remain advisory.
+# Burn and CubeCL retain multiple transitive versions; duplicates stay visible as warnings.
 multiple-versions = "warn"
 wildcards = "deny"
 

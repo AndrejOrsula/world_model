@@ -1,5 +1,5 @@
-//! Inference snapshot load: fuzzer edits to a valid checkpoint's weights (digest resealed) or
-//! manifest, through `Checkpoint::from_parts` and `Model::load_checkpoint`.
+//! Edits valid checkpoint weights (with digest resealed) or manifest through
+//! `Checkpoint::from_parts` and `Model::load_checkpoint`.
 #![no_main]
 
 use std::sync::OnceLock;

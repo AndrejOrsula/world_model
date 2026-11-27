@@ -1,11 +1,10 @@
-//! Reference output recorded on Flex before the performance refactors: keyed
-//! initialization,
-//! transition and legacy-batch losses and gradients, sampled forecasts under both
-//! noise modes, the compatibility sequence helpers and fitter steps. Batch sizes
+//! Reference output recorded on Flex before the performance refactors: keyed initialization,
+//! transition and legacy-batch losses and gradients, sampled forecasts under both noise modes,
+//! compatibility sequence helpers, and fitter steps. Batch sizes
 //! include one, where Flex's matmul takes a different kernel than for wider batches, so a refactor
 //! that changes a layer's row count from one to more is caught here. Every forward value kept its
-//! bits through 4.1-4.4. The gradient and fitted-parameter digests were re-recorded after 4.1,
-//! which reassociates the encoder's weight-gradient reduction;
+//! bits through the refactors. The gradient and fitted-parameter digests were re-recorded after
+//! the encoder's weight-gradient reduction was reassociated;
 //! `flattened_encoding_matches_per_step_encoding_within_reassociation` pins the earlier digests
 //! and bounds the difference.
 
@@ -700,10 +699,10 @@ impl ModuleVisitor for GradValues<'_> {
     }
 }
 
-/// The sequence loss encodes a whole sequence in one encoder pass. The forward values keep their
-/// bits; the encoder's weight gradient becomes one `B * T`-row reduction instead of `T` per-step
-/// reductions summed by autodiff, so gradient bits move within float reassociation error. Per-step
-/// encoding passed as attached features reproduces the earlier per-step graph exactly.
+/// Encoding a whole sequence in one encoder pass keeps forward values unchanged; the
+/// encoder's weight gradient becomes one `B * T`-row reduction instead of `T` per-step reductions
+/// summed by autodiff, so gradient bits move within float reassociation error. Per-step encoding
+/// passed as attached features reproduces the earlier per-step graph exactly.
 #[cfg(feature = "training")]
 #[test]
 #[cfg_attr(
@@ -797,8 +796,8 @@ fn flattened_encoding_matches_per_step_encoding_within_reassociation() {
     }
     println!("{digests}");
     println!("worst gradient difference relative to its tensor's largest entry: {worst:e}");
-    // Per-step encoding reproduces the legacy-batch gradient digests `report` recorded before
-    // single-pass encoding.
+    // Per-step encoding reproduces the legacy-batch gradient digests recorded before the encoder
+    // reduction change.
     golden::assert_report(
         "per-step encoding gradients",
         &digests,

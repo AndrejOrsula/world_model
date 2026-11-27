@@ -1,6 +1,5 @@
-//! Trainer snapshot restore: fuzzer edits to a valid trainer checkpoint's optimizer record
-//! (length and digest resealed) or manifest, through `TrainerCheckpoint::from_parts` and
-//! `Fitter::restore` beside the matching inference checkpoint.
+//! Edits a valid trainer checkpoint's optimizer record (with length and digest resealed) or
+//! manifest through `TrainerCheckpoint::from_parts` and `Fitter::restore`.
 #![no_main]
 
 use std::sync::OnceLock;

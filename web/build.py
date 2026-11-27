@@ -25,6 +25,12 @@ MODEL = WEB / "model"
 STARTER = MODEL / "startermodel"
 LOCK = MODEL / "Cargo.lock"
 SCHEMA = "world-model-web-build-v1"
+DEMO_KIT_SOURCE = "https://andrejorsula.github.io/demo-kit/v1/"
+DEMO_KIT_FILE_SOURCES = {
+    "theme.js": f"{DEMO_KIT_SOURCE}theme.js",
+    "tokens.css": f"{DEMO_KIT_SOURCE}tokens.css",
+    "Inter4.woff2": "https://andrejorsula.github.io/fonts/Inter4.woff2",
+}
 STARTER_GENERATOR_VERSION = 3
 STARTER_RECIPE = "dynamics_controlled_reconstruction_kl_v1_gantry_displacement_dm_start_conditioned_free_bits_0.1_balance_1.0_scale_0.2"
 CSP = ("default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; "
@@ -176,9 +182,34 @@ def _load_json(path: Path, label: str) -> dict:
     return value
 
 
+def _validate_demo_kit_asset(name: str, path: Path, entry: object) -> None:
+    path = safe_regular_file(path, label="portfolio demo-kit asset")
+    if (
+        not isinstance(entry, dict)
+        or entry.get("source") != DEMO_KIT_FILE_SOURCES[name]
+        or entry.get("sha256") != sha256_file(path)
+        or entry.get("bytes") != path.stat().st_size
+    ):
+        raise BuildError(f"demo-kit provenance does not bind {name} source or bytes")
+    if name == "Inter4.woff2":
+        return
+    digest = entry.get("source_sha256")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise BuildError(f"demo-kit provenance has no valid source digest for {name}")
+
+
+def _validate_demo_kit_font_license(site: Path, entry: dict) -> None:
+    license_path = safe_regular_file(site / "assets/OFL-Inter.txt", label="Inter font license")
+    if (
+        entry.get("license") != "SIL Open Font License 1.1; see ../assets/OFL-Inter.txt"
+        or entry.get("license_sha256") != sha256_file(license_path)
+    ):
+        raise BuildError("demo-kit font license provenance does not match the included license")
+
+
 def validate_demo_kit(site: Path = SITE) -> None:
     manifest = _load_json(site / "demo-kit/MANIFEST.json", "portfolio demo-kit provenance")
-    if manifest.get("contract_version") != 1 or not isinstance(manifest.get("source"), str):
+    if manifest.get("contract_version") != 1 or manifest.get("source") != DEMO_KIT_SOURCE:
         raise BuildError("demo-kit provenance must identify contract version 1 and its source")
     files = manifest.get("source_files")
     if not isinstance(files, dict):
@@ -189,22 +220,8 @@ def validate_demo_kit(site: Path = SITE) -> None:
         "Inter4.woff2": site / "assets/Inter4.woff2",
     }
     for name, path in expected.items():
-        entry = files.get(name)
-        path = safe_regular_file(path, label="portfolio demo-kit asset")
-        if (not isinstance(entry, dict) or entry.get("sha256") != sha256_file(path)
-                or entry.get("bytes") != path.stat().st_size):
-            raise BuildError(f"demo-kit provenance does not bind {name} to its actual bytes")
-        if name == "Inter4.woff2":
-            if not isinstance(entry.get("source"), str) or not entry["source"]:
-                raise BuildError("demo-kit font provenance must name its source")
-        elif not isinstance(entry.get("source_sha256"), str) or not re.fullmatch(
-                r"[0-9a-f]{64}", entry["source_sha256"]):
-            raise BuildError(f"demo-kit provenance has no valid source digest for {name}")
-    font = files["Inter4.woff2"]
-    license_path = safe_regular_file(site / "assets/OFL-Inter.txt", label="Inter font license")
-    if (font.get("license") != "SIL Open Font License 1.1; see ../assets/OFL-Inter.txt"
-            or font.get("license_sha256") != sha256_file(license_path)):
-        raise BuildError("demo-kit font license provenance does not match the included license")
+        _validate_demo_kit_asset(name, path, files.get(name))
+    _validate_demo_kit_font_license(site, files["Inter4.woff2"])
 
 
 def validate_starter(directory: Path = STARTER) -> dict[str, str]:
@@ -358,8 +375,8 @@ def stage_cargo_workspace(inputs: dict[str, Path], workspace: Path) -> Path:
     Cargo mixes a path dependency's source path into ``-C metadata``: relative to the workspace
     root when the dependency lies inside it, absolute otherwise. ``web/model`` depends on the
     repository root, outside its own workspace, so the WASM bytes followed the checkout path even
-    with every path remapped. The staged workspace keeps ``world_model`` at
-    ``world_model/``, excluded from membership, so any checkout path builds the same bytes.
+    with every path remapped. The staged workspace keeps ``world_model`` at ``world_model/``,
+    excluded from membership, so any checkout path builds the same bytes.
     Returns the staged manifest.
     """
     text = inputs["web/model/Cargo.toml"].read_text(encoding="utf-8")
@@ -385,7 +402,26 @@ def stage_cargo_workspace(inputs: dict[str, Path], workspace: Path) -> Path:
     return workspace / "Cargo.toml"
 
 
-def _wasm_build_environment(env: dict[str, str], workspace: Path) -> dict[str, str]:
+def _rust_sysroot(env: dict[str, str]) -> Path:
+    rustc = env.get("RUSTC") or shutil.which("rustc", path=env.get("PATH"))
+    if not rustc:
+        raise BuildError("rustc must be on PATH")
+    result = subprocess.run(
+        [rustc, "--print", "sysroot"], cwd=ROOT, env=env, check=True,
+        text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    value = result.stdout.strip()
+    if not value:
+        raise BuildError("rustc --print sysroot returned no path")
+    sysroot = Path(value).expanduser().resolve()
+    if not sysroot.is_dir():
+        raise BuildError("rustc --print sysroot did not return a directory")
+    return sysroot
+
+
+def _wasm_build_environment(
+    env: dict[str, str], workspace: Path, rust_sysroot: Path
+) -> dict[str, str]:
     """``env`` with host paths remapped out of the WASM, so every host builds the same bytes.
 
     Panic locations embed source paths. Cargo passes workspace-relative paths for the staged
@@ -398,6 +434,7 @@ def _wasm_build_environment(env: dict[str, str], workspace: Path) -> dict[str, s
     cargo_home = Path(env.get("CARGO_HOME") or Path.home() / ".cargo").expanduser().resolve()
     flags = [
         f"--remap-path-prefix={cargo_home}=/cargo",
+        f"--remap-path-prefix={rust_sysroot.resolve()}=/rust",
         f"--remap-path-prefix={workspace}=/world_model/web/model",
         f"--remap-path-prefix={workspace / 'world_model'}=/world_model",
     ]
@@ -422,12 +459,13 @@ def _wasm_bindgen_candidates() -> list[Path]:
     candidates = []
     runner_cache = os.environ.get("RUNNER_TOOL_CACHE")
     if runner_cache:
-        candidates.append(Path(runner_cache) / "world-model-browser-tools/wasm-bindgen"
-                           / f"wasm-bindgen-{WASM_BINDGEN_VERSION}-x86_64-unknown-linux-musl/wasm-bindgen")
+        candidates.append(
+            Path(runner_cache)
+            / "world-model-browser-tools/wasm-bindgen"
+            / f"wasm-bindgen-{WASM_BINDGEN_VERSION}-x86_64-unknown-linux-musl/wasm-bindgen"
+        )
     home = Path.home()
-    candidates.extend((
-        home / f".cache/trunk/wasm-bindgen-{WASM_BINDGEN_VERSION}/wasm-bindgen",
-    ))
+    candidates.append(home / f".cache/trunk/wasm-bindgen-{WASM_BINDGEN_VERSION}/wasm-bindgen")
     return candidates
 
 
@@ -690,6 +728,7 @@ def build(out_dir: Path, *, wasm_bindgen: Path | None = None, allow_download: bo
     env = _declared_environment()
     if env.get("CARGO_BUILD_JOBS") != "2":
         raise BuildError("web WASM builds require exactly two Cargo jobs")
+    rust_sysroot = _rust_sysroot(env)
     if platform.system() != "Linux" or platform.machine() not in {"x86_64", "amd64"}:
         raise BuildError("the pinned wasm-bindgen build tool requires Linux x86_64")
     out_dir = out_dir.expanduser().absolute()
@@ -712,7 +751,9 @@ def build(out_dir: Path, *, wasm_bindgen: Path | None = None, allow_download: bo
         command = _cargo_wasm_command(stage_cargo_workspace(inputs, workspace), target_dir)
         print("Building locked production WASM with two Cargo jobs", flush=True)
         # The checkout stays the working directory, so its toolchain file and Cargo config apply.
-        subprocess.run(command, cwd=ROOT, env=_wasm_build_environment(env, workspace), check=True)
+        subprocess.run(
+            command, cwd=ROOT, env=_wasm_build_environment(env, workspace, rust_sysroot), check=True
+        )
         wasm = target_dir / WASM_TARGET / "release/world_model_web.wasm"
         safe_regular_file(wasm, label="release WASM artifact")
         pkg = stage / "pkg"

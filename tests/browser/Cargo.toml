@@ -22,9 +22,7 @@ getrandom = { version = "=0.4.3", features = ["wasm_js"] }
 # Keep these at the versions used by wasm-bindgen-test.
 js-sys = "=0.3.107"
 wasm-bindgen-futures = "=0.4.80"
-# The WebGPU test imports `wasm-bindgen` for its retry timer. Keep the direct pin aligned
-# with the browser test CLI and runner. `js-sys` and `wasm-bindgen-futures` use the
-# versions already resolved by `wasm-bindgen-test`.
+# The retry timer needs wasm-bindgen. Its version must match the wasm-bindgen CLI in CI.
 wasm-bindgen = "=0.2.130"
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]

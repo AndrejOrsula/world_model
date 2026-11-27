@@ -9,9 +9,9 @@ use world_model::dynamics::{ConfigInput as DynamicsConfig, Init as DynamicsInit,
 // A central difference of an f32 loss has two error terms. Rounding each loss evaluation to within
 // a few ulps contributes up to `ROUNDING_ULPS * ulp(loss) / (2 * EPSILON)`; truncation contributes
 // `EPSILON^2 / 6` times the third derivative, covered with any autodiff/finite-difference
-// disagreement by `RELATIVE_TOLERANCE`. The x86_64-fma reference stayed below 0.2 of this tolerance
-// and at most 3.3e-6. The previous step, 1.0e-3, left the dynamics model observation differences
-// one or two loss ulps apart.
+// disagreement by `RELATIVE_TOLERANCE`. On `x86_64-fma` every comparison's error stayed below 0.2
+// of this tolerance and at most 3.3e-6. The previous step, 1.0e-3, left the dynamics model
+// observation differences one or two loss ulps apart.
 const EPSILON: f32 = 1.0e-2;
 const ROUNDING_ULPS: f32 = 8.0;
 const RELATIVE_TOLERANCE: f32 = 1.0e-3;

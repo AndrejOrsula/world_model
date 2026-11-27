@@ -1,14 +1,12 @@
-//! Committed inference fixture written by Burn 0.22.0.
+//! Committed inference fixture written by a build using Burn 0.22.0.
 //!
-//! `tests/fixtures/inference/burn-0.22.0/` holds the manifest and `SafeTensors` weights of a small
-//! keyed-initialized model, saved through [`Model::save_checkpoint`] by the build that linked Burn
-//! 0.22.0 and committed unchanged. The test loads them through the public ingestion path and
-//! compares a fixed keyed-noise inference sequence, bit for bit, with recorded values keyed by
-//! floating-point class. It is the cross-version evidence on which a later Burn keeps 0.22.0 in
-//! [`ACCEPTED_INFERENCE_PRODUCERS`](world_model::snapshot::ACCEPTED_INFERENCE_PRODUCERS), as the
-//! supported-producer policy requires (Burn 0.22.1 admitted it), so neither
-//! the files nor their recorded values change when Burn does. [`write_inference_fixture`] wrote
-//! the files; the directory's `README.md` gives the command.
+//! `tests/fixtures/inference/burn-0.22.0/` holds the manifest and `SafeTensors` weights saved for a
+//! keyed-initialized model built against Burn 0.22.0. Burn 0.22.1 accepts this producer version
+//! because this test loads the exact files unchanged and checks keyed-noise inference outputs bit
+//! for bit on single-threaded Flex, with goldens keyed by floating-point class. The test also pins
+//! both file SHA-256 values. These files and outputs are compatibility evidence; keep them
+//! unchanged when updating Burn. [`write_inference_fixture`] wrote them; see the directory README
+//! for its command and regeneration caveats.
 
 use std::num::NonZeroUsize;
 use std::path::Path;
@@ -210,8 +208,9 @@ fn burn_0_22_0_inference_fixture_loads_with_the_recorded_outputs() {
     };
     let report = report(&model, &device);
     println!("{report}");
-    // The `x86_64-fma` reference matches the report from `write_inference_fixture`.
-    // The `aarch64-neon` reference is bit-identical for this fixture.
+    // `x86_64-fma` was recorded from this test's first run on the committed files and equals the
+    // report of the freshly built model that `write_inference_fixture` saved. `aarch64-neon` was
+    // recorded on an AArch64 host and is bit-identical to `x86_64-fma`.
     crate::golden::assert_report(
         concat!("inference fixture ", fixture_directory!()),
         &report,

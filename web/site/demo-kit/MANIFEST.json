@@ -1,20 +1,26 @@
 {
   "contract_version": 1,
-  "source": "Andrej Orsula portfolio /static/demo-kit/v1 (theme.js and tokens.css), with relative font URL for static subpath deployment",
+  "source": "https://andrejorsula.github.io/demo-kit/v1/",
   "source_files": {
     "theme.js": {
+      "source": "https://andrejorsula.github.io/demo-kit/v1/theme.js",
+      "attribution": "Andrej Orsula",
+      "license": "Apache-2.0 OR MIT",
       "source_sha256": "f4fbec7f0ac721f498451ed395ae8d8d553711e0731e99313b750146879bbc3f",
       "sha256": "f4fbec7f0ac721f498451ed395ae8d8d553711e0731e99313b750146879bbc3f",
       "bytes": 3858
     },
     "tokens.css": {
+      "source": "https://andrejorsula.github.io/demo-kit/v1/tokens.css",
+      "attribution": "Andrej Orsula",
+      "license": "Apache-2.0 OR MIT",
       "source_sha256": "ce241c3377d7c6803a9489c1c2b035af7e855caabfdb69a70b0d5bae2688d5d2",
       "sha256": "b6d585699605d99191b5296986c4bcae90ba78b0b1e9473db72131e751d4bf44",
       "bytes": 4642,
       "change": "Font URL changed from /fonts/Inter4.woff2 to ../assets/Inter4.woff2 for relative static deployment."
     },
     "Inter4.woff2": {
-      "source": "Andrej Orsula portfolio public/fonts/Inter4.woff2",
+      "source": "https://andrejorsula.github.io/fonts/Inter4.woff2",
       "sha256": "90db58a72bb3f1db0fa52b78ea9db30932153807159b78453e664e99f1ded8d8",
       "bytes": 167128,
       "license": "SIL Open Font License 1.1; see ../assets/OFL-Inter.txt",

@@ -2,10 +2,12 @@ import hashlib
 import http.client
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -173,26 +175,93 @@ class DistributionTests(unittest.TestCase):
             license_path.write_text("SIL OFL", encoding="utf-8")
             source_files = {
                 name: {
+                    "source": build.DEMO_KIT_FILE_SOURCES[name],
                     "source_sha256": build.sha256_file(path),
                     "sha256": build.sha256_file(path),
                     "bytes": path.stat().st_size,
+                    **({"attribution": "Andrej Orsula", "license": "Apache-2.0 OR MIT"}
+                       if name != "Inter4.woff2" else {}),
                 }
                 for name, path in assets.items()
             }
             source_files["Inter4.woff2"].update({
-                "source": "portfolio public font",
                 "license": "SIL Open Font License 1.1; see ../assets/OFL-Inter.txt",
                 "license_sha256": build.sha256_file(license_path),
             })
             (site / "demo-kit/MANIFEST.json").write_text(json.dumps({
                 "contract_version": 1,
-                "source": "portfolio kit",
+                "source": build.DEMO_KIT_SOURCE,
                 "source_files": source_files,
             }), encoding="utf-8")
+            build.validate_demo_kit(site)
+            manifest_path = site / "demo-kit/MANIFEST.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["source_files"] = None
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            with self.assertRaisesRegex(build.BuildError, "must list source files"):
+                build.validate_demo_kit(site)
+            manifest["source_files"] = source_files
+            theme_source = source_files["theme.js"]
+            manifest["source_files"]["theme.js"] = None
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            with self.assertRaisesRegex(build.BuildError, "does not bind theme.js source or bytes"):
+                build.validate_demo_kit(site)
+            manifest["source_files"]["theme.js"] = theme_source
+            for bad_source in (
+                "://malformed",
+                "http://andrejorsula.github.io/demo-kit/v1/",
+                "https://example.test/demo-kit/v1/",
+            ):
+                manifest["source"] = bad_source
+                manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+                with self.subTest(source=bad_source), self.assertRaisesRegex(
+                    build.BuildError, "contract version 1 and its source"
+                ):
+                    build.validate_demo_kit(site)
+            manifest["source"] = build.DEMO_KIT_SOURCE
+            for bad_source in (
+                "://malformed",
+                "http://andrejorsula.github.io/demo-kit/v1/theme.js",
+                "https://example.test/theme.js",
+            ):
+                manifest["source_files"]["theme.js"]["source"] = bad_source
+                manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+                with self.subTest(asset_source=bad_source), self.assertRaisesRegex(
+                    build.BuildError, "does not bind theme.js source or bytes"
+                ):
+                    build.validate_demo_kit(site)
+            manifest["source_files"]["theme.js"]["source"] = build.DEMO_KIT_FILE_SOURCES["theme.js"]
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            build.validate_demo_kit(site)
+            manifest["source_files"]["theme.js"]["bytes"] += 1
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            with self.assertRaisesRegex(build.BuildError, "does not bind theme.js source or bytes"):
+                build.validate_demo_kit(site)
+            manifest["source_files"]["theme.js"]["bytes"] = assets["theme.js"].stat().st_size
+            manifest["source_files"]["theme.js"]["source_sha256"] = "bad"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            with self.assertRaisesRegex(build.BuildError, "valid source digest for theme.js"):
+                build.validate_demo_kit(site)
+            manifest["source_files"]["theme.js"]["source_sha256"] = build.sha256_file(assets["theme.js"])
+            manifest["source_files"]["Inter4.woff2"]["license_sha256"] = "0" * 64
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            with self.assertRaisesRegex(build.BuildError, "font license provenance"):
+                build.validate_demo_kit(site)
+            manifest["source_files"]["Inter4.woff2"]["license_sha256"] = build.sha256_file(license_path)
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
             build.validate_demo_kit(site)
             (site / "assets/Inter4.woff2").write_bytes(b"changed")
             with self.assertRaisesRegex(build.BuildError, "does not bind Inter4"):
                 build.validate_demo_kit(site)
+
+    def test_wasm_bindgen_candidates_use_portable_caches(self):
+        with patch.dict(os.environ, {"RUNNER_TOOL_CACHE": "/runner/cache"}, clear=False):
+            candidates = build._wasm_bindgen_candidates()
+        self.assertEqual(candidates, [
+            Path("/runner/cache/world-model-browser-tools/wasm-bindgen")
+            / f"wasm-bindgen-{build.WASM_BINDGEN_VERSION}-x86_64-unknown-linux-musl/wasm-bindgen",
+            Path.home() / f".cache/trunk/wasm-bindgen-{build.WASM_BINDGEN_VERSION}/wasm-bindgen",
+        ])
 
     def test_build_environment_clears_host_flags_and_fixes_job_count(self):
         with patch.dict(os.environ, {
@@ -214,18 +283,33 @@ class DistributionTests(unittest.TestCase):
     def test_wasm_build_remaps_cargo_home_and_staged_workspace_paths(self):
         workspace = Path("/srv/stage/workspace")
         environment = build._wasm_build_environment(
-            {"CARGO_HOME": "/srv/cargo-home", "RUSTFLAGS": ""}, workspace
+            {"CARGO_HOME": "/srv/cargo-home", "RUSTFLAGS": ""},
+            workspace,
+            Path("/opt/rust-a"),
         )
         self.assertEqual(environment["CARGO_ENCODED_RUSTFLAGS"].split("\x1f"), [
             f"--remap-path-prefix={Path('/srv/cargo-home').resolve()}=/cargo",
+            "--remap-path-prefix=/opt/rust-a=/rust",
             "--remap-path-prefix=/srv/stage/workspace=/world_model/web/model",
             "--remap-path-prefix=/srv/stage/workspace/world_model=/world_model",
         ])
         self.assertEqual(environment["RUSTFLAGS"], "")
         with patch.dict(os.environ, {"HOME": "/srv/home"}, clear=False):
-            fallback = build._wasm_build_environment({}, workspace)
+            fallback = build._wasm_build_environment({}, workspace, Path("/opt/rust-b"))
         self.assertIn(f"--remap-path-prefix={Path('/srv/home/.cargo').resolve()}=/cargo",
                       fallback["CARGO_ENCODED_RUSTFLAGS"].split("\x1f"))
+        fallback_flags = fallback["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
+        self.assertIn("--remap-path-prefix=/opt/rust-b=/rust", fallback_flags)
+        self.assertNotIn("--remap-path-prefix=/opt/rust-a=/rust", fallback_flags)
+
+    def test_rust_sysroot_uses_declared_compiler_environment(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            env = {"RUSTC": "/toolchain/bin/rustc", "PATH": "/toolchain/bin"}
+            with patch.object(build.subprocess, "run", return_value=SimpleNamespace(stdout=temporary)) as run:
+                self.assertEqual(build._rust_sysroot(env), Path(temporary).resolve())
+        self.assertEqual(run.call_args.args[0], ["/toolchain/bin/rustc", "--print", "sysroot"])
+        self.assertEqual(run.call_args.kwargs["cwd"], build.ROOT)
+        self.assertIs(run.call_args.kwargs["env"], env)
 
     def test_staged_workspace_holds_world_model_inside_its_root(self):
         inputs = build.source_inputs()
@@ -279,6 +363,16 @@ class DistributionTests(unittest.TestCase):
             "/tools/wasm-bindgen", "--target", "web", "--no-typescript", "--out-dir", "/tmp/pkg",
             "--out-name", "world_model_web", "/tmp/model.wasm",
         ])
+
+
+class RepositoryHelperTests(unittest.TestCase):
+    def test_build_helpers_import_from_the_repository_root(self):
+        # build.py imports these as `ci.*` with only the repository root on sys.path.
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); "
+                "import ci.declared_env, ci.lib.download_cache, ci.lib.hashing")
+        result = subprocess.run([sys.executable, "-I", "-c", code, str(build.ROOT)],
+                                capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 class ServerPathTests(unittest.TestCase):

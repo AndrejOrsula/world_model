@@ -497,9 +497,8 @@ async fn browser_webgpu_qualifies_actual_models_and_ingress() {
         backend.contains("WebGpu"),
         "Burn selected a non-browser WebGPU backend: {info:?}"
     );
-    // wgpu reports a browser's fallback (software) adapter as `Cpu`. The browser test uses
-    // `SOFTWARE_ADAPTER` to identify fallback adapters. This check only lowercases the label; its
-    // result parser uses Unicode case folding.
+    // wgpu reports a browser's fallback (software) adapter as `Cpu`; known software rasterizers
+    // are refused by name as well.
     assert!(
         format!("{:?}", info.device_type) != "Cpu",
         "the browser returned a fallback adapter: {info:?}"

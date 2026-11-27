@@ -1,2 +1,1 @@
-# Committed SafeTensors fixtures are binary: no end-of-line conversion or text diffs.
 *.safetensors binary

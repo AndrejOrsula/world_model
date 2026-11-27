@@ -1,6 +1,8 @@
-//! Integration tests compare recorded dynamics model and inference outputs through the
-//! public APIs. Tests and reference fixtures live outside the packaged crate.
+//! Recorded reference outputs and fixtures, kept out of the crate archive.
 //!
+//! The dynamics model refactor reference and the Burn 0.22.0 inference fixture pin exact Flex
+//! outputs through the public API. CI runs them in every Flex lane; the packaged crate ships
+//! neither these tests nor their recorded values.
 
 #![cfg(feature = "flex")]
 

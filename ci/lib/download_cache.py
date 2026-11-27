@@ -1,15 +1,8 @@
-"""Digest-keyed cache of verified downloads in the runner's tool cache.
+"""Cache downloads by SHA-256. Recheck the digest on every read.
 
-A cache entry is named by the SHA-256 its caller pins and holds exactly those bytes. Every use
-re-hashes the entry; a mismatching entry or a symlink in its place is removed and replaced by a
-verified download, and any other non-regular file there is refused. Entries are written through
-a temporary file in the cache directory and renamed into place, so an interrupted write never
-leaves a partial file under a digest name. Callers receive the verified bytes and extract or
-install them into job-local directories, so a cache hit never shares an executable between jobs.
-Downloads go through ``bounded_fetch``, which streams the body against a byte cap
-that each caller sets to the pinned artifact's size or a documented generous bound, so a wrong or
-hostile response is abandoned as soon as it is too long instead of being buffered whole before the
-digest check. The module uses the standard library only.
+Replace mismatches and symlinks with verified downloads. Reject other
+non-regular files. Bound incoming bytes and rename completed files atomically.
+Callers install the verified bytes in their own job directories.
 """
 
 import os

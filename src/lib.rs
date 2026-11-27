@@ -45,3 +45,6 @@ pub mod unstable {
 }
 
 mod twohot;
+
+#[cfg(doctest)]
+mod doctests;
