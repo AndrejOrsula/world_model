@@ -8,8 +8,7 @@ publish = false
 [package.metadata]
 cargo-fuzz = true
 
-# Detached from the root workspace, with its own lockfile: fuzzed by `cargo fuzz` on nightly; CI
-# checks it on stable.
+# This workspace pins its own dependencies. Fuzz on nightly; stable checks compile the crate.
 [workspace]
 
 [dependencies]
@@ -34,7 +33,6 @@ doc = false
 bench = false
 
 
-# The root manifest's aarch64 override, which a detached workspace must repeat: at opt-level 0
-# gemm-f16's half-precision NEON helpers do not assemble on aarch64 Linux.
+# Repeat the root override so gemm-f16's NEON helpers assemble on aarch64 Linux.
 [profile.dev.package.gemm-f16]
 opt-level = 3

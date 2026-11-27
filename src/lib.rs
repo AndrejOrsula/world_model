@@ -1,8 +1,8 @@
-//! Experimental models on [Burn](https://burn.dev). [`dynamics`] forecasts observations from
-//! actions. The dynamics model also provides sequence losses and optional fitting.
+//! Experimental [Burn](https://burn.dev) models that predict the effects of actions. The latent
+//! dynamics model ([`dynamics`]) forecasts observations and supports sequence losses and fitting.
 //!
-//! See [`data`] for checked inputs, [`config`] for layered configuration, [`metrics`] for
-//! forecast scores, and [`snapshot`] for checkpoint formats.
+//! [Checked inputs](data) · [Layered configuration](config) · [Metrics](metrics) ·
+//! [Checkpoint formats](snapshot)
 //!
 //! # Features
 //!
@@ -12,8 +12,7 @@
 //! | `training` | Burn autodiff, optimizers and standalone dynamics model fitting. |
 //! | `serde` | Configuration and action-schema serialization. |
 //! | `checkpoint` | Versioned inference snapshots. With `training`, also resumable trainer checkpoints. Implies `serde`. |
-//! | `simd` | SIMD Flex kernels. Numerical comparisons use declared tolerances. |
-//! | `rayon` | Parallel Flex kernels. Numerical comparisons use declared tolerances. |
+//! | `simd`, `rayon` | SIMD and parallel Flex kernels. Numerical comparisons use declared tolerances. |
 //! | `wgpu` | WGPU backend. Callers select the runtime device. |
 
 pub mod config;
@@ -25,20 +24,17 @@ mod internal;
 pub mod metrics;
 pub mod snapshot;
 
-/// Building blocks for downstream model adapters.
+/// Shared layers, encoders, samplers, losses, two-hot transforms and dynamics model sequence
+/// objectives. This experimental API may change in any release.
 ///
-/// Includes network layers, mixed encoders, latent samplers, losses, two-hot transforms, and
-/// dynamics model sequence objectives. That method and these exports may change in any release. The
-/// `try_new_compat` constructors check positive dimensions, derived widths and representable F32
-/// parameter sizes before allocation. Callers set their own resource budgets.
+/// The `try_new_compat` constructors check dimensions and F32 allocation sizes. You set the
+/// resource budget.
 ///
-/// Supply tensors with the expected shapes on matching devices.
+/// Supply tensors with expected shapes on matching devices.
 /// [`run_sequence`](crate::unstable::run_sequence),
-/// [`run_sequence_async`](crate::unstable::run_sequence_async) and
-/// [`model_horizon_error`](crate::unstable::model_horizon_error) check shapes from metadata.
-/// Their API docs describe the value readbacks during evaluation.
-///
-/// The repository tests each export in `tests/unstable_api.rs`, outside the published crate.
+/// [`run_sequence_async`](crate::unstable::run_sequence_async), and
+/// [`model_horizon_error`](crate::unstable::model_horizon_error) validate shapes from metadata.
+/// Their docs describe value readbacks.
 pub mod unstable {
     pub use crate::distributions::{
         continue_bce, soft_latent_unimix, straight_through_unimix, straight_through_unimix_async,

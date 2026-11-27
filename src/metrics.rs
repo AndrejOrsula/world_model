@@ -1,5 +1,5 @@
-//! Host-side metrics for finite prediction/target pairs. Dataset splitting, normalization,
-//! horizon aggregation and acceptance policy belong to callers.
+//! Host-side metrics for finite prediction/target pairs. Callers handle dataset splitting,
+//! normalization, horizon aggregation, and acceptance policy.
 
 use std::error::Error;
 use std::fmt;
@@ -35,8 +35,8 @@ impl Display for SquaredErrorError {
 
 impl Error for SquaredErrorError {}
 
-/// Streaming sum of squared errors. Failed [`update`](Self::update) or
-/// [`merge`](Self::merge) leaves the accumulator unchanged.
+/// Streaming sum of squared errors. [`update`](Self::update) and [`merge`](Self::merge) leave
+/// the accumulator unchanged on error.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SquaredError {
     count: u64,
@@ -110,8 +110,6 @@ impl SquaredError {
         if self.count == 0 {
             return Err(SquaredErrorError::Empty);
         }
-        // Every successful update or merge preserves a finite nonnegative
-        // sum. A nonzero u64 count casts to a finite f64 of at least one.
         Ok(self.sum / self.count as f64)
     }
 

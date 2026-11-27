@@ -3,12 +3,12 @@
 //! `tests/fixtures/inference/burn-0.22.0/` holds the manifest and `SafeTensors` weights of a small
 //! keyed-initialized model, saved through [`Model::save_checkpoint`] by the build that linked Burn
 //! 0.22.0 and committed unchanged. The test loads them through the public ingestion path and
-//! compares a fixed keyed-noise inference sequence, bit for bit, with goldens keyed by
+//! compares a fixed keyed-noise inference sequence, bit for bit, with recorded values keyed by
 //! floating-point class. It is the cross-version evidence on which a later Burn keeps 0.22.0 in
 //! [`ACCEPTED_INFERENCE_PRODUCERS`](world_model::snapshot::ACCEPTED_INFERENCE_PRODUCERS), as the
-//! supported-producer policy requires (Burn 0.22.1 admitted it), so neither the files nor their
-//! goldens change when Burn does. [`write_inference_fixture`] wrote the files; the directory's
-//! `README.md` gives the command.
+//! supported-producer policy requires (Burn 0.22.1 admitted it), so neither
+//! the files nor their recorded values change when Burn does. [`write_inference_fixture`] wrote
+//! the files; the directory's `README.md` gives the command.
 
 use std::num::NonZeroUsize;
 use std::path::Path;

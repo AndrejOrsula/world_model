@@ -89,7 +89,6 @@ impl Model {
     pub(crate) fn inner(&self) -> &Dynamics {
         &self.inner
     }
-    /// Parameter device, read from an encoder weight.
     pub(crate) fn device(&self) -> Device {
         self.inner.encoder.device()
     }

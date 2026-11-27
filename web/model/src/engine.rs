@@ -1,4 +1,4 @@
-//! Bounded forecast and training API shared by native tools and the browser worker.
+//! Bounded forecasting and training API for native tools and the browser worker.
 
 #[cfg(target_arch = "wasm32")]
 use std::fmt::Display;

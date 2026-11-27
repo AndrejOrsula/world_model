@@ -1,4 +1,5 @@
-//! Oracle recorded on Flex before the performance refactors: keyed initialization,
+//! Reference output recorded on Flex before the performance refactors: keyed
+//! initialization,
 //! transition and legacy-batch losses and gradients, sampled forecasts under both
 //! noise modes, the compatibility sequence helpers and fitter steps. Batch sizes
 //! include one, where Flex's matmul takes a different kernel than for wider batches, so a refactor
@@ -96,7 +97,7 @@ fn ramp(len: usize, offset: f32) -> Vec<f32> {
         .collect()
 }
 
-/// The oracle configurations, each with the `unstable::DynamicsConfig` its sequence-helper rows
+/// The reference configurations, each with the `unstable::DynamicsConfig` its sequence-helper rows
 /// take: the same values over `DynamicsConfig::default()`, which supplies the resolution defaults.
 fn configs() -> Vec<(&'static str, ResolvedConfig, DynamicsConfig)> {
     let mut vector = ConfigInput::default();
@@ -275,7 +276,7 @@ fn record_horizon_errors(
     out.push_str(&format!("{label}\n"));
 }
 
-/// The oracle report for `device`; with an autodiff device it also digests gradients.
+/// The recorded comparison report for `device`; with an autodiff device it also digests gradients.
 fn report(device: &Device) -> String {
     let mut out = String::new();
     let objective = Objective::default();

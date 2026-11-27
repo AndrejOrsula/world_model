@@ -15,11 +15,8 @@ pub struct Mlp {
 }
 
 impl Mlp {
-    /// Fallible compatibility constructor for downstream composition.
-    ///
-    /// Validates dimensions and the complete F32 parameter allocation size before
-    /// creating any Burn parameters. This representability check is not a resource
-    /// admission policy.
+    /// Check dimensions and F32 parameter sizes before allocating the MLP. You set the memory
+    /// budget.
     pub fn try_new_compat(
         d_in: usize,
         hidden: usize,
@@ -30,7 +27,7 @@ impl Mlp {
         Ok(Self::new(d_in, hidden, d_out, device))
     }
 
-    /// The validation of [`Self::try_new_compat`], without creating parameters.
+    /// Check dimensions and parameter size without allocating.
     pub(crate) fn check(d_in: usize, hidden: usize, d_out: usize) -> Result<(), ConfigError> {
         require_positive("mlp dimensions", &[d_in, hidden, d_out])?;
         let first = linear_parameters(d_in, hidden, "mlp parameter count")?;
@@ -59,19 +56,17 @@ impl Mlp {
             fc2: keyed_linear(hidden, d_out, device, key, stream, &format!("{path}.fc2")),
         }
     }
-    /// Maps `x:[batch, d_in]` to `[batch, d_out]`, with a `ReLU` hidden layer.
-    ///
-    /// The configured layer widths determine the expected input and output widths.
-    /// This method does not validate tensor dimensions; incompatible shapes may
-    /// panic in Burn's tensor operations.
+    /// Maps an input tensor of shape `[batch, d_in]` to `[batch, d_out]` through a `ReLU` hidden
+    /// layer. Configured layer widths set the expected tensor widths. Incompatible shapes may
+    /// panic in Burn.
     pub fn forward(&self, x: Tensor<2>) -> Tensor<2> {
         self.fc2.forward(activation::relu(self.fc1.forward(x)))
     }
 
     /// Polyak blend each parameter toward `live` using `self <- tau*self + (1-tau)*live`.
     ///
-    /// `tau == 0` copies `live`. `tau == 1` keeps `self`. The result is detached and draws no RNG.
-    /// The caller chooses the target and update cadence.
+    /// When `tau` is `0`, this copies `live`. When `tau` is `1`, it keeps `self`. The result is
+    /// detached and uses no RNG.
     ///
     /// # Errors
     ///
@@ -143,11 +138,8 @@ pub struct ConvEncoder {
 }
 
 impl ConvEncoder {
-    /// Fallible compatibility constructor for downstream composition.
-    ///
-    /// Validates dimensions, derived convolutional widths, and the complete F32
-    /// parameter allocation size before creating any Burn parameters. This check
-    /// does not impose a resource admission limit below `isize::MAX`.
+    /// Check dimensions, convolution widths and F32 parameter sizes before allocation.
+    /// You set any memory budget below `isize::MAX`.
     pub fn try_new_compat(
         channels: usize,
         height: usize,
@@ -159,7 +151,7 @@ impl ConvEncoder {
         Ok(Self::new(channels, height, width, latent, device))
     }
 
-    /// The validation of [`Self::try_new_compat`], without creating parameters.
+    /// Check dimensions and parameter size without allocating.
     pub(crate) fn check(
         channels: usize,
         height: usize,
@@ -308,8 +300,7 @@ impl LatentEncoder {
     }
 }
 
-/// Description of one component in a flat mixed observation. The compatibility constructor
-/// checks offsets against the declaration-order packed payload.
+/// State or pixel range in a flat mixed observation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MixedComponentDescriptor {
     State {
@@ -438,8 +429,6 @@ impl MixedComponentDescriptor {
     }
 }
 
-/// Parameter count of a mixed encoder's state branch, a `dim -> hidden -> latent` [`Mlp`], after
-/// checking that `dim` is positive.
 fn state_branch_parameters(dim: usize, hidden: usize, latent: usize) -> Result<usize, ConfigError> {
     require_positive("mixed state dimensions", &[dim])?;
     let first = linear_parameters(dim, hidden, "mixed parameter count")?;
@@ -462,8 +451,6 @@ fn pixel_branch(
     Ok((len, count))
 }
 
-/// Parameter count of the [`ConvEncoder`] in a mixed encoder's pixel branch. The caller has
-/// checked the image dimensions.
 fn pixel_branch_parameters(
     channels: usize,
     height: usize,
@@ -484,7 +471,6 @@ fn pixel_branch_parameters(
     checked_sum(&[conv1, conv2, head], "mixed parameter count")
 }
 
-/// Parameter count of the layer that fuses `branches` latent-wide features back to one latent.
 fn fuse_parameters(branches: usize, latent: usize) -> Result<usize, ConfigError> {
     let fuse_width = branches
         .checked_mul(latent)
@@ -564,9 +550,9 @@ pub struct MixedEncoder {
 }
 
 impl MixedEncoder {
-    /// Checked compatibility constructor for a declaration-ordered flat payload.
-    /// All descriptor, derived-width, and aggregate parameter-byte checks complete
-    /// before the first Burn allocation.
+    /// Checked constructor for a declaration-ordered flat payload. Validates descriptors, derived
+    /// widths, and aggregate parameter bytes before allocation. The checks do not impose a
+    /// resource budget.
     pub fn try_new_compat(
         parts: &[MixedComponentDescriptor],
         flat_dim: usize,
@@ -578,8 +564,7 @@ impl MixedEncoder {
         Ok(Self::new(parts, hidden, latent, device))
     }
 
-    /// The validation of [`Self::try_new_compat`], without creating parameters; returns the
-    /// encoder's parameter count.
+    /// Check descriptors and parameter size without allocating. Returns the parameter count.
     pub(crate) fn check(
         parts: &[MixedComponentDescriptor],
         flat_dim: usize,

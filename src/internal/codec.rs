@@ -305,7 +305,7 @@ pub(crate) fn validate_weights(
     Ok(specs)
 }
 
-/// Parse a `SafeTensors` payload; every payload parse goes through here.
+/// All reads use this parser so tests can count decodes.
 #[cfg(feature = "checkpoint")]
 fn parse_safetensors(bytes: &[u8]) -> Result<SafeTensors<'_>, SnapshotError> {
     #[cfg(test)]

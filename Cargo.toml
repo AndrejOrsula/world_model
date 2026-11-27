@@ -11,13 +11,12 @@ keywords = ["world-model", "model-based-rl", "machine-learning", "burn"]
 categories = ["science", "algorithms"]
 include = [
     "/Cargo.toml",
-    # Anchor package roots so nested copies cannot enter the archive.
+    # Leading slashes exclude nested copies of these files.
     "/README.md",
     "/LICENSE-APACHE",
     "/LICENSE-MIT",
     "/NOTICE",
     "src/**",
-    # Keep integration tests, recorded oracles and fixtures out of the archive.
 ]
 
 [features]
@@ -63,22 +62,19 @@ todo = "warn"
 unimplemented = "warn"
 unwrap_used = "warn"
 use_self = "warn"
-# Local pedantic exceptions (priority 0).
 must_use_candidate = "allow"
 return_self_not_must_use = "allow"
 # Preserve public by-value signatures.
 needless_pass_by_value = "allow"
-# Error and panic sections remain a documentation task.
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
-# Intentional numeric conversions preserve golden results.
+# These casts reproduce the reference values.
 cast_possible_truncation = "allow"
 cast_possible_wrap = "allow"
 cast_precision_loss = "allow"
 cast_sign_loss = "allow"
-# Tests and goldens compare exact floats.
+# Tests compare exact floats.
 float_cmp = "allow"
-# Function splitting is a separate refactor.
 too_many_lines = "allow"
 # Preserve mathematical source names.
 many_single_char_names = "allow"

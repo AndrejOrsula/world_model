@@ -1,8 +1,7 @@
 //! Seeded gantry trajectories for starter generation and browser training.
 //!
-//! Each episode trains one alternating x or y axis with a sampled payload and start state. The
-//! policy tracks random waypoints with PD control and exploration. Every sixth episode uses a
-//! jog that drives into an end-stop.
+//! Episodes alternate axes and sample payloads and start states. A PD policy tracks random
+//! waypoints with exploration. Every sixth episode jogs into an end-stop.
 
 use burn::tensor::Device;
 use rand::rngs::StdRng;

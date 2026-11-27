@@ -1,11 +1,24 @@
-//! Helpers shared by the integration test targets that declare `mod common;`.
-//!
-//! Each target compiles its own copy and uses only some helpers, so every helper allows
-//! `dead_code`.
+//! Each integration test binary compiles its own copy and uses a subset of these helpers.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use burn::tensor::Tensor;
+use world_model::config::Field;
+use world_model::dynamics::{
+    ConfigInput as DynamicsConfigInput, ResolvedConfig as DynamicsResolvedConfig,
+};
+
+#[allow(dead_code, reason = "Used by checkpoint and trainer tests")]
+pub fn action_free_dynamics_config() -> DynamicsResolvedConfig {
+    let mut layer = DynamicsConfigInput::default();
+    layer.hidden = Field::Set(8);
+    layer.groups = Field::Set(2);
+    layer.classes = Field::Set(3);
+    layer.feature = Field::Set(8);
+    layer.obs_dim = Field::Set(4);
+    layer.n_actions = Field::Set(0);
+    DynamicsConfigInput::resolve_layers(&[layer]).expect("action-free config should resolve")
+}
 
 /// Runs `future` to completion on the current thread, parking it while the future is pending.
 #[allow(
@@ -57,19 +70,10 @@ pub fn bits<const D: usize>(tensor: Tensor<D>) -> Vec<u32> {
         .collect()
 }
 
-/// Exclusive use of Burn's process-global Flex RNG by one test of this binary while it lives.
-///
-/// Flex keeps one random stream per process. `Device::seed` replaces it, and every
-/// `Tensor::random` draw advances it: compatibility initialization (`Init::Compat`,
-/// `build_model`, `build_predictor`, `Fitter::new`, the unstable `Dynamics::new` and
-/// `try_new_compat` constructors, and the model build inside `Model::load_checkpoint` and
-/// `Fitter::restore`) and `Noise::Compat` in `observe`, `forecast_sampled` and the transition
-/// losses. A test whose assertion depends on those draws holds the guard from its reseed to its
-/// last dependent draw, and every other test of the same binary that still draws from the stream
-/// holds it while drawing, so `--test-threads` above one cannot interleave them. Tests that do
-/// not exercise compatibility behaviour use keyed initialization and keyed noise instead, which
-/// never touch the stream. A binary none of whose assertions depends on the stream needs no
-/// guard.
+/// Flex shares one RNG across a process. If a test depends on a seeded draw, hold this guard
+/// from the reseed through the last draw. Other tests in the same binary must hold it while
+/// drawing, including during compatibility initialization, sampling and checkpoint restore.
+/// Keyed initialization and keyed noise use independent streams.
 #[allow(
     dead_code,
     reason = "Only the test targets that use Flex's global RNG take the guard"
@@ -85,11 +89,7 @@ pub struct FlexRngGuard {
     reason = "Only the test targets that use Flex's global RNG take the guard"
 )]
 impl FlexRngGuard {
-    /// Blocks until no other test of this binary holds the guard.
-    ///
-    /// A test that panics while holding it poisons the mutex; the stream is then in no
-    /// particular state, which the next holder reseeds or does not depend on, so the poison is
-    /// ignored rather than failing every later test.
+    /// Wait for exclusive access. After a panic, the next test can acquire the lock and reseed.
     pub fn lock() -> Self {
         static FLEX_RNG: Mutex<()> = Mutex::new(());
         Self {

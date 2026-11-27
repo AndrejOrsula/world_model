@@ -15,8 +15,8 @@ const MAX_RESOLUTION_ALLOCATION_BYTES: usize = 1024 * 1024 * 1024;
 /// Built-in defaults version recorded in resolution reports. Change it when defaults change.
 pub const DYNAMICS_DEFAULTS_VERSION: &str = "dynamics-defaults-v1";
 
-/// Sparse dynamics model configuration layer. Outside the crate, use [`ConfigInput::new`] or
-/// `default()` followed by field assignment. `#[non_exhaustive]` prevents struct literals.
+/// Sparse dynamics model configuration layer. Use [`ConfigInput::new`] or `default()` and assign
+/// fields. The non-exhaustive type cannot use external struct literals.
 #[derive(Clone, Debug, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
@@ -97,15 +97,17 @@ impl ConfigInput {
 
     /// Resolve layers over `dynamics-defaults-v1`. All fields except `pixel`, `mixed` and
     /// `action_schema` have defaults. `pixel` and `mixed` are optional. An unset action schema is
-    /// derived from `n_actions`. An empty list uses defaults.
+    /// derived from `n_actions`. An empty layer list uses defaults.
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError::ClearRequired`] if a required field or `action_schema` is cleared.
-    /// Returns [`ConfigError::Invalid`] for invalid dimensions, `unimix`, pixel shape, empty or
-    /// zero-width mixed parts, mixed widths not summing to `obs_dim`, mixed parts with `pixel`, or
-    /// invalid reward settings or action schema. Returns [`ConfigError::DimensionOverflow`] if a
-    /// derived size is unrepresentable or resolution allocations exceed 256 Mi elements / 1 GiB.
+    /// Returns [`ConfigError::ClearRequired`] when a required field or `action_schema` is cleared.
+    /// Returns [`ConfigError::Invalid`] for invalid dimensions, non-finite `unimix` or values
+    /// outside `[0, 1)`, pixel shapes whose product differs from `obs_dim`, empty or zero-width
+    /// mixed parts, mixed widths that do not sum to `obs_dim`, mixed parts with `pixel`, invalid
+    /// reward settings or an invalid action schema. Returns
+    /// [`ConfigError::DimensionOverflow`] when a derived size is unrepresentable or resolution
+    /// allocations exceed 256 Mi elements or 1 GiB.
     pub fn resolve_layers(layers: &[Self]) -> Result<ResolvedConfig, ConfigError> {
         let defaults = DynamicsConfig::default();
         let mut layered = LayeredResolution::new(layers);
@@ -512,8 +514,8 @@ impl ResolvedConfig {
         self.raw.mixed.as_deref()
     }
 
-    /// The model-semantic fields (topology, schemas, sampling semantics and output meaning) that
-    /// the carry and manifest identities encode.
+    /// Fields encoded in carry and manifest identities include topology, schemas, sampling
+    /// semantics and output meaning.
     pub(crate) fn semantic_fields(&self) -> SemanticFields<'_> {
         let c = &self.raw;
         SemanticFields {
@@ -533,8 +535,8 @@ impl ResolvedConfig {
     }
 }
 
-/// Configurations whose v1 carry and manifest identities are pinned as goldens: the defaults, one
-/// that sets every model-semantic field away from them, and one with a mixed encoder, whose
+/// Configurations with recorded v1 carry and manifest identities: defaults, one that sets every
+/// model-semantic field away from them, and one with a mixed encoder, whose
 /// identities alone carry the optional `mixed` member.
 #[cfg(test)]
 pub(crate) fn identity_fixtures() -> Vec<(&'static str, ResolvedConfig)> {

@@ -2,13 +2,12 @@
 
 use burn::tensor::{Device, Tensor};
 
-/// Opaque identity for a model weight state. Creation and each update assign a fresh revision,
-/// invalidating carries and posteriors from earlier weights.
+/// Identifies the current weights. A weight update invalidates earlier carries and posteriors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct WeightRevision(pub(crate) u128);
 
-/// The model binding a [`Carry`] or [`Posterior`] records: weight revision, semantic
-/// identity, configuration digest, device and autodiff mode.
+/// Records the weight revision, semantic identity, configuration digest, device and autodiff mode
+/// bound to a [`Carry`] or [`Posterior`].
 #[derive(Clone, Debug)]
 pub(crate) struct Binding {
     pub(crate) revision: WeightRevision,
@@ -18,8 +17,8 @@ pub(crate) struct Binding {
     pub(crate) autodiff: bool,
 }
 
-/// Recurrent state bound to a model revision, semantic identity, configuration, device and
-/// autodiff mode. Model operations reject mismatched state.
+/// Recurrent state bound to the model's weight revision, semantic identity, config digest,
+/// device and autodiff mode.
 #[derive(Clone, Debug)]
 pub struct Carry {
     pub(crate) h: Tensor<2>,
@@ -30,7 +29,7 @@ impl Carry {
     pub(crate) fn new(h: Tensor<2>, binding: Binding, step: u64) -> Self {
         Self { h, binding, step }
     }
-    /// Number of sequences in the recurrent tensor's leading axis.
+    /// Number of sequences in the recurrent state.
     pub fn batch_size(&self) -> usize {
         self.h.dims()[0]
     }
@@ -44,8 +43,7 @@ impl Carry {
     }
 }
 
-/// Assimilated latent state with the same revision, configuration and backend binding as
-/// [`Carry`]. Model operations reject mismatched state.
+/// Assimilated latent state with the same model binding as [`Carry`].
 #[derive(Clone, Debug)]
 pub struct Posterior {
     pub(crate) h: Tensor<2>,
@@ -63,7 +61,7 @@ impl Posterior {
             step,
         }
     }
-    /// Number of sequences in the latent tensors' leading axis.
+    /// Number of sequences in the latent state.
     pub fn batch_size(&self) -> usize {
         self.h.dims()[0]
     }

@@ -455,8 +455,7 @@ extern "C" {
     fn delay(ms: u32) -> Promise;
 }
 
-/// Bound on adapter requests. Headless Chrome may return null while its GPU process
-/// initializes Vulkan. Burn requests once; the test retries up to 20 times at 250 ms intervals.
+/// Chrome can return a null adapter while Vulkan starts. Allow up to 20 attempts 250 ms apart.
 #[cfg(feature = "browser-webgpu")]
 const ADAPTER_ATTEMPTS: u32 = 20;
 #[cfg(feature = "browser-webgpu")]

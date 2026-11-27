@@ -67,14 +67,13 @@ class DistributionTests(unittest.TestCase):
     def test_distribution_rejects_symlinked_output_and_extra_files(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = self.make_distribution(Path(temporary) / "dist")
+            (root / "unlisted.js").write_text("extra", encoding="utf-8")
+            with self.assertRaisesRegex(build.BuildError, "unlisted"):
+                build.validate_distribution(root, check_sources=False)
+            (root / "unlisted.js").unlink()
             (root / "app.js").unlink()
             (root / "app.js").symlink_to(root / "index.html")
             with self.assertRaisesRegex(build.BuildError, "symlink"):
-                build.validate_distribution(root, check_sources=False)
-        with tempfile.TemporaryDirectory() as temporary:
-            root = self.make_distribution(Path(temporary) / "dist")
-            (root / "unlisted.js").write_text("extra", encoding="utf-8")
-            with self.assertRaisesRegex(build.BuildError, "unlisted"):
                 build.validate_distribution(root, check_sources=False)
 
     def test_native_starter_provenance_binds_quality_and_bytes(self):

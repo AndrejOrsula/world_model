@@ -90,7 +90,6 @@ pub(crate) fn flatten_latent(latent: Tensor<3>) -> Tensor<2> {
 fn straight_through_from_draws(probs: Tensor<3>, draws: Vec<f32>, device: &Device) -> Tensor<3> {
     let [batch, groups, _] = probs.dims();
     if draws.is_empty() {
-        // An empty batch or group axis has no row to sample.
         return probs.clone() - probs.detach();
     }
     let draws = Tensor::<1>::from_data(TensorData::new(draws, [batch * groups]), device);
@@ -390,7 +389,7 @@ mod soft_unimix_tests {
         }
     }
 
-    /// Seeded draws pin the sampler's draw order and output against the recorded oracle.
+    /// Seeded draws check the sampler's draw order and output against recorded reference values.
     #[test]
     fn straight_through_samplers_match_the_recorded_oracle() {
         fn fnv(hash: &mut u64, word: u32) {

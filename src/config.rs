@@ -8,8 +8,7 @@ use crate::internal::random::NoiseKey;
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 /// Operation on a field in one configuration layer. Layers apply in slice order.
-/// `Inherit` preserves the previous value and provenance. Other variants replace both.
-/// The resolver defines how reset and clear behave.
+/// `Inherit` keeps the current value and provenance. Other variants replace both.
 pub enum Field<T> {
     /// Keep the value and provenance established by defaults or earlier layers.
     #[default]
@@ -22,10 +21,9 @@ pub enum Field<T> {
     Clear,
 }
 
-/// Component of a packed observation. State parts contain `dim` values. Pixel parts contain a
-/// flattened CHW image. Parts pack in order, and their widths must sum to the observation width.
-/// Each part uses its own encoder branch. The branches fuse into one latent vector. Mixed
-/// encoders add `mixed` to semantic identity. Configurations without one retain their identity.
+/// State and flattened CHW pixel parts pack in order, with widths summing to the observation
+/// width. Each has an encoder branch, and the branches fuse into one latent vector. Mixed parts
+/// add `mixed` to semantic identity. Without them, identity is unchanged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(
     feature = "serde",
@@ -60,8 +58,8 @@ pub enum Init {
     Keyed(NoiseKey),
 }
 
-/// Source of a field's final resolution operation. `Default` means every layer inherited.
-/// `Layer` is the zero-based index of the last non-inherited operation.
+/// Source of the final resolution operation. `Default` means all layers inherited. `Layer` gives
+/// the zero-based index of the last non-inherited operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ConfigOrigin {
@@ -71,8 +69,8 @@ pub enum ConfigOrigin {
     Layer(usize),
 }
 
-/// Final operation on a resolved field. `Default` means every layer inherited. Other variants
-/// identify the last operation, even if reset or clear leaves the value unset.
+/// Final operation on a resolved field. `Default` means all layers inherited. Resets and clears
+/// remain recorded when they leave the value unset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FieldOperation {
@@ -129,8 +127,8 @@ impl ResolutionEntry {
     }
 }
 
-/// Provenance for fields processed during successful resolution, in declaration order. Entries
-/// describe operations, not values, so an unset field can still have one.
+/// Provenance for successfully resolved fields in declaration order. Entries record operations,
+/// including for unset fields.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ResolutionReport {
@@ -139,7 +137,6 @@ pub struct ResolutionReport {
 }
 
 impl ResolutionReport {
-    /// Build a report with the resolver's defaults version.
     pub(crate) fn new(entries: Vec<ResolutionEntry>, defaults_version: &'static str) -> Self {
         Self {
             entries,
@@ -152,17 +149,15 @@ impl ResolutionReport {
         self.entries.iter().find(|entry| entry.field == field)
     }
 
-    /// Source of `field`'s final operation, or `None` if absent.
     pub fn origin(&self, field: &str) -> Option<ConfigOrigin> {
         self.entry(field).map(ResolutionEntry::origin)
     }
 
-    /// Final operation for `field`, or `None` if absent.
     pub fn operation(&self, field: &str) -> Option<FieldOperation> {
         self.entry(field).map(ResolutionEntry::operation)
     }
 
-    /// Entries in declaration order.
+    /// Entries in field declaration order.
     pub fn fields(&self) -> &[ResolutionEntry] {
         &self.entries
     }
@@ -179,12 +174,9 @@ enum Outcome<T> {
     Reject,
 }
 
-/// Resolves fields for one family over an ordered slice of configuration layers.
-///
-/// Fields resolve one at a time in the family's declaration order. For each field, layers are
-/// applied in slice order; each non-[`Field::Inherit`] operation replaces the value and its
-/// provenance. An empty layer slice leaves each field at its resolver-defined starting value.
-/// The first rejected operation, in field order and then layer order, is the error.
+/// Resolves fields in declaration order across configuration layers in slice order. Each
+/// non-[`Field::Inherit`] operation replaces the value and provenance. An empty slice keeps the
+/// resolver defaults. The first rejected operation determines the error.
 pub(crate) struct LayeredResolution<'a, L> {
     layers: &'a [L],
     entries: Vec<ResolutionEntry>,
@@ -220,7 +212,6 @@ impl<'a, L> LayeredResolution<'a, L> {
         self.defaulted(field, default, clear, select)
     }
 
-    /// A field that starts at and resets to `default`; `clear` is what `Clear` does.
     fn defaulted<T: Clone>(
         &mut self,
         field: &'static str,
@@ -235,9 +226,8 @@ impl<'a, L> LayeredResolution<'a, L> {
 
     /// Resolve a field whose family derives a value when layers leave it unset.
     ///
-    /// The field starts unset, `ResetDefault` unsets it again, and `Clear` is rejected because
-    /// the derived value cannot be removed. `None` on success means the family should derive it
-    /// after resolving the fields it depends on.
+    /// `ResetDefault` also leaves it unset. `Clear` fails. `None` means the family should derive
+    /// the value after resolving its dependencies.
     pub(crate) fn derived<T: Clone>(
         &mut self,
         field: &'static str,
@@ -246,7 +236,6 @@ impl<'a, L> LayeredResolution<'a, L> {
         self.resolve(field, None, Outcome::To(None), Outcome::Reject, select)
     }
 
-    /// The provenance of every field resolved so far, in resolution order.
     pub(crate) fn finish(self, defaults_version: &'static str) -> ResolutionReport {
         ResolutionReport::new(self.entries, defaults_version)
     }
@@ -288,7 +277,6 @@ impl<'a, L> LayeredResolution<'a, L> {
     }
 }
 
-/// Validate an action schema shared by the model-family configuration resolvers.
 pub(crate) fn validate_action_schema(
     action_schema: &ActionSchema,
     action_dim: usize,

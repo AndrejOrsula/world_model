@@ -98,10 +98,10 @@ h2 { margin-bottom: 0; color: var(--ink); font-size: 18px; line-height: 1.25; fo
 .scrubber-wrap { min-width: 0; flex: 1; display: grid; grid-template-columns: auto minmax(50px, 1fr) auto; gap: 10px; align-items: center; }
 .scrubber-label { color: var(--muted); font: 9px var(--demo-mono); letter-spacing: .12em; }
 .timeline-count { min-width: 38px; text-align: right; color: var(--muted); font: 10px var(--demo-mono); }
-.arena-caption { margin: 0; padding: 3px 0 0; color: var(--muted); font-size: 10px; }
 .error-panel { padding: 18px 21px 13px; }
 .compact-heading h2 { font-size: 16px; }
 .metric-chip, .readout-state { padding: 4px 7px; border: 1px solid var(--line); border-radius: 5px; color: var(--muted); white-space: nowrap; font: 9px var(--demo-mono); }
+.metric-chip:empty, .metric-footnote:empty { display: none; }
 .chart-wrap { height: 144px; margin: 12px 0 0; }
 .chart-wrap svg { display: block; width: 100%; height: 100%; overflow: visible; }
 .chart-grid path { fill: none; stroke: var(--line); stroke-width: .7; stroke-dasharray: 2 4; opacity: .8; }
@@ -164,8 +164,7 @@ input[type="range"]:disabled { opacity: .5; cursor: not-allowed; }
 .metric-footnote { margin: 9px 0 0; color: var(--muted); font-size: 9px; }
 .explain-details { margin-top: 10px; padding-top: 9px; border-top: 1px solid var(--line); }.explain-details p { margin: 8px 0 0; color: var(--muted); font-size: 10px; line-height: 1.6; }
 .teaching-panel { padding: 17px 19px 14px; border-color: color-mix(in srgb, var(--accent) 32%, var(--line)); background: color-mix(in srgb, var(--surface) 45%, var(--paper)); }
-.teach-copy { max-width: 290px; margin: 9px 0 13px; color: var(--muted); font-size: 10px; }
-.teach-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+.teach-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; margin-top: 13px; }
 .teach-count { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); font-size: 9px; }
 .teach-count select { min-height: 31px; padding: 3px 22px 3px 7px; border: 1px solid var(--line); border-radius: 5px; background: var(--paper); color: var(--ink); font: 10px var(--demo-mono); }
 .secondary-button { min-height: 32px; padding: 0 9px; font-size: 10px; }
@@ -187,7 +186,7 @@ input[type="range"]:disabled { opacity: .5; cursor: not-allowed; }
   .topbar { min-height: 59px; padding-inline: 17px; }.page-shell { padding-inline: 16px; }.intro { padding: 43px 1px 20px; }.lab-layout { grid-template-columns: minmax(0,1fr); }.left-column { order: 0; }.right-column { order: 1; grid-template-columns: minmax(0,1fr) minmax(0,1fr); align-items: start; }.controls-panel { grid-column: 1 / -1; }.command-control-row { grid-template-columns: 125px 1fr; }.command-pad { width: 125px; }
 }
 @media (max-width: 500px) {
-  body { font-size: 14px; }.topbar { padding-inline: 12px; }.wordmark { gap: 7px; font-size: 11px; }.wordmark-glyph { width: 27px; height: 27px; }.page-shell { padding-inline: 12px; }.intro { padding-top: 34px; }.intro h1 { font-size: clamp(40px, 13vw, 55px); }.intro-lede { margin-top: 13px; font-size: 14px; }.status-line { min-height: 34px; font-size: 10px; }.lab-layout { gap: 12px; }.left-column, .right-column { gap: 11px; }.arena-panel { padding: 14px 12px 12px; }.panel-heading h2 { font-size: 16px; }.arena-frame { height: min(72vw, 330px); min-height: 250px; margin-top: 13px; background-size: auto, 32px 32px, 32px 32px; }.legend { gap: 9px 12px; padding: 11px 0 9px; font-size: 9px; }.legend-line { width: 17px; }.timeline { gap: 6px; }.scrubber-wrap { grid-template-columns: auto minmax(30px,1fr) auto; gap: 6px; }.scrubber-label { font-size: 8px; }.arena-caption { font-size: 9px; }.error-panel { padding: 14px 12px 11px; }.compact-heading h2 { font-size: 14px; }.metric-chip { font-size: 8px; }.chart-wrap { height: 125px; margin-top: 8px; }.chart-legend { gap: 6px 12px; font-size: 9px; }.right-column { grid-template-columns: 1fr; }.controls-panel { grid-column: auto; padding: 15px 14px; }.metrics-panel, .teaching-panel { padding: 14px; }.presets { margin-bottom: 14px; }.footer { padding-block: 14px 20px; }
+  body { font-size: 14px; }.topbar { padding-inline: 12px; }.wordmark { gap: 7px; font-size: 11px; }.wordmark-glyph { width: 27px; height: 27px; }.page-shell { padding-inline: 12px; }.intro { padding-top: 34px; }.intro h1 { font-size: clamp(40px, 13vw, 55px); }.intro-lede { margin-top: 13px; font-size: 14px; }.status-line { min-height: 34px; font-size: 10px; }.lab-layout { gap: 12px; }.left-column, .right-column { gap: 11px; }.arena-panel { padding: 14px 12px 12px; }.panel-heading h2 { font-size: 16px; }.arena-frame { height: min(72vw, 330px); min-height: 250px; margin-top: 13px; background-size: auto, 32px 32px, 32px 32px; }.legend { gap: 9px 12px; padding: 11px 0 9px; font-size: 9px; }.legend-line { width: 17px; }.timeline { gap: 6px; }.scrubber-wrap { grid-template-columns: auto minmax(30px,1fr) auto; gap: 6px; }.scrubber-label { font-size: 8px; }.error-panel { padding: 14px 12px 11px; }.compact-heading h2 { font-size: 14px; }.metric-chip { font-size: 8px; }.chart-wrap { height: 125px; margin-top: 8px; }.chart-legend { gap: 6px 12px; font-size: 9px; }.right-column { grid-template-columns: 1fr; }.controls-panel { grid-column: auto; padding: 15px 14px; }.metrics-panel, .teaching-panel { padding: 14px; }.presets { margin-bottom: 14px; }.footer { padding-block: 14px 20px; }
 }
 @media (max-width: 360px) {
   .wordmark { font-size: 10px; }.intro h1 { font-size: 40px; }.arena-frame { min-height: 225px; }.preset-button { font-size: 9px; }.command-control-row { grid-template-columns: 108px 1fr; }.command-pad { width: 108px; }

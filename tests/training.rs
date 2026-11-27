@@ -111,17 +111,6 @@ fn keyed_fitter(config: ResolvedConfig, device: &Device, key: u64) -> Fitter {
     .expect("a resolved configuration should build a keyed fitter")
 }
 
-fn action_free_config() -> ResolvedConfig {
-    let mut layer = ConfigInput::default();
-    layer.hidden = Field::Set(8);
-    layer.groups = Field::Set(2);
-    layer.classes = Field::Set(3);
-    layer.feature = Field::Set(8);
-    layer.obs_dim = Field::Set(4);
-    layer.n_actions = Field::Set(0);
-    ConfigInput::resolve_layers(&[layer]).expect("action-free config should resolve")
-}
-
 fn action_free_batch() -> ValidatedTransitionBatch {
     ValidatedTransitionBatch::try_from(TransitionDataInput::new(
         BatchShape::new(1, 4, 4, 0),
@@ -150,7 +139,7 @@ fn action_free_losses_are_finite_and_fitter_updates_all_parameters() {
     // The test compares checkpoint tensor payloads after an optimizer step below; loss and
     // update both use the same zero-width action batch.
     let device = Device::flex().autodiff();
-    let config = action_free_config();
+    let config = common::action_free_dynamics_config();
     assert_eq!(config.action_dim(), 0);
     let data = action_free_batch();
     let objective = Objective::new(0.0, 0.8, 0.2).unwrap();
@@ -551,7 +540,7 @@ fn action_free_trainer_checkpoint_restores_next_step_exactly() {
     use world_model::snapshot::SnapshotLimits;
 
     let device = Device::flex().autodiff();
-    let config = action_free_config();
+    let config = common::action_free_dynamics_config();
     let data = action_free_batch();
     let recipe = Recipe::default();
     let mut uninterrupted = Fitter::new_with_init(

@@ -1,4 +1,4 @@
-//! Exact Flex goldens keyed by floating-point class (test support).
+//! Exact Flex reference reports keyed by floating-point class (test support).
 //!
 //! Flex selects FMA on capable `x86_64`, NEON on `aarch64`, and scalar kernels otherwise. Math
 //! library variants also differ. Rounding varies by host class, so reports match only within the
@@ -42,10 +42,10 @@ pub(crate) fn class() -> &'static str {
     }
 }
 
-/// Asserts that `report` equals the golden recorded for this host's [`class`].
+/// Asserts that `report` equals the reference report recorded for this host's [`class`].
 ///
-/// `goldens` pairs a class with its recorded report. A class without one fails, and so does a
-/// mismatch; both print the full report so the run's log carries the values to record or compare.
+/// Each pair associates a floating-point class with its expected report. Missing classes and
+/// mismatches fail and print the full report for review.
 #[track_caller]
 pub(crate) fn assert_report(name: &str, report: &str, goldens: &[(&str, &str)]) {
     use std::fmt::Write as _;

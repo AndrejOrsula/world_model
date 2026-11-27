@@ -138,13 +138,14 @@ pub(crate) fn inference_uniforms(
     }
 }
 
-/// Selects the backend compatibility stream or a stateless keyed stream.
+/// Selects compatibility randomness or a stateless keyed stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Noise {
-    /// Use Burn's device RNG, matching stateful backend-draw semantics.
+    /// Inference and transition losses draw on the device. Legacy sequence losses use a
+    /// host generator seeded from entropy.
     Compat,
-    /// Use host-generated Philox values indexed by step and lane.
+    /// Use host-generated Philox values, indexed by step and lane during inference.
     Keyed { key: NoiseKey, stream: StreamId },
 }
 

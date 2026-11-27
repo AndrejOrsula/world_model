@@ -9,7 +9,7 @@ use crate::distributions;
 use crate::dynamics::noise::NoisePurpose;
 
 impl Model {
-    /// Allocate a zero initial carry for `batch` lanes.
+    /// Allocate a zero carry for `batch` lanes.
     ///
     /// # Errors
     ///
@@ -53,11 +53,10 @@ impl Model {
             0,
         ))
     }
-    /// Encode and assimilate `[B, obs_dim]` observations into a sampled posterior.
+    /// Encode `[B, obs_dim]` observations and sample a posterior. `carry` must match this model.
     ///
-    /// `carry` must match this model's revision, configuration and device. `observations` must use
-    /// f32 on the model's device and autodiff mode with shape `[B, obs_dim]`. Checks inspect
-    /// metadata only. Validate observation finiteness, ranges and schema before upload.
+    /// Tensor checks cover metadata only. See [input validation](Model#input-validation) for value
+    /// requirements.
     ///
     /// # Errors
     ///
@@ -86,7 +85,6 @@ impl Model {
         self.observe_features_mean_field(carry, features)
     }
 
-    /// Checks `carry`, then encodes observations sized to its batch.
     fn encode_for(&self, carry: &Carry, observations: Tensor<2>) -> Result<Tensor<2>, ModelError> {
         self.check_carry(carry)?;
         let batch = carry.h.dims()[0];
@@ -94,10 +92,9 @@ impl Model {
         self.encode(observations)
     }
 
-    /// Encode observations with the built-in encoder: `[B, obs_dim] -> [B, feature_dim]`.
+    /// Encode `[B, obs_dim]` observations as `[B, feature_dim]`.
     ///
-    /// Checks inspect only shape, dtype, device and autodiff mode. Validate observation finiteness,
-    /// ranges and schema before upload.
+    /// See [input validation](Model#input-validation) for checked metadata and value requirements.
     pub fn encode(&self, observations: Tensor<2>) -> Result<Tensor<2>, ModelError> {
         self.check_input(
             "observations",
@@ -107,11 +104,9 @@ impl Model {
         Ok(self.inner.encoder.forward(observations))
     }
 
-    /// Assimilate caller-produced features with the model posterior.
+    /// Sample a posterior from caller-produced `[B, feature_dim]` features. `B` must match `carry`.
     ///
-    /// `features` must use f32 on the model's device and autodiff mode. Its shape must be
-    /// `[B, feature_dim]`, with `B` matching `carry`. Checks inspect metadata only. Validate
-    /// feature finiteness, ranges and schema before upload.
+    /// See [input validation](Model#input-validation) for checked metadata and value requirements.
     pub fn observe_features(
         &self,
         carry: &Carry,
@@ -155,7 +150,6 @@ impl Model {
         ))
     }
 
-    /// Checks the carry before the feature shape and computes grouped posterior probabilities.
     fn posterior_probs(&self, carry: &Carry, features: Tensor<2>) -> Result<Tensor<3>, ModelError> {
         self.check_carry(carry)?;
         let batch = carry.h.dims()[0];
@@ -178,7 +172,6 @@ impl Model {
     ///
     /// # Errors
     ///
-    /// Returns [`ModelError::StaleCarry`], [`ModelError::SemanticIdentityMismatch`],
     /// Returns [`ModelError::StaleCarry`], [`ModelError::SemanticIdentityMismatch`],
     /// [`ModelError::ConfigMismatch`] or [`ModelError::DeviceMismatch`] for an incompatible
     /// posterior. Returns [`ModelError::Shape`], [`ModelError::InvalidInput`] or

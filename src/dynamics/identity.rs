@@ -1,7 +1,6 @@
-//! Fields that define model semantics and their frozen v1 carry and manifest encodings. Recipe
-//! coefficients define the objective. Model semantics come from fields in these encodings. Add
-//! future encodings as new versions. Changing v1 would invalidate saved identities. The optional
-//! `mixed` member appears only for mixed encoders, preserving existing identity bytes.
+//! Fields in the frozen v1 carry and manifest identities. Recipe coefficients define the
+//! objective. Add new versions for future encodings. Changing v1 invalidates saved identities.
+//! Only mixed encoders include the optional `mixed` member, preserving existing identity bytes.
 
 use crate::config::ObservationPart;
 use crate::data::ActionSchema;

@@ -9,7 +9,7 @@ mod common;
 #[path = "../../src/internal/golden.rs"]
 mod golden;
 
-// `cfg(test)` is always set in a test target; it marks the moved oracle modules as test code for
+// `cfg(test)` is always set in a test target; it marks the moved reference modules as test code for
 // Clippy (`allow-unwrap-in-tests`), as they were inside the library.
 #[cfg(test)]
 #[cfg(feature = "checkpoint")]

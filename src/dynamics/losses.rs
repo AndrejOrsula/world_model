@@ -4,9 +4,7 @@ use burn::tensor::Tensor;
 
 use crate::error::ObjectiveError;
 
-/// KL shaping coefficients. Values must be finite and representable as `f32`. `free_bits` and
-/// `kl_scale` are nonnegative. `kl_balance` is in `0..=1`. Defaults are `free_bits = 0.1`,
-/// `kl_balance = 0.8`, and `kl_scale = 0.2`.
+/// KL shaping coefficients. Defaults: `free_bits = 0.1`, `kl_balance = 0.8`, `kl_scale = 0.2`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Objective {
@@ -25,7 +23,7 @@ impl Objective {
     /// Create an objective from KL shaping coefficients.
     ///
     /// Values must be finite and representable as `f32`. `free_bits` and `kl_scale` must be
-    /// nonnegative. `kl_balance` must be in `0..=1`.
+    /// nonnegative, and `kl_balance` must be in `0..=1`.
     pub fn new(free_bits: f64, kl_balance: f64, kl_scale: f64) -> Result<Self, ObjectiveError> {
         if !representable_as_f32(free_bits) || free_bits < 0.0 {
             return Err(ObjectiveError::Invalid {
@@ -86,30 +84,30 @@ pub struct DynamicsLosses {
     pub kl: Tensor<1>,
 }
 
-/// Normalized terms from the full sequence objective. Each is a one-element tensor on the model's
-/// graph. Reconstruction, reward, KL, and continuation divide by `max(mask_sum, 1)`. Open-loop
-/// reconstruction divides by `max(predicted_mask_sum, 1)`.
+/// Full sequence objective terms, each a one-element tensor on the model graph. Reconstruction,
+/// reward, KL, and continuation divide by `max(mask_sum, 1)`. Open-loop reconstruction divides by
+/// `max(predicted_mask_sum, 1)`.
 #[must_use]
 #[non_exhaustive]
 #[derive(Debug)]
 pub struct SequenceObjectiveLosses {
-    /// Feature-mean squared reconstruction error, normalized by `max(mask_sum, 1)`.
+    /// Feature-mean squared reconstruction error.
     pub reconstruction: Tensor<1>,
     /// Reward loss over `[h_t, z_t, a_t]`. It uses scalar-head squared error or categorical-head
-    /// symlog two-hot cross-entropy and is normalized like `reconstruction`.
+    /// symlog two-hot cross-entropy.
     pub reward: Tensor<1>,
-    /// Balanced posterior-prior KL with summed free-bits floor. Normalized like `reconstruction`.
+    /// Balanced posterior-prior KL with summed free-bits floor.
     pub kl: Tensor<1>,
-    /// Reconstruction after posterior warmup and prior rollout. Normalized by predicted valid rows.
+    /// Reconstruction after posterior warmup and prior rollout.
     pub open_loop: Tensor<1>,
-    /// Continuation binary cross-entropy, normalized like `reconstruction`.
+    /// Continuation binary cross-entropy.
     pub continuation: Tensor<1>,
 }
 
 impl DynamicsLosses {
     /// Combine reconstruction and KL terms as `reconstruction + kl * kl_scale`.
     ///
-    /// Consume the terms and return their weighted total as a rank-1 tensor.
+    /// Return their weighted total as a rank-1 tensor.
     pub fn weighted_total(self, kl_scale: f32) -> Tensor<1> {
         self.reconstruction + self.kl.mul_scalar(kl_scale)
     }

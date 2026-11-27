@@ -100,10 +100,10 @@ function schedule() {
       current = null;
       schedule();
     }
-  }).catch((error) => status("error", "Worker queue failed", { code: "worker_error", message: String(error) }));
+  }).catch((error) => status("error", "Model worker failed.", { code: "worker_error", message: String(error) }));
 }
 
-// Preserve a single operation lane while allowing incoming messages during training yields.
+// Training accepts messages between updates. Model operations run one at a time.
 function queueForecast(message) {
   if (activeTeach || queuedTeach || resetQueued || current?.type === "reset") {
     errorReply(message, Object.assign(new Error("Forecast unavailable while model work is active"), { code: "busy" }));

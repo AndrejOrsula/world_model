@@ -17,7 +17,7 @@ use crate::dynamics::noise::{Noise, NoiseKey, StreamId};
 use crate::dynamics::sequence_objective::SequenceInputs;
 use crate::internal::golden;
 
-/// The public sequence objective preserves the raw-tensor oracle's terms and every parameter
+/// The public sequence objective preserves the raw-tensor reference terms and every parameter
 /// gradient bit-for-bit for the same model, objective, window and keyed noise stream.
 #[cfg(feature = "training")]
 #[test]
@@ -161,8 +161,8 @@ fn sequence_objective_matches_raw_sequence_terms_and_parameter_gradients() {
     assert_eq!(stable_result, raw_result);
 }
 
-/// Fixed-input oracle for the public legacy-batch losses: `losses` and `losses_with_features` on
-/// a keyed model under `Noise::Keyed`, at `T = 1` and at `T = 2` with a masked tail, pinning
+/// Fixed-input reference outputs for public legacy-batch `losses` and `losses_with_features` on a
+/// keyed model under `Noise::Keyed`, at `T = 1` and `T = 2` with a masked tail, pinning
 /// the reconstruction and KL bits and, with `training`, every parameter and input gradient.
 /// Recorded before the trimmed teacher-forced core replaced the two-pass legacy route.
 fn legacy_batch_oracle(device: &Device) -> String {

@@ -23,21 +23,10 @@ fn keyed_model(config: &ResolvedConfig, device: &Device) -> Model {
         .expect("a resolved configuration should build a keyed model")
 }
 
-fn action_free_config() -> ResolvedConfig {
-    let mut layer = ConfigInput::default();
-    layer.hidden = Field::Set(8);
-    layer.groups = Field::Set(2);
-    layer.classes = Field::Set(3);
-    layer.feature = Field::Set(8);
-    layer.obs_dim = Field::Set(4);
-    layer.n_actions = Field::Set(0);
-    ConfigInput::resolve_layers(&[layer]).expect("action-free config should resolve")
-}
-
 #[test]
 fn action_free_checkpoint_roundtrips_exactly_and_forecasts_zero_width_actions() {
     let device = Device::flex();
-    let config = action_free_config();
+    let config = common::action_free_dynamics_config();
     assert_eq!(config.action_dim(), 0);
     let model = keyed_model(&config, &device);
     let checkpoint = model.save_checkpoint().unwrap();

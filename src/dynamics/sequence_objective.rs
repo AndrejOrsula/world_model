@@ -1,7 +1,6 @@
-//! Five-term dynamics model sequence objective over [`super::core`]. The stable
-//! [`super::model::Model::sequence_objective_losses`] method and unstable
-//! [`crate::unstable::run_sequence`] adapter use this implementation. The open-loop diagnostic is
-//! [`crate::unstable::model_horizon_error`].
+//! Five-term dynamics model sequence objective over [`super::core`], exposed through
+//! [`super::model::Model::sequence_objective_losses`] and [`crate::unstable::run_sequence`]. The
+//! open-loop diagnostic is [`crate::unstable::model_horizon_error`].
 
 use std::task::{Context, Poll, Waker};
 
@@ -16,67 +15,64 @@ use crate::twohot::{Twohot, TwohotError};
 /// Upweight the rare terminal ("fall") class in the continuation BCE.
 const CONTINUE_POS_WEIGHT: f64 = 15.0;
 
-/// The `[batch, steps, ·]` batch [`run_sequence`] trains on, all on one device.
-/// Each batch row must describe a single episode. The mask weights losses only; it does not reset
-/// recurrent state or skip computation. If `continues` is zero before the final step, every later
-/// step in that row must have a zero mask. A continuation target of zero marks the transition at
-/// that row as terminal.
+/// Single-episode `[batch, steps, ·]` inputs to [`run_sequence`], all on one device. The mask
+/// weights losses only. Masked rows still compute and advance state. A zero continuation marks a
+/// terminal transition, so later steps in that row must have zero mask.
 #[derive(Clone, Copy, Debug)]
 pub struct SequenceInputs<'a> {
     /// `[batch, steps, obs_dim]` observations.
     pub observations: &'a Tensor<3>,
-    /// `[batch, steps, n_actions]` actions in the family's encoding (one-hot for discrete), each
-    /// the action taken from that row's state.
+    /// `[batch, steps, n_actions]` actions in the family's encoding (one-hot for discrete), taken
+    /// from each row's state.
     pub actions: &'a Tensor<3>,
-    /// `[batch, steps, 1]` raw rewards of each row's transition.
+    /// `[batch, steps, 1]` raw transition rewards.
     pub rewards: &'a Tensor<3>,
-    /// `[batch, steps, 1]` continuation targets: `0` where the episode ends at that row, `1`
-    /// where it continues.
+    /// `[batch, steps, 1]` continuation targets: `0` at episode end, `1` otherwise.
     pub continues: &'a Tensor<3>,
     /// `[batch, steps]` binary loss weights. Zero-weight rows still advance recurrent state.
     pub mask: &'a Tensor<2>,
 }
 
-/// Masked sequence losses, each a one-element tensor attached to the model's graph.
+/// Masked sequence losses, each a one-element tensor on the model graph. Reconstruction, reward,
+/// KL, and continuation divide by `max(mask_sum, 1)`. Open-loop divides by the predicted-row mask
+/// sum with the same floor.
 #[derive(Debug)]
 pub struct SeqLosses {
-    /// Feature-mean squared reconstruction error, divided by the mask's sum (at least 1).
+    /// Feature-mean squared reconstruction error.
     pub recon: Tensor<1>,
     /// Reward loss over `[h_t, z_t, a_t]`: squared error for the scalar head, symlog two-hot
-    /// cross-entropy for the categorical head; normalised like `recon`.
+    /// cross-entropy for the categorical head.
     pub reward: Tensor<1>,
-    /// Balanced posterior-prior KL with the summed free-bits floor; normalised like `recon`.
+    /// Balanced posterior-prior KL with the summed free-bits floor.
     pub kl: Tensor<1>,
     /// Free-running reconstruction after posterior warmup and prior rollout.
     pub open_loop: Tensor<1>,
-    /// Continuation BCE (predict survival vs the fall) — the control signal.
+    /// Continuation binary cross-entropy.
     pub continue_loss: Tensor<1>,
 }
 
-/// Compute masked, valid-step-normalized losses for single-episode sequences. The teacher-forced
-/// pass predicts reconstruction, reward, and KL. The overshoot pass warms up on posterior latents,
-/// then rolls the prior and reconstructs. Both start at `h_0 = 0`, and each nonfinal step advances
-/// the GRU after reading its posterior. Without precomputed features, observations are encoded in
-/// step order.
+/// Compute masked losses for single-episode sequences. The teacher-forced pass computes
+/// reconstruction, reward and KL. Overshoot warms up on posterior latents, then rolls the prior.
+/// Both start at `h_0 = 0`. Each nonfinal step advances the GRU after the posterior. Without
+/// precomputed features, observations are encoded in step order.
 ///
-/// The `uniform` closure supplies draws in `[0, 1)`. It is called once per batch row and latent
-/// group at each teacher-forced step, including masked rows, in
-/// [`straight_through_unimix`](crate::unstable::straight_through_unimix) order. Overshoot draws
-/// nothing. The mask weights losses only. Every row is computed, sampled, and advanced. A zero
-/// continuation target marks a terminal transition. If it occurs before the final step, all later
-/// rows in that batch row must have zero mask. A terminal at the final step is valid. Later
-/// zero-weight rows still advance state.
+/// `uniform` supplies `[0, 1)` draws once per row and latent group at every teacher-forced step,
+/// including masked rows, in [`straight_through_unimix`](crate::unstable::straight_through_unimix)
+/// order. Overshoot draws nothing. The mask weights losses only. All rows are computed, sampled and
+/// advanced. A zero continuation marks a terminal transition, so later rows must have zero mask.
+/// A terminal at the final step is valid.
 ///
 /// # Errors
 ///
-/// Returns [`ModelError::Shape`] when a tensor disagrees with `config` or with the
-/// observations' batch and step counts, checked from metadata before any draw;
-/// [`ModelError::InvalidInput`] when a row crosses an episode boundary before a later nonzero
-/// mask row, checked before any draw;
-/// [`ModelError::InvalidInput`] when the categorical reward head meets a non-finite reward target
-/// in any row, masked rows included, checked before any draw; [`ModelError::Limit`] when its
-/// two-hot targets would not fit `usize`; and [`ModelError::TensorReadback`] when a host readback
-/// fails.
+/// Returns:
+/// - [`ModelError::Shape`] for dimensions inconsistent with `config` or the observation batch and
+///   step counts.
+/// - [`ModelError::InvalidInput`] if a window crosses an episode boundary before a later weighted
+///   row, or if any categorical reward target is non-finite, including masked rows.
+/// - [`ModelError::Limit`] if two-hot targets exceed `usize`.
+/// - [`ModelError::TensorReadback`] if host readback fails.
+///
+/// Shape, boundary and categorical target checks run before any draw.
 pub fn run_sequence(
     model: &Dynamics,
     config: &DynamicsConfig,
@@ -96,7 +92,7 @@ pub fn run_sequence(
     )
 }
 
-/// Async-readback version of [`run_sequence`] for backends without synchronous reads, such as
+/// Async-readback version of [`run_sequence`] for backends without synchronous reads, including
 /// browser WebGPU. It preserves device operations and draw order. Synchronous backends return
 /// identical losses.
 ///
@@ -177,7 +173,7 @@ async fn run_sequence_body<R: Readback>(
     let latent = core::latent_width(config)?;
     let reward_two_hot = reward_targets::<R>(config, rewards, device).await?;
 
-    // Pass 1 computes teacher-forced losses and per-step reward and continuation heads.
+    // The teacher-forced pass also evaluates the reward and continuation heads.
     let mut reward = Tensor::<1>::zeros([1], device);
     let mut continue_loss = Tensor::<1>::zeros([1], device);
     let (recon, kl) = core::teacher_forced(
@@ -297,7 +293,7 @@ fn overshoot_loss(
         features,
     } = inputs;
     let [batch, seq_len, _] = observations.dims();
-    // Match pass 1's start state and GRU advance order.
+    // Use the teacher-forced pass's initial state and GRU order.
     let mut h = Tensor::<2>::zeros([batch, config.hidden], device);
     let mut open_loop = Tensor::<1>::zeros([1], device);
 
@@ -453,7 +449,6 @@ pub fn model_horizon_error(
                 .forward(Tensor::cat(vec![h.clone(), z.clone()], 1));
             let obs_t = core::slice_step(observations, t, config.obs_dim);
             rolled[t - warmup] = scalar(mse(obs_hat, obs_t.clone()), "model horizon error")?;
-            // `warmup >= 1` is checked above, so step `warmup - 1` captured the prediction.
             let frozen_hat = frozen_pred
                 .clone()
                 .expect("frozen prediction captured during warmup");
@@ -462,9 +457,8 @@ pub fn model_horizon_error(
         };
 
         if t + 1 < steps {
-            // The diagnostic keeps the replay/action index unchanged: `a_t` is the action leaving
-            // the state whose posterior/prior was read at step `t`, and advances the recursion to
-            // `h_{t+1}`. Reward/continuation diagnostics, if added, must read this same `a_t`.
+            // Use the action leaving state `t`, then advance to `h_{t+1}`. Any reward or
+            // continuation diagnostic must use the same action.
             let action_t = core::slice_step(actions, t, config.n_actions);
             let gru_in = Tensor::cat(vec![z, action_t], 1);
             h = model.gru.step(gru_in, h);
@@ -595,8 +589,8 @@ fn mse<const D: usize>(prediction: Tensor<D>, target: Tensor<D>) -> Tensor<1> {
     (prediction - target).powf_scalar(2.0).mean()
 }
 
-/// Fixed-input regression oracle for sequence-loss draw order, loss bits, and (with `training`)
-/// parameter and input gradients.
+/// Checks sequence-loss draw order and loss bits on fixed inputs. With `training`, it also
+/// checks parameter and input gradients.
 #[cfg(all(test, feature = "flex"))]
 mod legacy_sampling_oracle {
     use std::fmt::Write as _;
@@ -618,7 +612,7 @@ mod legacy_sampling_oracle {
         }
     }
 
-    /// Recording uniform source over a seeded `StdRng`, so the oracle sees every draw.
+    /// Records every draw from a seeded `StdRng`.
     pub(super) struct Recorder {
         rng: StdRng,
         pub(super) draws: Vec<u32>,

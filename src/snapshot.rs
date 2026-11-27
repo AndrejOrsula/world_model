@@ -1,4 +1,4 @@
-//! Stable snapshot descriptors, payload containers, limits, and RNG cursor domains.
+//! Stable snapshot descriptors, payloads, limits, and RNG cursor domains.
 #[cfg(all(feature = "training", feature = "checkpoint"))]
 use crate::internal::random::NoiseKey;
 #[cfg(all(feature = "training", feature = "checkpoint"))]
@@ -9,11 +9,10 @@ use crate::internal::random::StreamId;
 /// Dynamics model inference accepts this and [`ACCEPTED_INFERENCE_PRODUCERS`].
 pub const BURN_VERSION: &str = "0.22.1";
 
-/// Exact Burn versions accepted as dynamics model inference producers.
+/// Burn versions accepted as inference producers, matched by exact string.
 ///
-/// Matching uses exact strings. The list includes [`BURN_VERSION`]. Each older version has a
-/// committed fixture whose single-thread Flex output matches its recorded goldens. Optimizer
-/// records have no cross-version guarantee.
+/// Each older version has a fixture whose single-thread Flex output matches its recorded values.
+/// Optimizer records have no cross-version guarantee.
 pub const ACCEPTED_INFERENCE_PRODUCERS: &[&str] = &["0.22.0", BURN_VERSION];
 
 const DEFAULT_MAX_WEIGHTS_BYTES: usize = 1024 * 1024 * 1024;
@@ -58,25 +57,20 @@ impl SnapshotDescriptor {
         version: 1,
     };
 
-    /// Model family identified by this descriptor.
     pub const fn family(self) -> SnapshotFamily {
         self.family
     }
 
-    /// Payload role identified by this descriptor.
     pub const fn kind(self) -> SnapshotKind {
         self.kind
     }
 
-    /// Snapshot format version identified by this descriptor.
     pub const fn version(self) -> u32 {
         self.version
     }
 
-    /// Stable format name associated with this payload kind.
-    ///
-    /// Returns `world_model.inference` for inference snapshots and `world_model.trainer` for
-    /// trainer snapshots. The family and version are separate descriptor fields.
+    /// Stable format name, either `world_model.inference` or `world_model.trainer`.
+    /// Family and version are separate fields.
     pub const fn format_name(self) -> &'static str {
         match self.kind {
             SnapshotKind::Inference => "world_model.inference",
@@ -86,7 +80,7 @@ impl SnapshotDescriptor {
 }
 
 #[cfg(feature = "checkpoint")]
-/// Validated dynamics model inference manifest and weights payload.
+/// Validated inference checkpoint with a JSON manifest and `SafeTensors` weights.
 #[derive(Clone, Debug)]
 pub struct Checkpoint {
     pub(crate) manifest: String,
@@ -95,7 +89,11 @@ pub struct Checkpoint {
 
 #[derive(Clone, Debug)]
 #[cfg(all(feature = "training", feature = "checkpoint"))]
-/// Validated trainer manifest and optimizer payload.
+/// Trainer manifest and `BurnPack` optimizer payload.
+///
+/// [`TrainerCheckpoint::from_parts`] validates the manifest, payload size, and SHA-256 digest.
+/// Restore also validates the optimizer record with Burn's codec and checks its state against the
+/// restored model. A digest provides integrity, not authenticity.
 pub struct TrainerCheckpoint {
     pub(crate) manifest: String,
     pub(crate) optimizer: Vec<u8>,

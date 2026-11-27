@@ -116,7 +116,7 @@ fn progress_line(report: &TrainReport) -> String {
     .to_string()
 }
 
-/// Verifies, evaluates and gates the trained `lab`, then writes its artifacts to `output`.
+/// Checks the trained `lab` on separate test data, then writes its files to `output`.
 fn publish(
     lab: &Lab,
     seed: u64,
@@ -158,7 +158,7 @@ fn success_line(
     .to_string()
 }
 
-/// The held-out gates a starter must pass before any artifact is written.
+/// Check that held-out forecasts improve enough and respond to actions correctly.
 fn check_gates(held_out: &Metrics) -> Result<(), Box<dyn std::error::Error>> {
     if held_out
         .horizons
@@ -167,21 +167,21 @@ fn check_gates(held_out: &Metrics) -> Result<(), Box<dyn std::error::Error>> {
         .any(|metric| metric.relative_improvement < 0.15)
     {
         return Err(format!(
-            "held-out forecast gate failed: {}",
+            "held-out forecast improvement below 15%: {}",
             serde_json::to_string(&held_out.horizons)?
         )
         .into());
     }
     if held_out.action_response_sign_cases_h4 != held_out.action_response_expected_cases_h4 {
         return Err(format!(
-            "held-out action response gate had insufficient cases: observed {} of {}",
+            "held-out action responses: observed {}, expected {}",
             held_out.action_response_sign_cases_h4, held_out.action_response_expected_cases_h4
         )
         .into());
     }
     if held_out.action_response_sign_accuracy_h4 < 0.95 {
         return Err(format!(
-            "held-out action response gate failed: {:.3}",
+            "held-out action accuracy {} is below 0.95",
             held_out.action_response_sign_accuracy_h4
         )
         .into());
@@ -715,7 +715,7 @@ mod generator_tests {
         lab
     }
 
-    /// Metrics that sit exactly on every gate threshold; horizons after the third are ungated.
+    /// Metrics that meet each threshold exactly; horizons after the third are not checked.
     fn boundary_metrics() -> Metrics {
         Metrics {
             held_out_episodes: HELD_OUT_EPISODES,
@@ -763,7 +763,9 @@ mod generator_tests {
     );
 
     fn gate_failure(metrics: &Metrics) -> String {
-        check_gates(metrics).expect_err("a gate fails").to_string()
+        check_gates(metrics)
+            .expect_err("metrics should fail")
+            .to_string()
     }
 
     #[test]
@@ -879,7 +881,7 @@ mod generator_tests {
         assert_eq!(
             gate_failure(&metrics),
             concat!(
-                "held-out forecast gate failed: [",
+                "held-out forecast improvement below 15%: [",
                 r#"{"horizon":1,"rmse":0.5,"persistence_rmse":1.0,"relative_improvement":0.125},"#,
                 r#"{"horizon":4,"rmse":0.5,"persistence_rmse":1.0,"relative_improvement":0.15},"#,
                 r#"{"horizon":8,"rmse":0.5,"persistence_rmse":1.0,"relative_improvement":0.15},"#,
@@ -892,7 +894,7 @@ mod generator_tests {
             metrics.horizons[index].relative_improvement = 0.15_f32.next_down();
             let failure = gate_failure(&metrics);
             assert!(
-                failure.starts_with("held-out forecast gate failed: [{\"horizon\":1,"),
+                failure.starts_with("held-out forecast improvement below 15%: [{\"horizon\":1,"),
                 "{failure}"
             );
             assert!(
@@ -908,12 +910,12 @@ mod generator_tests {
         metrics.action_response_sign_cases_h4 = 95;
         assert_eq!(
             gate_failure(&metrics),
-            "held-out action response gate had insufficient cases: observed 95 of 96"
+            "held-out action responses: observed 95, expected 96"
         );
         metrics.action_response_sign_cases_h4 = 97;
         assert_eq!(
             gate_failure(&metrics),
-            "held-out action response gate had insufficient cases: observed 97 of 96"
+            "held-out action responses: observed 97, expected 96"
         );
     }
 
@@ -923,12 +925,12 @@ mod generator_tests {
         metrics.action_response_sign_accuracy_h4 = 0.95_f32.next_down();
         assert_eq!(
             gate_failure(&metrics),
-            "held-out action response gate failed: 0.950"
+            "held-out action accuracy 0.9499999 is below 0.95"
         );
         metrics.action_response_sign_accuracy_h4 = 91.0 / 96.0;
         assert_eq!(
             gate_failure(&metrics),
-            "held-out action response gate failed: 0.948"
+            "held-out action accuracy 0.9479167 is below 0.95"
         );
     }
 
@@ -939,10 +941,10 @@ mod generator_tests {
         metrics.action_response_sign_cases_h4 = 0;
         assert_eq!(
             gate_failure(&metrics),
-            "held-out action response gate had insufficient cases: observed 0 of 96"
+            "held-out action responses: observed 0, expected 96"
         );
         metrics.horizons[2].relative_improvement = 0.0;
-        assert!(gate_failure(&metrics).starts_with("held-out forecast gate failed: "));
+        assert!(gate_failure(&metrics).starts_with("held-out forecast improvement below 15%: "));
     }
 
     #[test]
@@ -1206,7 +1208,7 @@ mod generator_tests {
         publish(&lab, seed, &scratch.0, &mut |line| {
             lines.push(json(line.as_bytes()));
         })
-        .expect("the committed starter passes its gates");
+        .expect("the committed starter meets the thresholds");
 
         assert_eq!(lines.len(), 2);
         let (evaluation, success) = (&lines[0], &lines[1]);
@@ -1265,11 +1267,11 @@ mod generator_tests {
             arguments(&["--output", output_text, "--seed", "7", "--steps", "1"]),
             &mut |line| lines.push(json(line.as_bytes())),
         )
-        .expect_err("one update does not pass the held-out gates");
+        .expect_err("one update should miss the forecast target");
         assert!(
             error
                 .to_string()
-                .starts_with("held-out forecast gate failed: [{\"horizon\":1,"),
+                .starts_with("held-out forecast improvement below 15%: [{\"horizon\":1,"),
             "{error}"
         );
         let kinds: Vec<_> = lines.iter().map(|line| line["type"].as_str()).collect();

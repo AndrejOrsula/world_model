@@ -40,14 +40,13 @@ fn checked_next_counter(counter: &AtomicU64) -> Option<u64> {
     }
 }
 
-/// Opaque predictive dynamics model with private parameters.
+/// Predictive dynamics model with private parameters and revision-bound recurrent state.
 ///
 /// # Input validation
 ///
-/// Tensor methods (`observe*`, [`Model::encode`], [`Model::advance`], `forecast_*`,
-/// [`Model::transition_outputs`]) check metadata and state identity. They do not scan values.
-/// Callers must validate finiteness, ranges and observation, feature and action schemas before
-/// upload. [`ValidatedBatch`] validates training data.
+/// Raw tensor inputs are checked for shape, dtype, device and autodiff mode. Carries and posteriors
+/// are checked against model identity. These checks do not inspect value finiteness, ranges or
+/// schema conformance. Validate values before upload. Use [`ValidatedBatch`] for training data.
 #[derive(Module, Debug)]
 pub struct Model {
     inner: Dynamics,
@@ -73,7 +72,7 @@ pub struct TransitionOutputs {
 pub use crate::config::Init;
 
 /// Validated transitions uploaded once for repeated loss evaluation or fitting. Invalid rows are
-/// zeroed. Validity masks and reset boundaries are device tensors. Models accept it when
+/// zeroed. Validity masks and reset boundaries are device tensors. A model accepts the batch when
 /// observation and action widths, action-schema identity and device match.
 #[derive(Clone, Debug)]
 #[must_use]

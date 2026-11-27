@@ -9,19 +9,18 @@ use crate::dynamics::sequence_objective::SequenceInputs;
 impl Model {
     /// Compute the five-term objective over an aligned legacy batch.
     ///
-    /// The mask weights losses. Masked rows still draw latents and advance recurrence. Each row
-    /// must describe one episode. After a zero continuation target, later masks must be zero.
+    /// The mask weights losses only. Masked rows still draw latents and advance recurrence. Each
+    /// row is one episode, so later masks must be zero after a zero continuation target.
     /// Reconstruction, reward, KL and continuation divide by `max(mask sum, 1)`. Open-loop
-    /// reconstruction uses the predicted rows' mask sum with the same floor. The model runs
-    /// `overshoot_warmup` posterior steps before the prior rollout.
+    /// reconstruction divides by the predicted-row mask sum with the same floor. Rollout starts
+    /// after `overshoot_warmup` posterior steps.
     ///
     /// # Errors
     ///
-    /// Returns [`ModelError::Shape`] for mismatched observation/action widths. Returns
-    /// [`ModelError::InvalidInput`] if a window crosses an episode boundary before a later weighted
-    /// step or a categorical target is non-finite. Returns [`ModelError::Limit`] for
-    /// unrepresentable categorical targets and [`ModelError::TensorReadback`] if host readback
-    /// fails.
+    /// Returns [`ModelError::Shape`] for width mismatches.
+    /// [`ModelError::InvalidInput`] means a window crosses an episode boundary before a later
+    /// weighted step or a categorical target is non-finite. [`ModelError::Limit`] means categorical
+    /// targets are unrepresentable. [`ModelError::TensorReadback`] means host readback failed.
     pub fn sequence_objective_losses(
         &self,
         batch: &ValidatedBatch,
@@ -74,9 +73,9 @@ impl Model {
 
     /// Compute reconstruction and KL losses for a validated sequence batch.
     ///
-    /// The mask weights losses. Masked steps still draw latents and advance recurrence. Batch
-    /// widths must match this model. `objective` supplies KL shaping coefficients. Each term
-    /// divides by `max(valid mask count, 1)`. An all-zero mask yields zero losses.
+    /// Masked steps still draw latents and advance recurrence. Widths must match this model.
+    /// `objective` supplies KL shaping. Terms divide by `max(valid mask count, 1)`. An all-zero
+    /// mask yields zero losses.
     ///
     /// # Errors
     ///
@@ -95,9 +94,8 @@ impl Model {
 
     /// Compute losses with attached features `[B, T, feature_dim]`. Observations remain targets.
     ///
-    /// The legacy mask weights losses. Every row feeds the posterior and advances state. Features
-    /// are not checked for finiteness. Every feature row, including masked rows, must be finite or
-    /// losses may be non-finite.
+    /// Every row feeds the posterior and advances state. Feature values are not checked, so
+    /// non-finite values, including in masked rows, may make losses non-finite.
     ///
     /// # Errors
     ///
@@ -120,9 +118,9 @@ impl Model {
         self.sequence_losses(batch, observations, features, objective, noise)
     }
 
-    /// Legacy-batch objective for [`Model::losses`] and [`Model::losses_with_features`]. This
-    /// reuses uploaded observations as reconstruction targets. Callers check batch dimensions and
-    /// features.
+    /// Shared legacy-batch objective for [`Model::losses`] and
+    /// [`Model::losses_with_features`]. Reuses uploaded observations as targets. Callers validate
+    /// dimensions and features.
     pub(super) fn sequence_losses(
         &self,
         batch: &ValidatedBatch,
@@ -161,8 +159,8 @@ impl Model {
         Ok(DynamicsLosses { reconstruction, kl })
     }
 
-    /// Compute the v1 reconstruction+KL objective over successor-aligned data. It ignores sparse
-    /// successor, reward and continuation labels. Valid prefixes and reset boundaries control
+    /// Compute the v1 reconstruction+KL objective over successor-aligned data. Sparse successor,
+    /// reward, and continuation labels are ignored. Valid prefixes and reset boundaries control
     /// recurrence. Terms average over valid rows.
     ///
     /// # Errors
@@ -178,8 +176,7 @@ impl Model {
         self.losses_prepared(&self.prepare_transitions(batch)?, objective, noise)
     }
 
-    /// [`Model::losses_transitions`] on a batch uploaded by [`Model::prepare_transitions`]. This
-    /// avoids repeat host-to-device copies.
+    /// [`Model::losses_transitions`] on an uploaded batch, avoiding repeat host-to-device copies.
     ///
     /// # Errors
     ///
@@ -196,8 +193,8 @@ impl Model {
         self.prepared_losses_with_features(batch, features, objective, noise)
     }
 
-    /// Compute reconstruction+KL with attached caller features `[B,T,feature_dim]`, keeping
-    /// encoder parameters in the caller's graph.
+    /// Compute reconstruction+KL with attached `[B,T,feature_dim]` features, keeping encoder
+    /// parameters in the caller's graph.
     ///
     /// # Errors
     ///
@@ -215,7 +212,7 @@ impl Model {
         self.prepared_losses_with_features(&batch, features, objective, noise)
     }
 
-    /// Upload validated transitions to this model's device once. See [`PreparedTransitions`].
+    /// Upload validated transitions to this model's device. See [`PreparedTransitions`].
     ///
     /// # Errors
     ///

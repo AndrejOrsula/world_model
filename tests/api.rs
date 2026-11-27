@@ -21,6 +21,29 @@ use world_model::dynamics::{
 use world_model::error::FitError;
 use world_model::error::{ConfigError, DataError, ModelError};
 
+fn validated_transitions(
+    schema: &ActionSchema,
+    shape: BatchShape,
+    observations: Vec<f32>,
+    actions: Vec<f32>,
+    valid: Vec<bool>,
+    metadata: TransitionMetadata,
+) -> ValidatedTransitionBatch {
+    ValidatedTransitionBatch::try_from(TransitionDataInput::new(
+        shape,
+        observations,
+        actions,
+        valid,
+        Some(schema.clone()),
+        None,
+        None,
+        None,
+        None,
+        metadata,
+    ))
+    .unwrap()
+}
+
 #[test]
 fn sparse_configuration_resolves_layers_and_checks_dimensions() {
     assert_eq!(
@@ -379,19 +402,14 @@ fn fitter_rejects_a_batch_without_valid_rows_before_updating() {
     use world_model::dynamics::Fitter;
     let device = Device::flex().autodiff();
     let config = ConfigInput::resolve_layers(&[]).unwrap();
-    let empty = ValidatedTransitionBatch::try_from(TransitionDataInput::new(
+    let empty = validated_transitions(
+        config.action_schema(),
         BatchShape::new(1, 1, 4, 2),
         vec![0.1, 0.2, 0.3, 0.4],
         vec![1.0, 0.0],
         vec![false],
-        Some(config.action_schema().clone()),
-        None,
-        None,
-        None,
-        None,
         TransitionMetadata::default(),
-    ))
-    .unwrap();
+    );
     let mut fitter = Fitter::new_with_init(
         config,
         Recipe::default(),
@@ -422,19 +440,14 @@ fn fitter_update_invalidates_existing_carries() {
     use world_model::dynamics::Fitter;
     let device = Device::flex().autodiff();
     let config = ConfigInput::resolve_layers(&[]).unwrap();
-    let input = TransitionDataInput::new(
+    let batch = validated_transitions(
+        config.action_schema(),
         BatchShape::new(1, 1, 4, 2),
         vec![0.1, 0.2, 0.3, 0.4],
         vec![1.0, 0.0],
         vec![true],
-        Some(config.action_schema().clone()),
-        None,
-        None,
-        None,
-        None,
         TransitionMetadata::default(),
     );
-    let batch = ValidatedTransitionBatch::try_from(input).unwrap();
     let recipe = Recipe::default();
     let mut fitter =
         Fitter::new_with_init(config, recipe, &device, Init::Keyed(NoiseKey::new(5))).unwrap();
@@ -584,19 +597,14 @@ fn mixed_encoder_models_build_with_both_initializers_and_train() {
     layer.obs_dim = Field::Set(29);
     layer.mixed = Field::Set(Some(mixed_parts()));
     let config = ConfigInput::resolve_layers(&[layer]).unwrap();
-    let batch = ValidatedTransitionBatch::try_from(TransitionDataInput::new(
+    let batch = validated_transitions(
+        config.action_schema(),
         BatchShape::new(1, 2, 29, 2),
         (0..58).map(|i| i as f32 / 58.0).collect(),
         vec![0.2, -0.1, -0.3, 0.4],
         vec![true, true],
-        Some(config.action_schema().clone()),
-        None,
-        None,
-        None,
-        None,
         TransitionMetadata::default(),
-    ))
-    .unwrap();
+    );
     let noise = Noise::Keyed {
         key: NoiseKey::new(93),
         stream: StreamId::new(1),
@@ -633,19 +641,14 @@ fn strict_dynamics_losses_use_validated_transition_rows() {
     let model = config
         .build_model_with_init(&device, Init::Keyed(NoiseKey::new(91)))
         .unwrap();
-    let batch = ValidatedTransitionBatch::try_from(TransitionDataInput::new(
+    let batch = validated_transitions(
+        config.action_schema(),
         BatchShape::new(1, 2, config.obs_dim(), config.action_dim()),
         vec![0.1, 0.2, 0.3, 0.4, 0.2, 0.3, 0.4, 0.5],
         vec![0.2, -0.1, -0.3, 0.4],
         vec![true, true],
-        Some(config.action_schema().clone()),
-        None,
-        None,
-        None,
-        None,
         TransitionMetadata::new(None, None, None, None),
-    ))
-    .unwrap();
+    );
     let losses = model
         .losses_transitions(
             &batch,
@@ -659,19 +662,14 @@ fn strict_dynamics_losses_use_validated_transition_rows() {
     assert_eq!(losses.reconstruction.dims(), [1]);
     assert_eq!(losses.kl.dims(), [1]);
 
-    let empty = ValidatedTransitionBatch::try_from(TransitionDataInput::new(
+    let empty = validated_transitions(
+        config.action_schema(),
         BatchShape::new(1, 2, config.obs_dim(), config.action_dim()),
         vec![0.1, 0.2, 0.3, 0.4, 0.2, 0.3, 0.4, 0.5],
         vec![0.2, -0.1, -0.3, 0.4],
         vec![false, false],
-        Some(config.action_schema().clone()),
-        None,
-        None,
-        None,
-        None,
         TransitionMetadata::default(),
-    ))
-    .unwrap();
+    );
     let no_valid_rows = Some(ModelError::InvalidInput(
         "transition batch contains no valid rows",
     ));
@@ -724,41 +722,23 @@ fn strict_dynamics_masks_extreme_padding_and_honors_reset_boundaries() {
         key: NoiseKey::new(114),
         stream: StreamId::new(1),
     };
-    let make_batch = |observations: Vec<f32>,
-                      actions: Vec<f32>,
-                      valid: Vec<bool>,
-                      shape: BatchShape,
-                      metadata: TransitionMetadata| {
-        ValidatedTransitionBatch::try_from(TransitionDataInput::new(
-            shape,
-            observations,
-            actions,
-            valid,
-            Some(config.action_schema().clone()),
-            None,
-            None,
-            None,
-            None,
-            metadata,
-        ))
-        .unwrap()
-    };
-
     let padded_shape = BatchShape::new(1, 2, config.obs_dim(), config.action_dim());
     let common_obs = vec![0.1, -0.2, 0.3, -0.4];
     let common_actions = vec![0.2, -0.1];
-    let zeros_padded = make_batch(
+    let zeros_padded = validated_transitions(
+        config.action_schema(),
+        padded_shape,
         [common_obs.clone(), vec![0.0; 4]].concat(),
         [common_actions.clone(), vec![0.0; 2]].concat(),
         vec![true, false],
-        padded_shape,
         TransitionMetadata::default(),
     );
-    let extreme_padded = make_batch(
+    let extreme_padded = validated_transitions(
+        config.action_schema(),
+        padded_shape,
         [common_obs, vec![f32::MAX; 4]].concat(),
         [common_actions, vec![f32::MAX; 2]].concat(),
         vec![true, false],
-        padded_shape,
         TransitionMetadata::default(),
     );
     let zero_losses = model
@@ -822,11 +802,12 @@ fn strict_dynamics_masks_extreme_padding_and_honors_reset_boundaries() {
 
     let obs_a = vec![0.1, 0.2, -0.1, -0.2];
     let obs_b = vec![-0.3, 0.4, 0.2, -0.1];
-    let combined = make_batch(
+    let combined = validated_transitions(
+        config.action_schema(),
+        BatchShape::new(1, 2, config.obs_dim(), config.action_dim()),
         [obs_a.clone(), obs_b.clone()].concat(),
         vec![0.0; 4],
         vec![true, true],
-        BatchShape::new(1, 2, config.obs_dim(), config.action_dim()),
         TransitionMetadata::new(
             Some(vec![true, false]),
             Some(vec![false, false]),
@@ -835,11 +816,12 @@ fn strict_dynamics_masks_extreme_padding_and_honors_reset_boundaries() {
         ),
     );
     let independent = |observation: Vec<f32>, reset| {
-        make_batch(
+        validated_transitions(
+            config.action_schema(),
+            BatchShape::new(1, 1, config.obs_dim(), config.action_dim()),
             observation,
             vec![0.0; config.action_dim()],
             vec![true],
-            BatchShape::new(1, 1, config.obs_dim(), config.action_dim()),
             TransitionMetadata::new(
                 Some(vec![false]),
                 Some(vec![false]),
@@ -883,19 +865,14 @@ fn transition_feature_losses_ignore_nonfinite_padding_and_preserve_valid_gradien
     let model = config
         .build_model_with_init(&device, Init::Keyed(NoiseKey::new(115)))
         .unwrap();
-    let batch = ValidatedTransitionBatch::try_from(TransitionDataInput::new(
+    let batch = validated_transitions(
+        config.action_schema(),
         BatchShape::new(1, 2, config.obs_dim(), config.action_dim()),
         vec![0.1, -0.2, 0.3, -0.4, 0.0, 0.0, 0.0, 0.0],
         vec![0.2, -0.1, 0.0, 0.0],
         vec![true, false],
-        Some(config.action_schema().clone()),
-        None,
-        None,
-        None,
-        None,
         TransitionMetadata::default(),
-    ))
-    .unwrap();
+    );
     let valid_features = vec![0.1; config.feature_dim()];
     let noise = Noise::Keyed {
         key: NoiseKey::new(116),

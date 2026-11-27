@@ -1,7 +1,6 @@
-//! Two-hot value codec on an evenly spaced symlog grid. Scalar targets spread across neighboring
-//! bins. Distributions decode with `symexp` of the expected grid coordinate. The host-side codec
-//! is deterministic and uses no RNG. Callers compute differentiable cross-entropy from
-//! `log_softmax(logits)` and the encoded target.
+//! Deterministic host-side codec on an evenly spaced symlog grid. It spreads scalar targets across
+//! neighboring bins and decodes distributions with `symexp` of the expected grid coordinate.
+//! Compute differentiable cross-entropy from `log_softmax(logits)` and the encoded target.
 
 /// `symlog(x) = sign(x) * ln(|x| + 1)`, near-linear around zero and logarithmic in the tails.
 pub fn symlog(x: f32) -> f32 {
@@ -17,10 +16,7 @@ pub fn symexp(x: f32) -> f32 {
     x.signum() * x.abs().min(MAX_FINITE_INPUT).exp_m1()
 }
 
-/// Two-hot codec over `bins` evenly spaced symlog coordinates spanning `[-range, range]`.
-///
-/// `try_new` requires representable indices and coordinates and endpoints with finite inverse
-/// symlog. `new` panics if these conditions fail.
+/// Two-hot codec over evenly spaced symlog coordinates in `[-range, range]`.
 #[derive(Clone, Debug)]
 pub struct Twohot {
     coords: Vec<f32>,
@@ -80,19 +76,16 @@ pub(crate) fn validate_grid(bins: usize, range: f32) -> Result<(), TwohotError> 
 }
 
 impl Twohot {
-    /// Construct a codec over a representable, strictly increasing `f32` grid.
-    ///
-    /// `bins` must be in `2..=2^24`. `range` must be positive and finite, and the
-    /// resulting grid coordinates must be finite and strictly increasing. The
-    /// upper endpoint must have a finite inverse symlog. [`symexp`] saturates above `88.0`, so
-    /// coordinates beyond it (a `range` between `88.0` and the largest accepted value, about
-    /// `88.72`) all decode to `symexp(88.0)`.
+    /// Construct a codec with `2..=2^24` bins on a positive, finite `f32` range. Grid coordinates
+    /// must be finite and strictly increasing. The upper endpoint must have a finite inverse
+    /// symlog. [`symexp`] saturates above `88.0`. Accepted ranges above `88.0`, up to about
+    /// `88.72`, decode to `symexp(88.0)`.
     ///
     /// # Errors
     ///
     /// Returns [`TwohotError::InvalidBins`] when `bins` is outside `2..=2^24`.
-    /// Returns [`TwohotError::UnrepresentableGrid`] when `range` or the resulting
-    /// grid cannot be represented by the codec's `f32` arithmetic.
+    /// Returns [`TwohotError::UnrepresentableGrid`] when the range or grid cannot be represented
+    /// by the codec's `f32` arithmetic.
     pub fn try_new(bins: usize, range: f32) -> Result<Self, TwohotError> {
         validate_grid(bins, range)?;
         let lo = -range;
@@ -118,15 +111,14 @@ impl Twohot {
         self.coords.len()
     }
 
-    /// Encode a raw scalar target into a two-hot weight vector (length `bins`,
-    /// summing to 1) over the bins straddling `symlog(target)`. `out` must be
-    /// pre-zeroed. Targets outside the grid clamp to the edge bin.
+    /// Encode a raw target into a vector of length `bins` whose values sum to one over the bins
+    /// straddling `symlog(target)`. `out` must be pre-zeroed. Targets outside the grid clamp to an
+    /// edge bin.
     ///
     /// # Errors
     ///
-    /// Returns [`TwohotError::NonFiniteTarget`] for a NaN or infinite target and
-    /// [`TwohotError::OutputLength`] when `out` is not `bins` long; `out` is untouched in both
-    /// cases.
+    /// Returns [`TwohotError::NonFiniteTarget`] for non-finite targets or
+    /// [`TwohotError::OutputLength`] when `out` is not `bins` long. On error, `out` is untouched.
     pub fn encode_into(&self, target: f32, out: &mut [f32]) -> Result<(), TwohotError> {
         let n = self.coords.len();
         if out.len() != n {

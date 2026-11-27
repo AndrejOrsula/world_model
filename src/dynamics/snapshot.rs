@@ -60,30 +60,23 @@ impl Checkpoint {
     pub(crate) fn into_weights(self) -> Vec<u8> {
         self.weights
     }
-    /// JSON manifest with model configuration, tensor specs, digest, and producer provenance.
     pub fn manifest_json(&self) -> &str {
         &self.manifest
     }
-    /// `SafeTensors` weights payload described by the manifest.
     pub fn weights(&self) -> &[u8] {
         &self.weights
     }
-    /// Validate manifest and weights using [`SnapshotLimits::default`].
-    ///
-    /// Returns [`SnapshotError`] for malformed or unsupported data, metadata or digest mismatch,
-    /// or format and payload limits (including the default weights limit).
-    /// SHA-256 checks payload integrity against the manifest digest. A trusted source is required
-    /// to establish authenticity.
+    /// Validate manifest and weights using [`SnapshotLimits::default`]. See
+    /// [`Self::from_parts_with_limits`] for validation errors and integrity details.
     pub fn from_parts(manifest: String, weights: Vec<u8>) -> Result<Self, SnapshotError> {
         Self::from_parts_with_limits(manifest, weights, SnapshotLimits::default())
     }
     /// Validate manifest and weights with caller-supplied limits.
     ///
     /// Returns [`SnapshotError`] for malformed or unsupported data, metadata or digest mismatch,
-    /// or format and payload limits. `limits.max_weights_bytes` bounds weights. Manifest and tensor
-    /// structure retain format-defined limits.
-    /// SHA-256 checks payload integrity against the manifest digest. A trusted source is required
-    /// to establish authenticity.
+    /// or limit violations. `limits.max_weights_bytes` bounds weights. Manifest and tensor
+    /// structure retain format limits. SHA-256 checks integrity. Use a trusted source for
+    /// authenticity.
     pub fn from_parts_with_limits(
         manifest: String,
         weights: Vec<u8>,
@@ -96,12 +89,11 @@ impl Checkpoint {
 
 #[cfg(all(feature = "training", feature = "checkpoint"))]
 impl TrainerCheckpoint {
-    /// JSON manifest bound to inference weights by manifest digest and model revision. It records
-    /// the recipe, optimizer metadata, fit steps, and optional keyed RNG state.
+    /// JSON manifest bound to inference weights by digest and model revision, recording the recipe,
+    /// optimizer metadata, fit steps, and optional keyed RNG state.
     pub fn manifest_json(&self) -> &str {
         &self.manifest
     }
-    /// Serialized optimizer record described by the manifest.
     pub fn optimizer_bytes(&self) -> &[u8] {
         &self.optimizer
     }
@@ -110,10 +102,9 @@ impl TrainerCheckpoint {
     }
     /// Validate trainer manifest and optimizer payload with supplied limits.
     ///
-    /// Returns [`SnapshotError`] for malformed or unsupported data, payload mismatch, or limits.
-    /// `limits.max_optimizer_bytes` bounds the payload. Manifest size has a format-defined limit.
-    /// SHA-256 checks payload integrity against the manifest digest. A trusted source is required
-    /// to establish authenticity.
+    /// Returns [`SnapshotError`] for malformed or unsupported data, payload mismatch, or limit
+    /// violations. `limits.max_optimizer_bytes` bounds the payload. Manifest size has a format
+    /// limit. SHA-256 checks integrity. Use a trusted source for authenticity.
     pub fn from_parts(
         manifest: String,
         optimizer: Vec<u8>,
@@ -169,8 +160,8 @@ pub(crate) struct ConfigV1 {
     action_schema: ActionSchemaV1,
     #[serde(deserialize_with = "codec::required_option")]
     pixel: Option<(usize, usize, usize)>,
-    /// Omitted for the vector and pixel encoders, so their manifests keep their bytes; when
-    /// present it must be a non-empty array (`null` is rejected: one canonical form).
+    /// Omitted for vector and pixel encoders to preserve manifest bytes. If present, must be a
+    /// non-empty array. `null` is rejected to keep one canonical form.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -485,11 +476,9 @@ pub(crate) fn semantic_identity(config: &ConfigV1) -> String {
     codec::hex(&Sha256::digest(fields.manifest_json_v1().as_bytes()))
 }
 
-/// The inference checkpoint of a model's freshly serialized `weights`. The payload is parsed and
-/// checked once, under the default limits, and the manifest is encoded from that parse; the
-/// manifest then gets every check of [`Checkpoint::from_parts`] except the payload comparisons,
-/// which hold by construction, so the payload is not parsed again. Public ingestion through
-/// `from_parts` keeps the full validation.
+/// Build an inference checkpoint from serialized weights. Validate and parse the payload once,
+/// then encode the manifest from its specs and digest. Validate manifest metadata without parsing
+/// the payload again; public ingestion through [`Checkpoint::from_parts`] checks it fully.
 #[cfg(feature = "checkpoint")]
 pub(crate) fn inference_checkpoint(
     revision: u128,
@@ -507,8 +496,7 @@ pub(crate) fn inference_checkpoint(
     Ok(Checkpoint { manifest, weights })
 }
 
-/// Encode the inference manifest of a payload whose name-sorted F32 tensor `specs` and SHA-256
-/// `weights_sha256` the caller took from one checked parse.
+/// Encode a manifest from name-sorted F32 tensor specs and a SHA-256 digest from one checked parse.
 #[cfg(feature = "checkpoint")]
 fn encode_inference_manifest(
     revision: u128,
@@ -963,8 +951,6 @@ mod tests {
         (value, super::WEIGHT_PARSES.with(Cell::get) - before)
     }
 
-    /// A save parses its serialized weights once, while public ingestion of the saved
-    /// parts still parses and checks them.
     #[test]
     fn save_parses_the_weights_once_and_ingestion_still_checks_them() {
         let device = Device::flex();
@@ -983,9 +969,7 @@ mod tests {
         assert_eq!(parsed.weights(), checkpoint.weights());
     }
 
-    /// `Checkpoint::from_parts` keeps its full validation after the save path stopped
-    /// re-parsing: each malformed variant of a saved checkpoint fails with the error it failed
-    /// with before, the resolved configuration's included.
+    /// Public ingestion fully validates malformed saved checkpoints.
     #[test]
     fn from_parts_rejects_each_malformed_variant_of_a_saved_checkpoint() {
         let device = Device::flex();
@@ -1320,7 +1304,6 @@ mod tests {
         versions
     }
 
-    /// Inference ingestion accepts every listed producer version and no other string.
     #[test]
     fn inference_ingestion_accepts_exactly_the_listed_burn_versions() {
         assert_eq!(
@@ -1357,9 +1340,7 @@ mod tests {
         }
     }
 
-    /// Trainer ingestion stays exact, because `burnpack` has no cross-version guarantee: it
-    /// accepts `BURN_VERSION` and refuses every other version, inference-only list entries
-    /// included.
+    /// Trainer ingestion accepts only [`BURN_VERSION`]; burnpack has no cross-version guarantee.
     #[cfg(feature = "training")]
     #[test]
     fn trainer_ingestion_accepts_only_the_exact_burn_version() {

@@ -720,7 +720,7 @@ def build(out_dir: Path, *, wasm_bindgen: Path | None = None, allow_download: bo
         subprocess.run(_wasm_bindgen_command(tool, pkg, wasm), cwd=ROOT, env=env, check=True)
         _copy_declared(stage)
         # wasm-bindgen can produce additional helper files when crate features change. Refuse them
-        # rather than silently publishing artifacts outside this package's declared surface.
+        # instead of publishing files outside this package's declared outputs.
         produced = {path.name for path in pkg.iterdir()}
         if produced != {"world_model_web.js", "world_model_web_bg.wasm"}:
             raise BuildError(f"unexpected wasm-bindgen output set: {sorted(produced)}")

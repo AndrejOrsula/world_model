@@ -1,5 +1,5 @@
-//! Bounded open-loop forecasts from a posterior. It returns mean-field probabilities ([`Forecast`])
-//! or sampled particles ([`SampledForecast`]), limited by [`ForecastLimits`].
+//! Bounded open-loop forecasts from a posterior. The outputs are mean-field probabilities
+//! ([`Forecast`]) or sampled particles ([`SampledForecast`]), limited by [`ForecastLimits`].
 
 use std::mem::size_of;
 use std::num::NonZeroUsize;
@@ -12,7 +12,7 @@ use super::noise::{Noise, NoisePurpose};
 use crate::distributions;
 use crate::error::ModelError;
 
-/// Caller-supplied forecast limits.
+/// Caller-supplied forecast limits for horizon, particles and output bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 #[allow(
@@ -47,8 +47,8 @@ impl ForecastLimits {
     }
 
     /// Methods without `_with_limits` allow any horizon or particle count and cap outputs at
-    /// `isize::MAX` bytes. This checks addressability. Use `_with_limits` to set workload budgets
-    /// for untrusted requests.
+    /// `isize::MAX` bytes for addressability. Use `_with_limits` to cap work for untrusted
+    /// requests.
     #[must_use]
     pub const fn addressable() -> Self {
         Self {
@@ -333,7 +333,6 @@ fn forecast_step(from_step: u64, offset: usize) -> Result<u64, ModelError> {
         })
 }
 
-/// Reject `value` above `limit` with bound name `what`.
 const fn within(value: usize, limit: usize, what: &'static str) -> Result<(), ModelError> {
     if value > limit {
         return Err(ModelError::Limit { what });

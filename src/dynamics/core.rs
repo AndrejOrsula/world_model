@@ -1,9 +1,9 @@
 //! Dynamics model network and shared teacher-forced loss passes.
 //!
 //! [`Dynamics`] combines a deterministic GRU state `h` with grouped-categorical latent `z`. The
-//! prior predicts from `h`, and the posterior from `h` and encoded observations. Decoder, reward
-//! and continuation heads read `[h, z]` or `[h, z, a]`. [`teacher_forced`] serves sequence losses.
-//! [`reconstruction_kl`] serves the transition objective with padding and episode resets.
+//! prior predicts from `h`, the posterior from `h` and encoded observations, and the heads from
+//! `[h, z]` or `[h, z, a]`. [`teacher_forced`] computes sequence losses. [`reconstruction_kl`]
+//! handles transition batches with padding and episode resets.
 //!
 //! Every dynamics model recursion starts at `h_0 = 0`. It reads the first posterior at zero, then
 //! advances `h_{t+1} = GRU(z_t, a_t; h_t)`. This applies to
@@ -246,7 +246,6 @@ impl Dynamics {
         })
     }
 
-    /// Validate the raw constructor configuration before any parameter exists.
     fn check(config: &DynamicsConfig) -> Result<CheckedWidths, ConfigError> {
         config.check_positive_dimensions("must be nonzero")?;
         let widths = CheckedWidths::new(config)?;
@@ -751,8 +750,7 @@ fn teacher_pass(
         features,
     } = inputs;
     let [batch, steps, _] = observations.dims();
-    // `h_0 = 0`: the first posterior is read at the ZERO recurrent state, matching every acting /
-    // imagination recursion in the crate (see the module's start-state convention).
+    // Read the first posterior at `h_0 = 0`, matching acting and imagination recursions.
     let mut h = Tensor::<2>::zeros([batch, config.hidden], device);
     let mut recon = Tensor::<1>::zeros([1], device);
     let mut kl = Tensor::<1>::zeros([1], device);
@@ -803,8 +801,8 @@ fn teacher_pass(
             ) * mask_t.clone())
             .sum();
 
-        // Advance to `h_{t+1} = GRU(z_t, a_t; h_t)` for the NEXT step's posterior. Skipped on the
-        // final step, which has no reader — the pass applies the GRU exactly `steps - 1` times.
+        // Advance to `h_{t+1} = GRU([z_t, a_t], h_t)` for the next posterior. Skip the final step,
+        // so the GRU runs exactly `steps - 1` times.
         if t + 1 < steps {
             let gru_in = append_action(z, action_t);
             h = match policy {
@@ -898,7 +896,6 @@ pub(crate) fn reconstruction_kl(
     ))
 }
 
-/// The checked `groups * classes` latent width of a sequence call.
 pub(crate) fn latent_width(config: &DynamicsConfig) -> Result<usize, ModelError> {
     config
         .latent_dim()

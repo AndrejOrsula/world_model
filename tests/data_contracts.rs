@@ -37,6 +37,26 @@ fn input(
     )
 }
 
+fn continuation_input(
+    valid: Vec<bool>,
+    target: f32,
+    convention: Option<ContinuationConvention>,
+    metadata: TransitionMetadata,
+) -> TransitionDataInput {
+    TransitionDataInput::new(
+        BatchShape::new(1, 3, 2, 1),
+        vec![0.0; 6],
+        vec![0.0; 3],
+        valid,
+        Some(schema()),
+        None,
+        None,
+        Some(PackedTargetBlock::new(vec![0], 1, vec![target])),
+        convention,
+        metadata,
+    )
+}
+
 #[test]
 fn sparse_reward_does_not_require_successor_and_boundary_metadata_is_atomic() {
     let reward_only = PackedTargetBlock::new(vec![0], 1, vec![2.5]);
@@ -154,29 +174,17 @@ fn continuation_targets_require_and_follow_declared_truncation_convention() {
         None,
     );
     let valid = vec![true, true, false];
-    let matching = TransitionDataInput::new(
-        BatchShape::new(1, 3, 2, 1),
-        vec![0.0; 6],
-        vec![0.0; 3],
+    let matching = continuation_input(
         valid.clone(),
-        Some(schema()),
-        None,
-        None,
-        Some(PackedTargetBlock::new(vec![0], 1, vec![1.0])),
+        1.0,
         Some(ContinuationConvention::BootstrapAtTruncation),
         metadata.clone(),
     );
     assert!(ValidatedTransitionBatch::try_from(matching).is_ok());
 
-    let mismatch = TransitionDataInput::new(
-        BatchShape::new(1, 3, 2, 1),
-        vec![0.0; 6],
-        vec![0.0; 3],
+    let mismatch = continuation_input(
         valid.clone(),
-        Some(schema()),
-        None,
-        None,
-        Some(PackedTargetBlock::new(vec![0], 1, vec![0.0])),
+        0.0,
         Some(ContinuationConvention::BootstrapAtTruncation),
         metadata.clone(),
     );
@@ -188,18 +196,7 @@ fn continuation_targets_require_and_follow_declared_truncation_convention() {
         })
     ));
 
-    let no_convention = TransitionDataInput::new(
-        BatchShape::new(1, 3, 2, 1),
-        vec![0.0; 6],
-        vec![0.0; 3],
-        valid,
-        Some(schema()),
-        None,
-        None,
-        Some(PackedTargetBlock::new(vec![0], 1, vec![1.0])),
-        None,
-        metadata,
-    );
+    let no_convention = continuation_input(valid, 1.0, None, metadata);
     assert!(matches!(
         ValidatedTransitionBatch::try_from(no_convention),
         Err(DataError::InvalidValue {
@@ -363,15 +360,9 @@ fn host_ingress_accepts_one_hot_and_names_exact_boundary_errors() {
         })
     ));
 
-    let no_convention = TransitionDataInput::new(
-        BatchShape::new(1, 3, 2, 1),
-        vec![0.0; 6],
-        vec![0.0; 3],
+    let no_convention = continuation_input(
         vec![true, true, false],
-        Some(schema()),
-        None,
-        None,
-        Some(PackedTargetBlock::new(vec![0], 1, vec![1.0])),
+        1.0,
         None,
         TransitionMetadata::default(),
     );

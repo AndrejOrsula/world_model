@@ -91,15 +91,14 @@ impl Recipe {
         self.learning_rate = learning_rate;
         Ok(self)
     }
-    /// Return the objective used to compute the KL term.
     pub fn objective(&self) -> Objective {
         self.objective
     }
-    /// Return the stable recipe name used by trainer checkpoints.
+    /// Stable recipe name stored in trainer checkpoints.
     pub fn recipe_name(&self) -> &'static str {
         RECIPE_NAME
     }
-    /// Return the recipe format version used by trainer checkpoints.
+    /// Recipe format version stored in trainer checkpoints.
     pub fn recipe_version(&self) -> u32 {
         RECIPE_VERSION
     }
@@ -154,11 +153,9 @@ impl Default for Recipe {
     }
 }
 
-/// Owns a dynamics model, optimizer, [`Recipe`], and successful-step count.
-///
-/// Recipe and objective are separate from model identity. Requires an autodiff device. Access the
-/// model with [`Self::model`] and step count with [`Self::fit_steps`]. [`Self::into_parts`] returns
-/// the model and opaque optimizer state.
+/// Fits a dynamics model on an autodiff device. Its [`Recipe`] and objective are separate from
+/// model identity. [`Self::model`] borrows the model. [`Self::fit_steps`] counts successful
+/// updates. [`Self::into_parts`] returns the model and opaque optimizer state.
 pub struct Fitter {
     model: Model,
     recipe: Recipe,
@@ -298,7 +295,6 @@ impl Fitter {
             fit_steps: 0,
         })
     }
-    /// Borrow this fitter's inference model.
     pub fn model(&self) -> &Model {
         &self.model
     }
@@ -318,12 +314,10 @@ impl Fitter {
 
     /// Check the weighted total before backward or optimizer mutation.
     ///
-    /// Non-finite totals return [`FitError::NonFiniteTotal`]. Readback failures return
-    /// [`FitError::Readback`]. Malformed scalars return [`FitError::Data`]. These errors leave
+    /// [`FitError::NonFiniteTotal`], [`FitError::Readback`], and [`FitError::Data`] leave
     /// parameters, optimizer, step count, and revision unchanged. Panics propagate. After backward
-    /// or optimizer execution starts, failures may leave parameters or optimizer state changed.
-    /// Gradients and updated weights may still be non-finite after a finite loss.
-    /// Requires backend support for synchronous readback.
+    /// starts, failures may change parameters or optimizer state. Gradients and updated weights can
+    /// be non-finite even after a finite loss. Requires synchronous backend readback.
     pub fn step_checked(
         &mut self,
         batch: &ValidatedTransitionBatch,
@@ -333,11 +327,9 @@ impl Fitter {
         self.step_prepared(&batch, noise)
     }
 
-    /// Run [`Self::step`] on a batch uploaded once with [`Model::prepare_transitions`] through
-    /// [`Self::model`], avoiding repeated device copies across epochs.
-    /// The same `Noise::Keyed` input yields the same update bit for bit. `Noise::Compat` draws from
-    /// the backend global RNG, so updates may differ. Uses [`Self::step_checked`]'s synchronous
-    /// error contract.
+    /// Run [`Self::step`] on a batch uploaded once with [`Model::prepare_transitions`], avoiding
+    /// repeated device copies across epochs. Uses [`Self::step_checked`]'s synchronous error
+    /// contract.
     pub fn step_prepared(
         &mut self,
         batch: &PreparedTransitions,
@@ -351,15 +343,12 @@ impl Fitter {
 
     /// Checked update for backends with asynchronous-only weighted-total readback, such as WebGPU.
     ///
-    /// Browser WebGPU tests cover inference and readbacks; optimizer updates are untested there,
-    /// and the Web demo performs training on Flex.
-    ///
-    /// Errors follow [`Self::step_checked`]. Dropping before polling leaves fitter state unchanged.
-    /// Dropping while readback is pending leaves parameters, optimizer, step count, and revision
-    /// unchanged. Device work already dispatched and RNG draws remain consumed. After finite
-    /// readback, backward, optimizer execution, and progress publication run without another await.
-    /// Failures in that phase may leave parameters or optimizer state changed.
-    /// [`FitOutcome::loss_report`] performs separate readbacks for the individual losses.
+    /// WebGPU tests cover inference and readbacks; optimizer updates are untested there.
+    /// The Web demo trains on Flex. Dropping before polling or while readback is pending
+    /// leaves fitter state unchanged. Dispatched device work and RNG draws remain consumed. After
+    /// finite readback, backward, optimizer execution, and step publication run without another
+    /// await. Failures may partially change state. Errors otherwise follow [`Self::step_checked`].
+    /// [`FitOutcome::loss_report`] reads individual losses separately.
     pub async fn step_checked_async(
         &mut self,
         batch: &ValidatedTransitionBatch,
@@ -380,8 +369,7 @@ impl Fitter {
             .await
     }
 
-    // Operation-specific seam for device readback: tests can hold the external read pending or
-    // return Burn's execution errors without substituting the model or optimizer.
+    // Inject the readback future in tests.
     async fn step_prepared_with_readback<F>(
         &mut self,
         batch: &PreparedTransitions,
@@ -889,7 +877,7 @@ mod checked_readback_tests {
         }
     }
 
-    // Public checkpoint parts expose weights, populated Adam state, progress and revision.
+    // Capture weights, optimizer state, progress, and revision.
     fn state(fitter: &Fitter) -> (Vec<u8>, Vec<u8>, String, WeightRevision, u64) {
         let (inference, trainer) = fitter.save_trainer(None).expect("test trainer saves");
         (
@@ -950,8 +938,7 @@ mod checked_readback_tests {
         let (mut fitter, batch) = setup();
         let before = state(&fitter);
         let mut context = Context::from_waker(Waker::noop());
-        // Flex's readback always returns Ok; inject each of Burn's real execution-error kinds
-        // at the external readback boundary, without replacing the model or optimizer.
+        // Flex reads always succeed here, so inject each execution error.
         for error in [
             ExecutionError::generic("readback failed"),
             ExecutionError::with_context("device execution failed"),

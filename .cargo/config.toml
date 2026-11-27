@@ -1,7 +1,4 @@
-# Burn seeds Flex through one process-global RNG, and several tests reseed it and then compare the
-# draws that follow (for example `tests/recorded_oracles/` and `tests/api.rs`), so the tests in one
-# binary must not run concurrently. CI and the aarch64 lane pass `--test-threads=1`; this makes a
-# plain `cargo test` in this workspace serial too. An explicit `--test-threads`, or a
-# `RUST_TEST_THREADS` already set in the environment, still wins.
+# Flex tests reseed a shared RNG, so run them serially. The environment or
+# `--test-threads` can override this default.
 [env]
 RUST_TEST_THREADS = "1"
