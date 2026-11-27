@@ -315,7 +315,7 @@ fn parse_safetensors(bytes: &[u8]) -> Result<SafeTensors<'_>, SnapshotError> {
 
 #[cfg(all(test, feature = "checkpoint"))]
 thread_local! {
-    /// `SafeTensors` payload parses on this thread, so a test can count one save's.
+    /// Number of SafeTensors decodes on the current test thread.
     pub(crate) static WEIGHT_PARSES: Cell<usize> = const { Cell::new(0) };
 }
 

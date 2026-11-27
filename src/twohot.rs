@@ -1,6 +1,6 @@
-//! Deterministic host-side codec on an evenly spaced symlog grid. It spreads scalar targets across
-//! neighboring bins and decodes distributions with `symexp` of the expected grid coordinate.
-//! Compute differentiable cross-entropy from `log_softmax(logits)` and the encoded target.
+//! Deterministic host-side codec on an evenly spaced symlog grid. Targets interpolate across
+//! neighboring bins; decoding applies `symexp` to the expected coordinate. Encoded targets support
+//! differentiable cross-entropy with `log_softmax(logits)`.
 
 /// `symlog(x) = sign(x) * ln(|x| + 1)`, near-linear around zero and logarithmic in the tails.
 pub fn symlog(x: f32) -> f32 {

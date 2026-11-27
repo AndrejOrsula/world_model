@@ -50,7 +50,7 @@ sha2 = { version = "0.11.1", optional = true }
 [workspace]
 resolver = "3"
 
-# Shared lint baseline with local entries.
+# Workspace lint baseline with local exceptions.
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_debug_implementations = "warn"

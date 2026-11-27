@@ -137,7 +137,8 @@ impl Model {
         let mask = Tensor::from_data(TensorData::new(batch.mask().to_vec(), [n, t]), &device);
         // Binary mask count is exact and matches an f32 device sum through 2^24 rows.
         let valid = (batch.mask().iter().filter(|value| **value == 1.0).count() as f32).max(1.0);
-        // Compat keeps Oniro's Rand conversion; Keyed uses the crate's 23-bit transform.
+        // Compatibility mode keeps the legacy Rand conversion; Keyed uses the
+        // crate's 23-bit transform.
         let mut source = crate::dynamics::noise::sequence_rng(noise);
         let config = self.shape.resolved.legacy(objective);
         let (reconstruction, kl) = crate::dynamics::core::sequence_reconstruction_kl(

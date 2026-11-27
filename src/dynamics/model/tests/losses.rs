@@ -161,7 +161,7 @@ fn sequence_objective_matches_raw_sequence_terms_and_parameter_gradients() {
     assert_eq!(stable_result, raw_result);
 }
 
-/// Fixed-input reference outputs for public legacy-batch `losses` and `losses_with_features` on a
+/// Recorded reference outputs for public legacy-batch `losses` and `losses_with_features` on a
 /// keyed model under `Noise::Keyed`, at `T = 1` and `T = 2` with a masked tail, pinning
 /// the reconstruction and KL bits and, with `training`, every parameter and input gradient.
 /// Recorded before the trimmed teacher-forced core replaced the two-pass legacy route.
@@ -578,9 +578,7 @@ fn changing_objective_does_not_invalidate_a_carry() {
     assert_eq!(next.revision(), model.revision());
 }
 
-/// `losses` uploads the observations once, encodes them in one pass and reuses the
-/// upload as reconstruction targets; on an autodiff device it equals the public attached-feature
-/// path over the same flattened encoding in loss and in every parameter gradient, bit for bit.
+/// Reusing the observation encoding preserves loss and gradient bits on autodiff.
 #[cfg(feature = "training")]
 #[test]
 fn losses_equal_attached_flattened_features_in_value_and_gradient() {
@@ -754,8 +752,8 @@ fn legacy_batch_losses_match_the_recorded_oracle() {
 fn legacy_batch_gradients_match_the_recorded_oracle() {
     let report = legacy_batch_oracle(&Device::flex().autodiff());
     println!("{report}");
-    // The T=2 `losses` digest was re-recorded for single-pass encoding: its one flattened encoder
-    // pass reassociates the encoder weight gradient while the losses keep their bits; the
+    // The T=2 `losses` digest reflects how one flattened encoder pass
+    // reassociates the encoder weight gradient while the losses keep their bits; the
     // attached-features rows, encoded outside the loss, are unchanged.
     golden::assert_report(
         "legacy batch gradients",

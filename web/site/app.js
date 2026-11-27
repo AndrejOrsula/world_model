@@ -103,8 +103,8 @@ function setStatus(state, message) {
 function statusFromWorker(status) {
   if (!status || typeof status !== "object") return;
   lastStatus = status;
-  if (status.state === "loading") setStatus("loading", status.message || "Loading model…");
-  else if (status.state === "ready") setStatus("ready", status.message || "Model ready.");
+  if (status.state === "loading") setStatus("loading", status.message || "Loading…");
+  else if (status.state === "ready") setStatus("ready", status.message || "Ready.");
   else if (status.state === "training") setStatus("training", status.message || "Training…");
   else if (status.state === "error") setStatus("error", status.message || "Model unavailable.");
   if (["ready", "training"].includes(status.state) && typeof status.trained === "boolean") {
@@ -175,13 +175,13 @@ function render() {
     el.persistence.textContent = format(baseline, 3);
     el.errorSummary.textContent = errors ? `${forecastResult.horizon} steps` : "No error data";
     chartDescription.textContent = errors
-      ? `Mean Euclidean error across three paths, using position (m) and velocity (m/s). Step ${forecastResult.horizon}, model ${format(errors.model.at(-1), 3)}, fixed-start persistence ${format(errors.persistence.at(-1), 3)}.`
+      ? `Mean state error across three paths (position m, velocity m/s). Step ${forecastResult.horizon}: forecast ${format(errors.model.at(-1), 3)}, persistence ${format(errors.persistence.at(-1), 3)}.`
       : "No usable state-error data.";
     el.metricFootnote.textContent = forecastResult.trained ? "" : "Untrained model with fresh weights.";
     setModelStatus(forecastResult.trained, forecastResult.updates);
     setReady(Boolean(client) && el.status.dataset.state !== "error");
   } else {
-    chartDescription.textContent = "Mean Euclidean error over three paths, using position (m) and velocity (m/s). Persistence holds the start fixed.";
+    chartDescription.textContent = "Mean state error across three paths (position m, velocity m/s). Persistence holds the start fixed.";
   }
 }
 
@@ -214,8 +214,8 @@ async function connect() {
   render();
   setReady(false);
   el.arenaEmpty.hidden = false;
-  el.arenaEmpty.lastElementChild.textContent = "Preparing gantry…";
-  setStatus("loading", "Loading model…");
+  el.arenaEmpty.lastElementChild.textContent = "Loading gantry…";
+  setStatus("loading", "Loading…");
   try {
     const { createClient } = await import("./client.js");
     if (myGeneration !== generation) return;
@@ -223,7 +223,7 @@ async function connect() {
     client = nextClient;
     await nextClient.ready;
     if (myGeneration !== generation) { nextClient.dispose(); return; }
-    if (lastStatus?.state !== "error") setStatus("ready", "Model ready.");
+    if (lastStatus?.state !== "error") setStatus("ready", "Ready.");
     setReady(true);
     el.arenaEmpty.hidden = true;
     await requestForecast();
@@ -247,9 +247,9 @@ async function requestForecast() {
   setReady(false);
   el.run.querySelector("span:first-child").textContent = "Forecasting…";
   el.arenaEmpty.hidden = false;
-  el.arenaEmpty.lastElementChild.textContent = "Forecasting paths…";
+  el.arenaEmpty.lastElementChild.textContent = "Running…";
   setStatus("loading", "Forecasting…");
-  if (forecastResult) el.runHint.textContent = "Updating. Last forecast shown.";
+  if (forecastResult) el.runHint.textContent = "Previous forecast shown.";
   try {
     const result = await client.forecast(request);
     if (myGeneration !== generation) return;
@@ -274,7 +274,7 @@ async function requestForecast() {
   } finally {
     if (myGeneration === generation) {
       busy = false;
-      el.run.querySelector("span:first-child").textContent = "Run forecast";
+      el.run.querySelector("span:first-child").textContent = "Forecast";
       setReady(Boolean(client) && el.status.dataset.state !== "error");
       if (myRevision !== scenarioRevision && el.status.dataset.state !== "error") requestTimer = setTimeout(requestForecast, 0);
     }
@@ -303,7 +303,7 @@ function scheduleForecast() {
   if (client && forecastResult) {
     el.share.disabled = true;
     el.export.disabled = true;
-    el.runHint.textContent = "Scenario changed. Last forecast shown.";
+    el.runHint.textContent = "Previous forecast shown.";
   }
   if (!client || busy || el.status.dataset.state === "error") return;
   requestTimer = setTimeout(() => requestForecast(), 170);

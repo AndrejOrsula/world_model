@@ -57,7 +57,7 @@ async function starterBytes() {
 }
 
 async function createLab(loadStarter = true) {
-  status("loading", "Loading model…");
+  status("loading", "Loading…");
   const wasm = await import("./pkg/world_model_web.js");
   if (typeof wasm.default === "function") {
     await wasm.default(new URL("./pkg/world_model_web_bg.wasm", import.meta.url));
@@ -76,7 +76,7 @@ async function createLab(loadStarter = true) {
   lab = next;
   trained = Boolean(description.trained);
   updates = Number.isInteger(description.updates) ? description.updates : 0;
-  status("ready", "Model ready.");
+  status("ready", "Ready.");
 }
 
 function sendCanceled(message, reason = "canceled") {

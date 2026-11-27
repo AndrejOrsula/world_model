@@ -1,5 +1,5 @@
-//! Host-side metrics for finite prediction/target pairs. Callers handle dataset splitting,
-//! normalization, horizon aggregation, and acceptance policy.
+//! Host-side metrics for finite prediction/target pairs; callers own dataset splitting,
+//! normalization, horizon aggregation and acceptance policy.
 
 use std::error::Error;
 use std::fmt;

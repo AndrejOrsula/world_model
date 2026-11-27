@@ -43,7 +43,7 @@ const MACHINE = {
   light: { plate: "#eef1ee", rail: "#93a09c", beam: "#6f7d79", stop: "#a94742", grid: "rgba(38,54,56,.08)", envelope: "rgba(38,54,56,.32)", head: "#263638", payload: "#9a6a2c" },
 };
 
-/** Fixed top-down projection of the machine: the workspace never rescales between forecasts. */
+/** Fixed top-down projection; forecasts share one workspace scale. */
 function project(width, height) {
   const spanX = 2 * (TRAVEL[0] + MARGIN);
   const spanY = 2 * (TRAVEL[1] + MARGIN);
@@ -190,7 +190,7 @@ function chartPath(values, max, x0, y0, width, height) {
   }).join(" ");
 }
 
-/** Error curves aggregate worker state-vector error and a baseline that holds the initial state fixed. */
+/** Plot mean state error against fixed-start persistence. */
 export function drawErrorChart(svg, result) {
   const modelPath = svg.querySelector("#model-path");
   const persistencePath = svg.querySelector("#persistence-path");

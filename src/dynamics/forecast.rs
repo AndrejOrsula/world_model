@@ -1,5 +1,5 @@
-//! Bounded open-loop forecasts from a posterior. The outputs are mean-field probabilities
-//! ([`Forecast`]) or sampled particles ([`SampledForecast`]), limited by [`ForecastLimits`].
+//! Bounded open-loop forecasts return mean-field probabilities ([`Forecast`]) or sampled particles
+//! ([`SampledForecast`]), limited by [`ForecastLimits`].
 
 use std::mem::size_of;
 use std::num::NonZeroUsize;

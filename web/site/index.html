@@ -26,13 +26,13 @@
     <section class="intro" aria-labelledby="page-title">
       <div class="intro-copy">
         <h1 id="page-title">Gantry <span>forecasts</span></h1>
-        <p class="intro-lede">Change controls to compare paths.</p>
+        <p class="intro-lede">Compare paths.</p>
       </div>
     </section>
 
     <div class="status-line" id="model-status" role="status" aria-live="polite" data-state="loading">
       <span class="status-indicator" aria-hidden="true"></span>
-      <span id="status-copy">Loading model…</span>
+      <span id="status-copy">Loading…</span>
       <button id="retry-button" class="text-button" type="button" hidden>Try again</button>
     </div>
 
@@ -40,20 +40,20 @@
       <div class="left-column">
         <section class="panel arena-panel" aria-labelledby="arena-title">
           <div class="panel-heading">
-            <h2 id="arena-title">Forecast paths</h2>
-            <button type="button" class="quiet-button" id="reset-view">Reset view <span aria-hidden="true">↺</span></button>
+            <h2 id="arena-title">Paths</h2>
+            <button type="button" class="quiet-button" id="reset-view">Reset <span aria-hidden="true">↺</span></button>
           </div>
           <div class="arena-frame" id="arena-frame">
-            <canvas id="arena" aria-describedby="arena-description" aria-label="Dashed forecasts and solid simulated paths.">Your browser does not support canvas.</canvas>
+            <canvas id="arena" aria-describedby="arena-description" aria-label="Dashed forecasts; solid simulator paths.">Your browser does not support canvas.</canvas>
             <p class="sr-only" id="arena-description">Use the timeline to compare positions.</p>
-            <div class="arena-empty" id="arena-empty"><span class="loader-mark" aria-hidden="true"></span><span>Preparing gantry…</span></div>
+            <div class="arena-empty" id="arena-empty"><span class="loader-mark" aria-hidden="true"></span><span>Loading gantry…</span></div>
             <div class="arena-axis axis-x" aria-hidden="true">x</div><div class="arena-axis axis-y" aria-hidden="true">y</div>
             <div class="arena-stamp"><span class="stamp-pulse"></span><span id="arena-tick">T+0.00 s</span></div>
           </div>
           <div class="legend" aria-label="Path legend">
             <span><i class="legend-dot observed-key" aria-hidden="true"></i>Start</span>
-            <span><i class="legend-line predicted" aria-hidden="true"></i>Model prediction</span>
-            <span><i class="legend-line truth" aria-hidden="true"></i>Simulator path</span>
+            <span><i class="legend-line predicted" aria-hidden="true"></i>Forecast</span>
+            <span><i class="legend-line truth" aria-hidden="true"></i>Simulation</span>
             <span><i class="legend-dot coast-key" aria-hidden="true"></i>Motors off</span><span><i class="legend-dot command-key" aria-hidden="true"></i>Command</span><span><i class="legend-dot brake-key" aria-hidden="true"></i>Brake</span>
           </div>
           <div class="timeline">
@@ -68,32 +68,32 @@
 
         <section class="panel error-panel" aria-labelledby="error-title">
           <div class="panel-heading compact-heading">
-            <h2 id="error-title">Prediction error</h2>
+            <h2 id="error-title">Error</h2>
             <span class="metric-chip" id="error-summary"></span>
           </div>
           <div class="chart-wrap">
             <svg id="error-chart" viewBox="0 0 720 190" role="img" aria-labelledby="chart-title chart-description" preserveAspectRatio="none">
-              <title id="chart-title">State error by step</title><desc id="chart-description">Mean Euclidean error over three paths, using position (m) and velocity (m/s). Persistence holds the start fixed.</desc>
+              <title id="chart-title">State error by step</title><desc id="chart-description">Mean state error across three paths. Position in m, velocity in m/s; persistence holds the start fixed.</desc>
               <g class="chart-grid" aria-hidden="true"><path d="M48 24H704M48 60H704M48 96H704M48 132H704M48 168H704"></path><path d="M48 24V168M212 24V168M376 24V168M540 24V168M704 24V168"></path></g>
               <g class="chart-labels" aria-hidden="true"><text x="8" y="28">error</text><text id="error-scale-max" x="45" y="40" text-anchor="end">—</text><text id="error-scale-zero" x="45" y="168" text-anchor="end">0</text><text x="43" y="186">1</text><text x="678" y="186">step</text></g>
               <path id="persistence-path" class="chart-series persistence-series" d=""></path><path id="model-path" class="chart-series model-series" d=""></path>
               <g id="chart-empty" class="chart-empty"><text x="360" y="100" text-anchor="middle">No forecast yet</text></g>
             </svg>
           </div>
-          <div class="chart-legend"><span><i class="chart-dot model-dot"></i>Model</span><span><i class="chart-dot persistence-dot"></i>Persistence (fixed start)</span></div>
+          <div class="chart-legend"><span><i class="chart-dot model-dot"></i>Forecast</span><span><i class="chart-dot persistence-dot"></i>Persistence</span></div>
         </section>
       </div>
 
-      <aside class="right-column" id="controls" aria-label="Experiment controls">
+      <aside class="right-column" id="controls" aria-label="Controls">
         <section class="panel controls-panel" aria-labelledby="controls-title">
           <div class="panel-heading control-heading"><h2 id="controls-title">Scenario</h2></div>
           <div class="presets" role="group" aria-label="Starting scenario">
-            <button type="button" class="preset-button is-active" data-preset="pick" aria-pressed="true">Pick from rest</button>
-            <button type="button" class="preset-button" data-preset="heavy" aria-pressed="false">Heavy payload</button>
+            <button type="button" class="preset-button is-active" data-preset="pick" aria-pressed="true">Rest</button>
+            <button type="button" class="preset-button" data-preset="heavy" aria-pressed="false">Heavy load</button>
             <button type="button" class="preset-button" data-preset="end-stop" aria-pressed="false">End-stop</button>
           </div>
-          <div class="control-block seed-control"><label for="seed-input"><span>Seed</span><span class="value-pair"><input id="seed-input" type="number" inputmode="numeric" min="0" max="4294967295" step="1" value="17" aria-label="Starting-state seed"></span></label><p class="control-hint">Each seed generates a repeatable start.</p></div>
-          <fieldset class="control-fieldset"><legend>Starting velocity <span class="legend-unit">m/s</span></legend>
+          <div class="control-block seed-control"><label for="seed-input"><span>Seed</span><span class="value-pair"><input id="seed-input" type="number" inputmode="numeric" min="0" max="4294967295" step="1" value="17" aria-label="Starting-state seed"></span></label><p class="control-hint">Repeatable start.</p></div>
+          <fieldset class="control-fieldset"><legend>Velocity <span class="legend-unit">m/s</span></legend>
             <div class="dual-range"><label for="velocity-x"><span>vx <output id="velocity-x-value">0.00</output></span><input id="velocity-x" type="range" min="-1.2" max="1.2" step="0.01" value="0"></label><label for="velocity-y"><span>vy <output id="velocity-y-value">0.00</output></span><input id="velocity-y" type="range" min="-1.2" max="1.2" step="0.01" value="0"></label></div>
           </fieldset>
           <fieldset class="control-fieldset command-field"><legend>Motor command</legend>
@@ -105,17 +105,17 @@
           <div class="control-block"><label for="horizon"><span>Look ahead</span><span class="value-pair"><output id="horizon-value">16</output> <small>steps · <output id="horizon-seconds">0.80</output> s</small></span></label><input id="horizon" type="range" min="1" max="24" step="1" value="16"><div class="range-ends"><span>1</span><span>24</span></div></div>
           <div class="control-block"><label for="payload"><span>Payload</span><span class="value-pair"><output id="payload-value">0.4</output> <small>kg</small></span></label><input id="payload" type="range" min="0" max="2" step="0.1" value="0.4"></div>
           <details class="advanced-details"><summary>Position</summary><div class="dual-range position-ranges"><label for="position-x"><span>x <output id="position-x-value">−0.42</output> <small>m</small></span><input id="position-x" type="range" min="-0.6" max="0.6" step="0.01" value="-0.42"></label><label for="position-y"><span>y <output id="position-y-value">−0.20</output> <small>m</small></span><input id="position-y" type="range" min="-0.35" max="0.35" step="0.01" value="-0.2"></label></div></details>
-          <div class="run-actions"><button type="button" class="primary-button" id="run-forecast" disabled><span>Run forecast</span><span aria-hidden="true">↗</span></button><button type="button" id="share-button" class="icon-action" aria-label="Copy share link" title="Copy scenario link" disabled>↗</button><button type="button" id="export-button" class="icon-action" aria-label="Export forecast as JSON" title="Export forecast as JSON" disabled>{ }</button></div>
+          <div class="run-actions"><button type="button" class="primary-button" id="run-forecast" disabled><span>Forecast</span><span aria-hidden="true">↗</span></button><button type="button" id="share-button" class="icon-action" aria-label="Copy share link" title="Copy link" disabled>↗</button><button type="button" id="export-button" class="icon-action" aria-label="Export forecast as JSON" title="Export JSON" disabled>{ }</button></div>
           <p class="run-hint" id="run-hint"></p>
         </section>
 
-        <section class="panel metrics-panel" aria-labelledby="readout-title"><div class="panel-heading compact-heading"><h2 id="readout-title">Model readout</h2><span class="readout-state" id="trained-badge">Loading</span></div>
+        <section class="panel metrics-panel" aria-labelledby="readout-title"><div class="panel-heading compact-heading"><h2 id="readout-title">Model</h2><span class="readout-state" id="trained-badge">Loading</span></div>
           <div class="metric-grid"><div class="readout-item"><span>Backend</span><strong id="backend-value">—</strong></div><div class="readout-item"><span>Updates</span><strong id="updates-value">—</strong></div><div class="readout-item"><span>State RMSE</span><strong id="rmse-value">—</strong></div><div class="readout-item"><span>Persistence RMSE</span><strong id="persistence-value">—</strong></div></div>
           <p class="metric-footnote" id="metric-footnote"></p>
-          <details class="explain-details"><summary>Model and errors</summary><p>The dynamics model forecasts position and velocity at 20 Hz. The simulator includes damping, friction and end stops. Heavy loads accelerate and brake more slowly. Braking reverses motor force, then friction stops the gantry.</p><p>State RMSE averages three path RMSEs, weighting position (m) and velocity (m/s) equally. Starter tests score only held-out positions.</p></details>
+          <details class="explain-details"><summary>About</summary><p>At 20 Hz, the dynamics model predicts position and velocity. The simulator models damping, friction and end stops; heavier loads accelerate and brake more slowly. Braking reverses motor force, then friction stops the gantry.</p><p>State RMSE averages three paths, weighting position (m) and velocity (m/s) equally. Starter scores use held-out positions.</p></details>
         </section>
 
-        <section class="panel teaching-panel" aria-labelledby="teaching-title"><h2 id="teaching-title">Train on simulated moves</h2>
+        <section class="panel teaching-panel" aria-labelledby="teaching-title"><h2 id="teaching-title">Training</h2>
           <div class="teach-actions"><label class="teach-count" for="teach-steps">Updates <select id="teach-steps"><option value="5">5</option><option value="10" selected>10</option><option value="20">20</option></select></label><button type="button" id="teach-button" class="secondary-button" disabled>Train <span aria-hidden="true">↗</span></button><button type="button" id="cancel-train" class="quiet-button" hidden>Cancel</button></div>
           <div id="training-progress" class="training-progress" hidden><progress class="progress-track" id="progress-fill" max="100" value="0" aria-label="Training progress"></progress><span id="progress-copy">Ready</span></div>
           <div class="starter-actions"><button type="button" id="restore-starter" class="text-button" disabled>Restore starter</button><button type="button" id="reset-untrained" class="text-button" disabled>Reset untrained</button></div>
