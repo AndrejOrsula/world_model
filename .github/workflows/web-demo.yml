@@ -1,0 +1,68 @@
+name: Web demo
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+  RUSTUP_TOOLCHAIN: "1.100.0"
+
+jobs:
+  web-demo:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15.2"
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26.13.1"
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.0"
+          targets: wasm32-unknown-unknown
+          components: clippy, rustfmt
+
+      - name: Format and lint the web model
+        run: |
+          cargo fmt --manifest-path web/model/Cargo.toml --all -- --check
+          cargo clippy --locked --manifest-path web/model/Cargo.toml --all-targets -- -D warnings
+
+      - name: Install web dependencies
+        working-directory: web
+        run: npm ci --ignore-scripts
+
+      - name: Python tests
+        run: |
+          python -B -m unittest discover -s ci -t ci -v
+          python -B -m unittest discover -s web/tests -p 'test_*.py' -v
+
+      - name: Node tests
+        run: node --test web/tests/*.test.mjs
+
+      - name: Build
+        run: python -B web/build.py --out-dir "$RUNNER_TEMP/dist"
+
+      - name: Check the build
+        run: python -B web/build.py --check --out-dir "$RUNNER_TEMP/dist"
+
+      - name: Test the demo in Chrome
+        run: node web/tests/browser_smoke.mjs "$RUNNER_TEMP/dist"
