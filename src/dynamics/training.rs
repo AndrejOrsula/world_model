@@ -92,7 +92,7 @@ impl Recipe {
     pub fn objective(&self) -> Objective {
         self.objective
     }
-    /// Stable recipe name stored in trainer checkpoints.
+    /// Recipe name stored in trainer checkpoints.
     pub fn recipe_name(&self) -> &'static str {
         RECIPE_NAME
     }

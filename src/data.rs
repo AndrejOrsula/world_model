@@ -402,8 +402,7 @@ impl ActionSchema {
         }
     }
 
-    /// Stable, versioned model identity. Continuous values use exact `f32` bits. Strings use UTF-8
-    /// hex.
+    /// Versioned model identity. Continuous values use exact `f32` bits. Strings use UTF-8 hex.
     pub fn semantic_identity_material(&self) -> String {
         match self {
             Self::DiscreteOneHot { cardinality } => format!("discrete_one_hot:v1:{cardinality}"),

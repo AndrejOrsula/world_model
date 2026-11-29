@@ -1,4 +1,4 @@
-//! Stable snapshot descriptors, payloads, limits, and RNG cursor domains.
+//! Snapshot descriptors, payloads, limits, and RNG cursor domains.
 #[cfg(all(feature = "training", feature = "checkpoint"))]
 use crate::internal::random::NoiseKey;
 #[cfg(all(feature = "training", feature = "checkpoint"))]
@@ -66,7 +66,7 @@ impl SnapshotDescriptor {
         self.version
     }
 
-    /// Stable format name, either `world_model.inference` or `world_model.trainer`.
+    /// Format name, either `world_model.inference` or `world_model.trainer`.
     /// Family and version are separate fields.
     pub const fn format_name(self) -> &'static str {
         match self.kind {

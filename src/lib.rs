@@ -1,16 +1,48 @@
-//! Experimental [Burn](https://burn.dev) models for action-conditioned forecasts. [`dynamics`]
-//! predicts observations and supports sequence losses and fitting.
+//! [Burn](https://burn.dev) world models for action-conditioned forecasts. [`dynamics`] predicts
+//! observations and supports sequence losses and fitting.
 //!
 //! [Checked inputs](data) · [Layered configuration](config) · [Metrics](metrics) ·
 //! [Checkpoint formats](snapshot)
+//!
+//! # Example
+//!
+//! An untrained dynamics model takes one four-value observation and forecasts three steps for three
+//! two-value actions.
+//!
+//! ```
+//! # #![allow(unused_imports)]
+//! use std::num::NonZeroUsize;
+//!
+//! use burn::tensor::{Device, Tensor};
+//! use world_model::dynamics::ConfigInput;
+//!
+//! # #[cfg(feature = "flex")]
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let device = Device::flex();
+//! let model = ConfigInput::resolve_layers(&[])?.build_model(&device)?;
+//! let carry = model.initial_carry(NonZeroUsize::new(1).expect("one sample"))?;
+//!
+//! let observation = Tensor::from_data([[0.1_f32, -0.2, 0.3, 0.4]], &device);
+//! let posterior = model.observe_mean_field(&carry, observation)?;
+//! let actions = Tensor::from_data([[[1.0_f32, 0.0], [0.0, 1.0], [1.0, 0.0]]], &device);
+//! let forecast = model.forecast_mean_field(&posterior, actions)?;
+//! assert_eq!(forecast.future_observations.dims(), [1, 3, 4]);
+//! # Ok(())
+//! # }
+//! # #[cfg(not(feature = "flex"))]
+//! # fn main() {}
+//! ```
 //!
 //! # Features
 //!
 //! The default backend is single-threaded Flex. `simd` vectorizes kernels, `rayon` adds
 //! parallelism, and `wgpu` enables device selection.
 //!
-//! `training` enables dynamics model fitting. `checkpoint` adds inference snapshots and includes `serde`.
-//! Enable both to resume fitting. [Feature reference](https://docs.rs/crate/world_model/0.1.0#features)
+//! `training` enables dynamics model fitting. `checkpoint` adds inference snapshots and includes
+//! `serde`. Enable both to resume fitting.
+//!
+//! On aarch64 Linux, debug builds can fail with `instruction requires: fullfp16`. Set
+//! `opt-level = 3` for `gemm-f16` under `[profile.dev.package]` in the workspace root manifest.
 
 pub mod config;
 pub mod data;
